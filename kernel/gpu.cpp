@@ -286,6 +286,7 @@ int take_connection(uint32_t* generation) {
     }
   } else {
     g_client = rp.client;
+    ILOG(kLoad, "GPU connected host %d %s", getpid(), g_exe_path);
     g_key = rp.key;
     g_region_fd = region;
   }
