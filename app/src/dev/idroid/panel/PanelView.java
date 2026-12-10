@@ -361,7 +361,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (pointerOfFinger[f] == pointerId) return f;
         if (assign)
             for (int f = 0; f < MAX_FINGERS; ++f)
-                if (pointerOfFinger[f] < 0) {
+                if (pointerOfFinger[f] == -1) {
                     pointerOfFinger[f] = pointerId;
                     return f;
                 }
@@ -541,15 +541,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         switch (action) {
             case MotionEvent.ACTION_DOWN:
-                // Self-heal any leaked finger slots if a previous gesture was swallowed by the OEM system bar.
+                // Self-heal any leaked finger slots (including stuck synthetic edge-back/home slots).
                 if (e.getPointerCount() == 1) {
                     long at = timeOf(e);
                     for (int f = 0; f < MAX_FINGERS; ++f) {
-                        if (pointerOfFinger[f] >= 0) {
+                        if (pointerOfFinger[f] != -1) {
                             link.touch(at, f, PanelLink.CANCEL, 0.5f, 0.5f);
                             pointerOfFinger[f] = -1;
                         }
                     }
+                    backFinger = -1;
+                    backEnding = false;
+                    homeFinger = -1;
                 }
                 // fall through
             case MotionEvent.ACTION_POINTER_DOWN: {
@@ -584,11 +587,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             case MotionEvent.ACTION_CANCEL:
                 for (int f = 0; f < MAX_FINGERS; ++f) {
-                    if (pointerOfFinger[f] >= 0) {
+                    if (pointerOfFinger[f] != -1) {
                         link.touch(timeOf(e), f, PanelLink.CANCEL, 0.5f, 0.5f);
                         pointerOfFinger[f] = -1;
                     }
                 }
+                backFinger = -1;
+                backEnding = false;
+                homeFinger = -1;
                 break;
             default:
                 break;

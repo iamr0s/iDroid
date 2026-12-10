@@ -610,13 +610,22 @@ void add_host_devices() {
   add_hid_sensor("proximity", "Proximity", 0xFF00, 0x0008);
 
   // 3. Virtual Wi-Fi controller & IO80211Interface (en0) bridged to HostWifi (127.0.0.1:27045)
+  // Publish "wlan" in both IOService (1) and IODeviceTree (2) so launchd's
+  // LimitLoadToDeviceTree=["wlan", ...] loads /usr/sbin/wifid.
   {
+    int dt_parent = platform;
+    for (size_t i = 0; i < g_nodes.size(); ++i) {
+      if (g_nodes[i].name == "arm-io" && (g_nodes[i].planes & 2)) {
+        dt_parent = static_cast<int>(i);
+        break;
+      }
+    }
     Node ctrl;
     ctrl.name = "wlan";
     ctrl.cls = "AppleBCMWLANCore";
     ctrl.chain = {"AppleBCMWLANCore", "IO80211Controller", "IONetworkController", "IOService", "IORegistryEntry", "OSObject"};
     ctrl.id = ++top;
-    ctrl.planes = 1;
+    ctrl.planes = 3;
     ctrl.props.t = Value::kDict;
     ctrl.props.dict = {
         {"IOClass", make_str("AppleBCMWLANCore")},
@@ -625,9 +634,9 @@ void add_host_devices() {
         {"IO80211DriverVersion", make_str("1.0")},
         {"IOModel", make_str("Wireless Network Adapter (802.11 a/b/g/n/ac/ax)")},
     };
-    ctrl.parent = platform;
+    ctrl.parent = dt_parent;
     int ctrl_idx = static_cast<int>(g_nodes.size());
-    g_nodes[platform].children.push_back(ctrl_idx);
+    g_nodes[dt_parent].children.push_back(ctrl_idx);
     g_nodes.push_back(std::move(ctrl));
 
     Node iface;
@@ -1319,8 +1328,8 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
     return;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
-  if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE) && d.notify_port) {
-    // Data available: an empty message to the notification port.
+  if (d.notify_port) {
+    // Always notify when data is enqueued so backboardd never misses a wakeup under race.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
     ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
   }
