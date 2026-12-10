@@ -29,6 +29,7 @@
 #include "memobj.h"
 #include "path.h"
 #include "signals.h"
+#include "ipc.h"
 #include "threads.h"
 #include "kevent.h"
 #include "proc.h"
@@ -1411,10 +1412,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // (cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec): nanosleep and the
       // legacy condition variables.
       uint32_t cond = static_cast<uint32_t>(a[0]), mutex = static_cast<uint32_t>(a[1]);
-      if (mutex) threads::semaphore_signal(mutex, false);
+      if (mutex) ipc::semaphore_signal(mutex, false);
       int64_t ns = a[2] ? static_cast<int64_t>(a[4]) * 1000000000 + static_cast<int64_t>(a[5]) : -1;
       if (cond) {
-        uint64_t kr = threads::semaphore_wait(cond, ns);
+        uint64_t kr = ipc::semaphore_wait(cond, ns);
         if (kr == 49) return Sys::fail(d::ETIMEDOUT_);
         if (kr == 0) return Sys::ok();
       }
