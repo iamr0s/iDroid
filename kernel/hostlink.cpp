@@ -34,6 +34,9 @@ constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
+constexpr uint32_t kBatteryMagic = 0x54424449;     // 'IDBT'
+constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
+constexpr uint32_t kProximityMagic = 0x58504449;   // 'IDPX'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -100,6 +103,21 @@ void* touch_main(void* arg) {
       client->host_shown = w[0] == 0;
       pthread_mutex_unlock(&g_lock);
       continue;
+    } else if (magic == kBatteryMagic) {
+      in.kind = Input::kBattery;
+      in.a = w[0];
+      in.b = w[1];
+      in.c = w[2];
+      in.d = w[3];
+    } else if (magic == kSensorMagic) {
+      in.kind = Input::kSensor;
+      in.a = w[0];
+      memcpy(&in.x, &w[1], 4);
+      memcpy(&in.y, &w[2], 4);
+      memcpy(&in.z, &w[3], 4);
+    } else if (magic == kProximityMagic) {
+      in.kind = Input::kProximity;
+      in.a = w[0];
     } else {
       break;
     }

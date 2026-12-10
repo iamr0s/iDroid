@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -470,6 +471,141 @@ void add_accelerator() {
   g_nodes.push_back(std::move(n));
 }
 
+// Live host battery state updated atomically from Android BatteryManager over PanelLink.
+struct HostBatteryState {
+  std::atomic<uint32_t> level{100};
+  std::atomic<uint32_t> flags{0};        // bit0=external, bit1=charging, bit2=full
+  std::atomic<uint32_t> voltage_mv{4000};
+  std::atomic<int32_t> temp_c100{2950};
+};
+HostBatteryState g_battery;
+int g_battery_node = -1;
+
+Value make_str(const char* s) {
+  Value v;
+  v.t = Value::kString;
+  v.s = s;
+  return v;
+}
+
+Value make_bool(bool b) {
+  Value v;
+  v.t = Value::kBool;
+  v.b = b;
+  return v;
+}
+
+Value make_num(uint64_t n, uint32_t bits = 64) {
+  Value v;
+  v.t = Value::kNumber;
+  v.num = n;
+  v.bits = bits;
+  return v;
+}
+
+Value battery_props() {
+  uint32_t level = g_battery.level.load(std::memory_order_relaxed);
+  if (level > 100) level = 100;
+  uint32_t flags = g_battery.flags.load(std::memory_order_relaxed);
+  bool external = (flags & 1u) != 0;
+  bool charging = (flags & 2u) != 0;
+  bool full = (flags & 4u) != 0;
+  uint32_t mv = g_battery.voltage_mv.load(std::memory_order_relaxed);
+  int32_t temp = g_battery.temp_c100.load(std::memory_order_relaxed);
+  constexpr uint64_t kDesignMah = 3279;
+  uint64_t raw_mah = kDesignMah * level / 100;
+
+  Value d;
+  d.t = Value::kDict;
+  d.dict = {
+      {"IOClass", make_str("AppleSmartBattery")},
+      {"IOProviderClass", make_str("IOResources")},
+      {"IOMatchCategory", make_str("IOPMPowerSource")},
+      {"BatteryInstalled", make_bool(true)},
+      {"CurrentCapacity", make_num(level)},
+      {"MaxCapacity", make_num(100)},
+      {"DesignCapacity", make_num(kDesignMah)},
+      {"AppleRawCurrentCapacity", make_num(raw_mah)},
+      {"AppleRawMaxCapacity", make_num(kDesignMah)},
+      {"ExternalConnected", make_bool(external)},
+      {"IsCharging", make_bool(charging)},
+      {"FullyCharged", make_bool(full)},
+      {"Voltage", make_num(mv)},
+      {"Temperature", make_num(static_cast<uint64_t>(static_cast<int64_t>(temp)))},
+      {"InstantAmperage", make_num(charging ? 1000 : 0)},
+      {"AdapterInfo", make_num(0)},
+  };
+  return d;
+}
+
+// Publishes non-root host-bridged devices (AppleSmartBattery and motion/proximity HID
+// sensors) directly at load time so existing registry.bin files receive them without
+// re-extracting firmware.
+void add_host_devices() {
+  int platform = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (platform < 0) return;
+
+  // 1. AppleSmartBattery (IOPMPowerSource)
+  {
+    Node n;
+    n.name = n.cls = "AppleSmartBattery";
+    n.chain = {"AppleSmartBattery", "IOPMPowerSource", "IOService", "IORegistryEntry", "OSObject"};
+    n.id = ++top;
+    n.planes = 1;
+    n.props = battery_props();
+    n.parent = platform;
+    g_battery_node = static_cast<int>(g_nodes.size());
+    g_nodes[platform].children.push_back(g_battery_node);
+    g_nodes.push_back(std::move(n));
+  }
+
+  // 2. Host HID sensors (Accelerometer, Gyroscope, Compass, Proximity)
+  auto add_hid_sensor = [&](const char* name, const char* product, uint32_t page, uint32_t usage) {
+    Node n;
+    n.name = name;
+    n.cls = "IOHIDEventDriver";
+    n.chain = {"IOHIDEventDriver", "IOHIDEventService", "IOService", "IORegistryEntry", "OSObject"};
+    n.id = ++top;
+    n.planes = 1;
+    Value pair;
+    pair.t = Value::kDict;
+    pair.dict = {{"DeviceUsagePage", make_num(page)}, {"DeviceUsage", make_num(usage)}};
+    Value pairs;
+    pairs.t = Value::kArray;
+    pairs.arr.push_back(std::move(pair));
+    n.props.t = Value::kDict;
+    n.props.dict = {
+        {"IOClass", make_str("IOHIDEventDriver")},
+        {"IOProviderClass", make_str("IOHIDInterface")},
+        {"IOUserClientClass", make_str("IOHIDEventServiceUserClient")},
+        {"HIDServiceSupport", make_bool(true)},
+        {"Built-In", make_bool(true)},
+        {"Transport", make_str("SPI")},
+        {"Product", make_str(product)},
+        {"Manufacturer", make_str("Apple Inc.")},
+        {"VendorID", make_num(0x05AC)},
+        {"ProductID", make_num(0)},
+        {"LocationID", make_num(0)},
+        {"PrimaryUsagePage", make_num(page)},
+        {"PrimaryUsage", make_num(usage)},
+        {"DeviceUsagePairs", std::move(pairs)},
+        {"ReportInterval", make_num(33333)},
+    };
+    n.parent = platform;
+    g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(n));
+  };
+  add_hid_sensor("accelerometer", "Accelerometer", 0xFF00, 0x0003);
+  add_hid_sensor("gyroscope", "Gyroscope", 0xFF00, 0x0009);
+  add_hid_sensor("compass", "Compass", 0xFF00, 0x000A);
+  add_hid_sensor("proximity", "Proximity", 0xFF00, 0x0008);
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -493,6 +629,7 @@ void load() {
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
   add_accelerator();
+  add_host_devices();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -1008,17 +1145,20 @@ constexpr uint32_t kHidQueueBytes = 0x10000;                // the whole mapping
 // IODataQueueMemory: u32 queueSize, u32 head, u32 tail, entries (u32 size, data). After
 // the queue an IODataQueueAppendix (u32 version, mach_msg_header_t) the client ignores.
 constexpr uint32_t kHidQueueSize = kHidQueueBytes - 12 - 28;
-constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D;
+constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D, kUsagePageVendor = 0xFF00;
+constexpr uint32_t kUsageAccel = 0x0003, kUsageProximity = 0x0008, kUsageGyro = 0x0009, kUsageCompass = 0x000A;
 
 struct HidService {
   int node = -1;
   uint32_t usage_page = 0;       // PrimaryUsagePage: which of the host's events it reports
+  uint32_t usage = 0;            // PrimaryUsage: disambiguates AppleVendor (0xFF00) sensors
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
   uint32_t notify_port = 0;      // the client's receive right, by name
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 struct { bool down, from_edge; float x, y; } g_fingers[5];
+uint32_t g_motion_seq = 0;
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1027,6 +1167,7 @@ HidService* hid_service(int node) {
   HidService h;
   h.node = node;
   if (const Value* v = g_nodes[node].props.get("PrimaryUsagePage")) h.usage_page = static_cast<uint32_t>(v->num);
+  if (const Value* v = g_nodes[node].props.get("PrimaryUsage")) h.usage = static_cast<uint32_t>(v->num);
   g_hid.push_back(h);
   return &g_hid.back();
 }
@@ -1034,6 +1175,12 @@ HidService* hid_service(int node) {
 HidService* hid_service_for_page(uint32_t page) {
   for (auto& h : g_hid)
     if (h.usage_page == page) return &h;
+  return nullptr;
+}
+
+HidService* hid_service_for(uint32_t page, uint32_t usage) {
+  for (auto& h : g_hid)
+    if (h.usage_page == page && h.usage == usage) return &h;
   return nullptr;
 }
 
@@ -1149,6 +1296,22 @@ struct HidKeyboardEventData {  // IOHIDKeyboardEventData, 32 bytes
 };
 static_assert(sizeof(HidKeyboardEventData) == 32);
 
+struct HidMotionEventData {  // IOHIDMotionEventData (Accel/Gyro/Compass), 56 bytes on 64-bit
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  double x, y, z;
+  uint32_t motion_type, motion_sub_type, motion_sequence, pad;
+};
+static_assert(sizeof(HidMotionEventData) == 56);
+
+struct HidProximityEventData {  // IOHIDProximityEventData, 24 bytes
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t detection_mask;
+  uint32_t level;
+};
+static_assert(sizeof(HidProximityEventData) == 24);
+
 constexpr uint32_t kHidOptAbsolute = 1;
 
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
@@ -1250,12 +1413,65 @@ void key_from_host(HidService& d, uint32_t usage_page, uint32_t usage, bool down
   hid_enqueue(d, &q, sizeof q);
 }
 
+void motion_from_host(HidService& d, uint32_t event_type, float x, float y, float z) {
+  struct {
+    HidEventHeader h;
+    HidMotionEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(0);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = kHidOptAbsolute;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = event_type;
+  q.e.options = kHidOptAbsolute;
+  q.e.x = x;
+  q.e.y = y;
+  q.e.z = z;
+  q.e.motion_sequence = ++g_motion_seq;
+  hid_enqueue(d, &q, sizeof q);
+}
+
+void proximity_from_host(HidService& d, bool near) {
+  struct {
+    HidEventHeader h;
+    HidProximityEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(0);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = kHidOptAbsolute;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 14;  // kIOHIDEventTypeProximity
+  q.e.options = kHidOptAbsolute;
+  q.e.detection_mask = near ? 0x0040u : 0u;  // kIOHIDProximityDetectionMaskObjectWithinRange
+  q.e.level = near ? 1u : 0u;
+  hid_enqueue(d, &q, sizeof q);
+}
+
 void input_from_host(const hostlink::Input& in) {
+  if (in.kind == hostlink::Input::kBattery) {
+    g_battery.level.store(in.a > 100 ? 100 : in.a, std::memory_order_relaxed);
+    g_battery.flags.store(in.b, std::memory_order_relaxed);
+    if (in.c > 0) g_battery.voltage_mv.store(in.c, std::memory_order_relaxed);
+    g_battery.temp_c100.store(static_cast<int32_t>(in.d), std::memory_order_relaxed);
+    return;
+  }
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kTouch) {
     if (HidService* d = hid_service_for_page(kUsagePageDigitizer)) touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
   } else if (in.kind == hostlink::Input::kKey) {
     if (HidService* d = hid_service_for_page(kUsagePageConsumer)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
+  } else if (in.kind == hostlink::Input::kSensor) {
+    uint32_t usage = 0, event_type = 0;
+    if (in.a == 1) { usage = kUsageAccel; event_type = 13; }        // kIOHIDEventTypeAccelerometer
+    else if (in.a == 2) { usage = kUsageGyro; event_type = 20; }    // kIOHIDEventTypeGyro
+    else if (in.a == 3) { usage = kUsageCompass; event_type = 21; } // kIOHIDEventTypeCompass
+    if (usage) {
+      if (HidService* d = hid_service_for(kUsagePageVendor, usage)) motion_from_host(*d, event_type, in.x, in.y, in.z);
+    }
+  } else if (in.kind == hostlink::Input::kProximity) {
+    if (HidService* d = hid_service_for(kUsagePageVendor, kUsageProximity)) proximity_from_host(*d, in.a != 0);
   }
 }
 
@@ -1264,7 +1480,7 @@ void input_from_host(const hostlink::Input& in) {
 // Accepting clients answer success with zeroed outputs of the sizes asked for.
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
-         cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim";
+         cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "AppleSmartBattery" || cls == "IOMobileFramebufferShim";
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -1500,7 +1716,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!need_node()) return true;
       std::string nm = rd.cstr();
       uint32_t cap = rd.u32();
-      const Value* v = g_nodes[node].props.get(nm.c_str());
+      Value live_bat;
+      const Value* v = nullptr;
+      if (node == g_battery_node) {
+        live_bat = battery_props();
+        v = live_bat.get(nm.c_str());
+      } else {
+        v = g_nodes[node].props.get(nm.c_str());
+      }
       std::string bytes;
       if (!v || !prop_bytes(*v, &bytes)) { out.ret = v ? kIOReturnBadArgument : kIOReturnNotFound; return true; }
       if (bytes.size() > cap) bytes.resize(cap);
@@ -1520,9 +1743,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         nm = rd.cstr();
         options = rd.u32();
       }
+      Value live_bat;
       const Value* v = nullptr;
-      for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1)
-        v = g_nodes[c].props.get(nm.c_str());
+      for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1) {
+        if (c == g_battery_node) {
+          live_bat = battery_props();
+          v = live_bat.get(nm.c_str());
+        } else {
+          v = g_nodes[c].props.get(nm.c_str());
+        }
+      }
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
       if (log_on(Log::kMissing) &&
@@ -1558,7 +1788,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2811: case 2878: case 2888: {  // get_properties (XML), _bin, _bin_buf(buf, bufsize)
       if (!need_node()) return true;
-      Value all = g_nodes[node].props;
+      Value all = (node == g_battery_node) ? battery_props() : g_nodes[node].props;
       if (all.t != Value::kDict) all.t = Value::kDict;
       std::vector<uint8_t> bytes;
       if (rq.id == 2811) {

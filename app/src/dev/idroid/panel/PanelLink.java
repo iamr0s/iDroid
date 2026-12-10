@@ -23,8 +23,12 @@ final class PanelLink {
     private static final int KEY = 0x594B4449;    // 'IDKY'
     private static final int TIME = 0x4D544449;   // 'IDTM'
     private static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
+    private static final int BATTERY = 0x54424449;      // 'IDBT'
+    private static final int SENSOR = 0x4E534449;       // 'IDSN'
+    private static final int PROXIMITY = 0x58504449;    // 'IDPX'
 
     static final int DOWN = 0, MOVE = 1, UP = 2;
+    static final int SENSOR_ACCEL = 1, SENSOR_GYRO = 2, SENSOR_COMPASS = 3;
     /** HID consumer page usages of the phone's buttons. */
     static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
 
@@ -79,6 +83,22 @@ final class PanelLink {
 
     void key(int usage, boolean down) {
         send(packet(KEY).putInt(0x0C).putInt(usage).putInt(down ? 1 : 0).putInt(0));
+    }
+
+    void battery(int level, boolean external, boolean charging, boolean full, int voltageMv, int tempC100) {
+        int flags = (external ? 1 : 0) | (charging ? 2 : 0) | (full ? 4 : 0);
+        send(packet(BATTERY).putInt(Math.max(0, Math.min(100, level))).putInt(flags).putInt(voltageMv).putInt(tempC100));
+    }
+
+    void sensor(int kind, float x, float y, float z) {
+        // Never let high-frequency sensor packets queue behind touches.
+        if (socket != null && outgoing.size() < 64) {
+            outgoing.offer(packet(SENSOR).putInt(kind).putFloat(x).putFloat(y).putFloat(z).array());
+        }
+    }
+
+    void proximity(boolean near) {
+        send(packet(PROXIMITY).putInt(near ? 1 : 0).putInt(0).putInt(0).putInt(0));
     }
 
     private static ByteBuffer packet(int magic) {

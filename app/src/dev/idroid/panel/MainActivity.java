@@ -22,6 +22,7 @@ public final class MainActivity extends Activity {
     private AudioLink sound;
     private PanelView panel;
     private HomeReady homeReady;
+    private HostSensors sensors;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -40,8 +41,10 @@ public final class MainActivity extends Activity {
         if (android.os.Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
 
         panel = new PanelView(this);
-        link = new PanelLink(panel);
+        sensors = new HostSensors(this);
+        link = new PanelLink(panelListener());
         panel.setLink(link);
+        sensors.setLink(link);
         homeReady = new HomeReady(this, panel);
         setContentView(panel);
         if (android.os.Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -164,17 +167,45 @@ public final class MainActivity extends Activity {
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
         }, "boot").start();
         link.start();
+        sensors.start();
         sound = new AudioLink();
         sound.start();
     }
 
     @Override
     protected void onStop() {
+        sensors.stop();
         sound.stop();
         link.stop();
         homeReady.stop();
-        link = new PanelLink(panel);
+        link = new PanelLink(panelListener());
         panel.setLink(link);
+        sensors.setLink(link);
         super.onStop();
+    }
+
+    private PanelLink.Listener panelListener() {
+        return new PanelLink.Listener() {
+            @Override
+            public void onFrame(int width, int height, java.nio.ByteBuffer pixels) {
+                panel.onFrame(width, height, pixels);
+            }
+
+            @Override
+            public void onPower(boolean on) {
+                panel.onPower(on);
+            }
+
+            @Override
+            public void onRefreshRate(int hz) {
+                panel.onRefreshRate(hz);
+            }
+
+            @Override
+            public void onConnection(boolean connected) {
+                panel.onConnection(connected);
+                if (connected) sensors.onLinkConnected();
+            }
+        };
     }
 }
