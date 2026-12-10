@@ -82,7 +82,7 @@ jobs:
         run: |
           mkdir -p build
           if [ -n "$KEYSTORE" ]; then
-            echo "$KEYSTORE" | base64 --decode > build/debug.keystore
+            printf '%s' "$KEYSTORE" | tr -d '[:space:]' | base64 --decode > build/debug.keystore
           elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
             echo "::error::a release needs the project's key (secret ANDROID_KEYSTORE)"; exit 1
           else
@@ -90,6 +90,10 @@ jobs:
           fi
 
       - name: APK
+        env:
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           if ! git describe --tags --match 'v[0-9]*' >/dev/null 2>&1; then
             export VERSION_NAME="0.2-fork-$(git rev-parse --short HEAD)"

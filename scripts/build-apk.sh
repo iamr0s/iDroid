@@ -105,8 +105,15 @@ mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 "$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.
 KS=build/debug.keystore
-[ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
+KS_PASS="${ANDROID_KEYSTORE_PASS:-android}"
+K_PASS="${ANDROID_KEY_PASS:-$KS_PASS}"
+export KS_PASS K_PASS
+[ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass "$KS_PASS" -keypass "$K_PASS" -alias "${ANDROID_KEY_ALIAS:-debug}" -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
-"$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
+if [ -n "${ANDROID_KEY_ALIAS:-}" ]; then
+  "$BT/apksigner" sign --ks "$KS" --ks-pass env:KS_PASS --key-pass env:K_PASS --ks-key-alias "$ANDROID_KEY_ALIAS" --out "$O/idroid.apk" "$O/aligned.apk"
+else
+  "$BT/apksigner" sign --ks "$KS" --ks-pass env:KS_PASS --key-pass env:K_PASS --out "$O/idroid.apk" "$O/aligned.apk"
+fi
 ls -l "$O/idroid.apk"
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"
