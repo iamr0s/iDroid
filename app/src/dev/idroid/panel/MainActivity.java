@@ -231,8 +231,8 @@ public final class MainActivity extends Activity {
             }
 
             @Override
-            public void onConnection(boolean connected) {
-                panel.onConnection(connected);
+            public void onConnection(PanelLink from, boolean connected) {
+                panel.onConnection(from, connected);
                 if (connected) { sensors.onLinkConnected(); hostNetwork.onLinkConnected(); }
             }
         };
