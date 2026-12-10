@@ -72,6 +72,7 @@ jobs:
           scripts/build-audio.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
+          scripts/build-bt.sh
       - name: GPU library, Metal bundle, host
         run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib bundle host
 

@@ -26,6 +26,7 @@ final class PanelLink {
     private static final int BATTERY = 0x54424449;      // 'IDBT'
     private static final int SENSOR = 0x4E534449;       // 'IDSN'
     private static final int PROXIMITY = 0x58504449;    // 'IDPX'
+    private static final int NETWORK = 0x574E4449;      // 'IDNW'
 
     static final int DOWN = 0, MOVE = 1, UP = 2;
     static final int SENSOR_ACCEL = 1, SENSOR_GYRO = 2, SENSOR_COMPASS = 3;
@@ -99,6 +100,10 @@ final class PanelLink {
 
     void proximity(boolean near) {
         send(packet(PROXIMITY).putInt(near ? 1 : 0).putInt(0).putInt(0).putInt(0));
+    }
+
+    void network(boolean online, int transport, int flags) {
+        send(packet(NETWORK).putInt(online ? 1 : 0).putInt(transport).putInt(flags).putInt(0));
     }
 
     private static ByteBuffer packet(int magic) {

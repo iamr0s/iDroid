@@ -37,6 +37,7 @@ constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kBatteryMagic = 0x54424449;     // 'IDBT'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kProximityMagic = 0x58504449;   // 'IDPX'
+constexpr uint32_t kNetworkMagic = 0x574e4449;     // 'IDNW'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -118,6 +119,11 @@ void* touch_main(void* arg) {
     } else if (magic == kProximityMagic) {
       in.kind = Input::kProximity;
       in.a = w[0];
+    } else if (magic == kNetworkMagic) {
+      in.kind = Input::kNetwork;
+      in.a = w[0];
+      in.b = w[1];
+      in.c = w[2];
     } else {
       break;
     }

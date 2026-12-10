@@ -23,6 +23,8 @@ public final class MainActivity extends Activity {
     private PanelView panel;
     private HomeReady homeReady;
     private HostSensors sensors;
+    private HostNetwork hostNetwork;
+    private HostBluetooth hostBluetooth;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -42,9 +44,12 @@ public final class MainActivity extends Activity {
 
         panel = new PanelView(this);
         sensors = new HostSensors(this);
+        hostNetwork = new HostNetwork(this);
+        hostBluetooth = new HostBluetooth(this);
         link = new PanelLink(panelListener());
         panel.setLink(link);
         sensors.setLink(link);
+        hostNetwork.setLink(link);
         homeReady = new HomeReady(this, panel);
         setContentView(panel);
         if (android.os.Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -168,12 +173,16 @@ public final class MainActivity extends Activity {
         }, "boot").start();
         link.start();
         sensors.start();
+        hostNetwork.start();
+        hostBluetooth.start();
         sound = new AudioLink();
         sound.start();
     }
 
     @Override
     protected void onStop() {
+        hostBluetooth.stop();
+        hostNetwork.stop();
         sensors.stop();
         sound.stop();
         link.stop();
@@ -181,6 +190,7 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panelListener());
         panel.setLink(link);
         sensors.setLink(link);
+        hostNetwork.setLink(link);
         super.onStop();
     }
 
@@ -204,7 +214,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onConnection(boolean connected) {
                 panel.onConnection(connected);
-                if (connected) sensors.onLinkConnected();
+                if (connected) { sensors.onLinkConnected(); hostNetwork.onLinkConnected(); }
             }
         };
     }

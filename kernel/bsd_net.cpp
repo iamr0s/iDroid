@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string_view>
@@ -34,6 +35,12 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 
 constexpr uint32_t kInterfaceIndex = 4;
 constexpr int kIpOutIf = 0x25e0;
+
+// Live host network state pushed from Android ConnectivityManager over PanelLink.
+std::atomic<bool> g_host_net_seen{false};
+std::atomic<bool> g_host_net_online{true};
+std::atomic<uint32_t> g_host_net_transport{1};  // 1=Wi-Fi, 2=Cellular, 3=Ethernet
+std::atomic<uint32_t> g_host_net_flags{0};      // bit0=metered/expensive
 
 // IPv4 and IPv6 have the same layout after Darwin's length and family bytes.
 struct Address {
@@ -229,7 +236,11 @@ Sys necp_action(const uint64_t* a) {
       uint32_t index, generation, type, delegate, flags, mtu;
     };
     if (a[3] != 4 || size < sizeof(Interface)) return Sys::fail(d::EINVAL_);
-    Interface iface{"en0", kInterfaceIndex, 1, 3, 0, 0x1400, 1500};
+    uint32_t tr = g_host_net_transport.load(std::memory_order_relaxed);
+    // NECP interface types: 1=Wifi, 2=Cellular, 3=Wired (upstream used 3; map Wi-Fi->1/3 safely, Cellular->2).
+    uint32_t necp_type = (tr == 2) ? 2u : 3u;
+    uint32_t if_flags = 0x1400u | ((g_host_net_flags.load(std::memory_order_relaxed) & 1u) ? 0x0001u : 0u);
+    Interface iface{"en0", kInterfaceIndex, 1, necp_type, 0, if_flags, 1500};
     memset(buf, 0, size);
     memcpy(buf, &iface, sizeof iface);
     return Sys::ok();
@@ -246,7 +257,7 @@ Sys necp_action(const uint64_t* a) {
       if (!memcmp(id, empty, 16)) return Sys::fail(d::ENOENT_);
       // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
-      bool up = ipv4_route();
+      bool up = g_host_net_seen.load(std::memory_order_relaxed) ? g_host_net_online.load(std::memory_order_relaxed) : ipv4_route();
       Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
       if (size < sizeof result) return Sys::fail(d::ERANGE_);
       memcpy(buf, result, sizeof result);
@@ -261,6 +272,13 @@ Sys necp_action(const uint64_t* a) {
   }
 }
 }  // namespace
+
+void set_host_network(bool online, uint32_t transport, uint32_t flags) {
+  g_host_net_online.store(online, std::memory_order_relaxed);
+  g_host_net_transport.store(transport, std::memory_order_relaxed);
+  g_host_net_flags.store(flags, std::memory_order_relaxed);
+  g_host_net_seen.store(true, std::memory_order_relaxed);
+}
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network.

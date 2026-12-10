@@ -30,6 +30,8 @@
 #include "signals.h"
 #include "vm.h"
 
+namespace idroid::trap { void set_host_network(bool online, uint32_t transport, uint32_t flags); }
+
 namespace idroid::iokit {
 namespace {
 
@@ -1450,6 +1452,10 @@ void proximity_from_host(HidService& d, bool near) {
 }
 
 void input_from_host(const hostlink::Input& in) {
+  if (in.kind == hostlink::Input::kNetwork) {
+    idroid::trap::set_host_network(in.a != 0, in.b, in.c);
+    return;
+  }
   if (in.kind == hostlink::Input::kBattery) {
     g_battery.level.store(in.a > 100 ? 100 : in.a, std::memory_order_relaxed);
     g_battery.flags.store(in.b, std::memory_order_relaxed);
