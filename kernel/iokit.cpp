@@ -1167,11 +1167,15 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // A contact that begins at the rim of the sensor is a finger coming in over the edge
   // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
   // only recognized for touches that began that way. 2 mm of the panel count as the rim.
-  constexpr float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
+  constexpr float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth;
+  constexpr float kRimTopY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
+  // Bottom edge rim widened to 4.2 mm (inside the 34 pt Home Indicator safe area) so
+  // swiping up just above Android's system gesture bar still triggers iOS's Home swipe.
+  constexpr float kRimBottomY = 4.2f / 25.4f * kPanelPpi / kPanelHeight;
   // The sensor keeps saying so for every report of that contact, to its lift: UIKit's edge pan
   // recognizers read the flag from each sample, and one that needs some travel before it
   // begins (the Home gesture from the bottom edge) fails on moves without it.
-  if (phase == 0) f.from_edge = f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY;
+  if (phase == 0) f.from_edge = f.x < kRimX || f.x > 1 - kRimX || f.y < kRimTopY || f.y > 1 - kRimBottomY;
   if (f.from_edge) change |= kFromEdgeTip;
   bool any = false;
   for (auto& g : g_fingers) any |= g.down;

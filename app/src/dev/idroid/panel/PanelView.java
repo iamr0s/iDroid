@@ -390,6 +390,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** A finger slot held by the back swipe, not by a pointer. */
     private static final int SYNTHETIC = -2;
+    /** A finger slot held by the synthetic Home swipe, not by a pointer. */
+    private static final int SYNTHETIC_HOME = -3;
+    private static final int HOME_STEPS = 6;
+    private static final long HOME_STEP_MS = 12;
+    private int homeFinger = -1;       // main thread: the slot of the Home swipe under way
     /** Where a committed back's finger leaves the glass, at least: past iOS's halfway. */
     private static final float BACK_COMMIT_X = 0.6f;
     private static final int BACK_END_STEPS = 4;
@@ -450,6 +455,36 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     backFinger = -1;
                 }
             }, s * BACK_END_STEP_MS);
+        }
+    }
+
+    /**
+     * Synthesizes a fast upward Home swipe from the bottom rim of the iOS panel, used as a
+     * reliable fallback (from Android's right-edge back gesture) when the Android OEM
+     * navigation bar intercepts bottom-up swipes.
+     */
+    void homeSwipe() {
+        if (!showsIos() || homeFinger >= 0) return;
+        int f = fingerOf(SYNTHETIC_HOME, true);
+        if (f < 0) return;
+        homeFinger = f;
+        final float x = 0.5f, startY = 1.0f, endY = 0.35f;
+        link.touch(0, f, PanelLink.DOWN, x, startY);
+        for (int s = 1; s <= HOME_STEPS; ++s) {
+            final int step = s;
+            postDelayed(() -> {
+                if (homeFinger != f || pointerOfFinger[f] != SYNTHETIC_HOME) {
+                    if (homeFinger == f) homeFinger = -1;
+                    return;
+                }
+                float y = startY + (endY - startY) * step / HOME_STEPS;
+                link.touch(0, f, PanelLink.MOVE, x, y);
+                if (step == HOME_STEPS) {
+                    link.touch(0, f, PanelLink.UP, x, y);
+                    pointerOfFinger[f] = -1;
+                    homeFinger = -1;
+                }
+            }, s * HOME_STEP_MS);
         }
     }
 

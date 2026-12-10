@@ -72,12 +72,20 @@ public final class MainActivity extends Activity {
     private void followBackGestures() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                 new OnBackAnimationCallback() {
-                    private boolean following;  // a gesture under way, which iOS takes
+                    private boolean following;      // a left-edge gesture under way, which iOS takes as Back
+                    private boolean rightEdgeHome;  // a right-edge gesture, mapped to iOS Home swipe
 
                     @Override
                     public void onBackStarted(BackEvent e) {
-                        // iOS has no back from the right edge: that one ends in backWithoutGesture.
-                        following = e.getSwipeEdge() != BackEvent.EDGE_RIGHT && panel.backStart(e.getTouchX(), e.getTouchY());
+                        // iOS has no back from the right edge: map it to the iOS Home swipe so
+                        // OEM bottom-edge gesture bars (e.g. HyperOS) cannot strand the user.
+                        if (e.getSwipeEdge() == BackEvent.EDGE_RIGHT) {
+                            following = false;
+                            rightEdgeHome = panel.showsIos();
+                        } else {
+                            rightEdgeHome = false;
+                            following = panel.backStart(e.getTouchX(), e.getTouchY());
+                        }
                     }
 
                     @Override
@@ -89,13 +97,17 @@ public final class MainActivity extends Activity {
                     public void onBackCancelled() {
                         if (following) panel.backEnd(false);
                         following = false;
+                        rightEdgeHome = false;
                     }
 
                     @Override
                     public void onBackInvoked() {
                         boolean wasFollowing = following;
+                        boolean wasRightEdgeHome = rightEdgeHome;
                         following = false;
+                        rightEdgeHome = false;
                         if (wasFollowing) panel.backEnd(true);
+                        else if (wasRightEdgeHome) panel.homeSwipe();
                         else backWithoutGesture();
                     }
                 });
