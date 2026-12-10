@@ -88,34 +88,187 @@ final class GuestFiles {
         }
     }
 
-    // fwprep owns the job cache, which a firmware install replaces.
+    // fwprep owns the base job cache, and applyCarPlayAndBluetoothOverlay upgrades Bluetooth + CarPlay jobs in place.
     private static void daemonJobs(Context c, File root) {
         File cache = new File(root, "System/Library/xpc/launchd.plist");
+        if (!cache.exists()) return;
         try {
-            // A binary plist keeps its strings as they are: the label is in it once the job is.
             byte[] all = readAll(cache);
             String jobs = new String(all, java.nio.charset.StandardCharsets.ISO_8859_1);
             File stamp = new File(root, "System/Library/xpc/.launchd.pruned");
-            boolean pruneCurrent = stamp.exists()
-                    && "p1-2-v7\n".equals(new String(readAll(stamp), java.nio.charset.StandardCharsets.ISO_8859_1));
-            if (pruneCurrent && jobs.contains("dev.idroid.installd") &&
-                    jobs.contains("dev.idroid.dns") == new File(root, "usr/libexec/idroid-dns").exists() &&
-                    jobs.contains("dev.idroid.bt") == new File(root, "usr/libexec/idroid-bt").exists()) return;
-            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-            if (!fwprep.exists()) {
-                Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
-                return;
+            String stampStr = stamp.exists() ? new String(readAll(stamp), java.nio.charset.StandardCharsets.ISO_8859_1) : "";
+            boolean pruneCurrent = "p1-2-v7\n".equals(stampStr) || "p1-2-v8\n".equals(stampStr);
+            if (!pruneCurrent || !jobs.contains("dev.idroid.installd") ||
+                    jobs.contains("dev.idroid.dns") != new File(root, "usr/libexec/idroid-dns").exists()) {
+                File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+                if (fwprep.exists()) {
+                    Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
+                            .redirectErrorStream(true)
+                            .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
+                            .start();
+                    if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+                    else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+                }
             }
-            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
-                    .redirectErrorStream(true)
-                    .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
-                    .start();
-            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+            applyCarPlayAndBluetoothOverlay(root);
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    private static final String CARPLAY_BT_STAMP = "carplay-bt-v2\n";
+    private static final String[] REENABLED_CARPLAY_KEYS = {
+            "/System/Library/LaunchDaemons/com.apple.accessoryd.plist",
+            "/System/Library/LaunchDaemons/com.apple.caraccessoryd.plist",
+            "/System/Library/LaunchDaemons/com.apple.carkitd.plist",
+    };
+    private static final String[] REENABLED_CARPLAY_LABELS = {
+            "com.apple.accessoryd",
+            "com.apple.caraccessoryd",
+            "com.apple.carkitd",
+    };
+    private static final String[] DEFAULT_BT_MACH_SERVICES = {
+            "com.apple.server.bluetooth.general.xpc",
+            "com.apple.server.bluetooth.le.att.xpc",
+            "com.apple.server.bluetooth.le.pipe.xpc",
+            "com.apple.server.bluetooth.classic.xpc",
+            "com.apple.server.bluetooth.bbprovider.xpc",
+            "com.apple.server.bluetooth",
+            "com.apple.bluetooth.xpc",
+            "com.apple.bluetooth.cloudkit.xpc",
+            "com.apple.bluetooth.BTPacketLogger",
+            "com.apple.bluetooth.BTPacketLogger.ios",
+            "com.apple.BTAudioHALPlugin.xpc",
+            "com.apple.ExposureNotification",
+            "com.apple.ULLAConcierge.xpc.diagnostics",
+            "com.apple.usernotifications.delegate.com.apple.ExposureNotification.UserNotification",
+            "com.apple.wirelessproxd",
+            "dev.idroid.bt.service",
+    };
+
+    @SuppressWarnings("unchecked")
+    private static void applyCarPlayAndBluetoothOverlay(File root) throws IOException {
+        File btBin = new File(root, "usr/libexec/idroid-bt");
+        if (!btBin.exists()) return;
+        File cache = new File(root, "System/Library/xpc/launchd.plist");
+        File overlayStamp = new File(root, "System/Library/xpc/.launchd.carplay");
+        if (overlayStamp.exists() && CARPLAY_BT_STAMP.equals(
+                new String(readAll(overlayStamp), java.nio.charset.StandardCharsets.ISO_8859_1))) {
+            return;
+        }
+        Object parsed = BPlist.parse(readAll(cache));
+        if (!(parsed instanceof java.util.Map)) return;
+        java.util.Map<String, Object> doc = (java.util.Map<String, Object>) parsed;
+        Object ldsRaw = doc.get("LaunchDaemons");
+        if (!(ldsRaw instanceof java.util.Map)) return;
+        java.util.Map<String, Object> lds = (java.util.Map<String, Object>) ldsRaw;
+
+        java.util.Map<String, Object> origLds = null;
+        File origFile = new File(root, "System/Library/xpc/launchd.plist.orig");
+        if (origFile.exists()) {
+            try {
+                Object op = BPlist.parse(readAll(origFile));
+                if (op instanceof java.util.Map) {
+                    Object ol = ((java.util.Map<String, Object>) op).get("LaunchDaemons");
+                    if (ol instanceof java.util.Map) origLds = (java.util.Map<String, Object>) ol;
+                }
+            } catch (IOException ignored) {
+            }
+        }
+
+        if (origLds != null) {
+            for (String key : REENABLED_CARPLAY_KEYS) {
+                Object rawJob = origLds.get(key);
+                if (rawJob instanceof java.util.Map) {
+                    java.util.Map<String, Object> job = new java.util.LinkedHashMap<>((java.util.Map<String, Object>) rawJob);
+                    job.remove("RunAtLoad");
+                    job.remove("KeepAlive");
+                    job.remove("LaunchEvents");
+                    lds.put(key, job);
+                }
+            }
+        }
+
+        java.util.Map<String, Object> btServices = new java.util.LinkedHashMap<>();
+        for (String svc : DEFAULT_BT_MACH_SERVICES) {
+            btServices.put(svc, Boolean.TRUE);
+        }
+        String btdKey = "/System/Library/LaunchDaemons/com.apple.bluetoothd.plist";
+        Object btdSource = origLds != null && origLds.get(btdKey) != null ? origLds.get(btdKey) : lds.get(btdKey);
+        if (btdSource instanceof java.util.Map) {
+            Object ms = ((java.util.Map<String, Object>) btdSource).get("MachServices");
+            if (ms instanceof java.util.Map) {
+                btServices.putAll((java.util.Map<String, Object>) ms);
+            }
+        }
+        btServices.put("dev.idroid.bt.service", Boolean.TRUE);
+        lds.remove(btdKey);
+
+        java.util.Map<String, Object> btJob = new java.util.LinkedHashMap<>();
+        btJob.put("Label", "dev.idroid.bt");
+        btJob.put("ProgramArguments", new java.util.ArrayList<Object>(Arrays.asList("/usr/libexec/idroid-bt")));
+        btJob.put("UserName", "mobile");
+        btJob.put("RunAtLoad", Boolean.TRUE);
+        btJob.put("KeepAlive", Boolean.TRUE);
+        btJob.put("MachServices", btServices);
+        lds.put("/System/Library/LaunchDaemons/dev.idroid.bt.plist", btJob);
+
+        byte[] outBytes = BPlist.write(doc);
+        File tmpCache = new File(cache.getPath() + ".tmp");
+        try (OutputStream out = new FileOutputStream(tmpCache)) {
+            out.write(outBytes);
+        }
+        if (!tmpCache.renameTo(cache)) throw new IOException("cannot replace launchd.plist");
+
+        patchDisabledPlist(new File(root, "private/var/db/com.apple.xpc.launchd/disabled.plist"));
+
+        try (OutputStream out = new FileOutputStream(overlayStamp)) {
+            out.write(CARPLAY_BT_STAMP.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        }
+        Log.i(TAG, "updated launchd.plist for idroid-bt + CarPlay daemons");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void patchDisabledPlist(File disabledFile) {
+        if (!disabledFile.exists()) return;
+        try {
+            byte[] raw = readAll(disabledFile);
+            if (BPlist.isBinaryPlist(raw)) {
+                Object parsed = BPlist.parse(raw);
+                if (parsed instanceof java.util.Map) {
+                    java.util.Map<String, Object> map = (java.util.Map<String, Object>) parsed;
+                    for (String lbl : REENABLED_CARPLAY_LABELS) map.remove(lbl);
+                    map.put("com.apple.bluetoothd", Boolean.TRUE);
+                    byte[] out = BPlist.write(map);
+                    File tmp = new File(disabledFile.getPath() + ".tmp");
+                    try (OutputStream os = new FileOutputStream(tmp)) { os.write(out); }
+                    tmp.renameTo(disabledFile);
+                }
+                return;
+            }
+            String xml = new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+            for (String lbl : REENABLED_CARPLAY_LABELS) {
+                xml = xml.replace("\t<key>" + lbl + "</key>\n\t<true/>\n", "");
+                xml = xml.replace("<key>" + lbl + "</key><true/>", "");
+            }
+            if (!xml.contains("<key>com.apple.bluetoothd</key>")) {
+                int end = xml.lastIndexOf("</dict>");
+                if (end > 0) {
+                    xml = xml.substring(0, end)
+                            + "\t<key>com.apple.bluetoothd</key>\n\t<true/>\n"
+                            + xml.substring(end);
+                }
+            }
+            File tmp = new File(disabledFile.getPath() + ".tmp");
+            try (OutputStream os = new FileOutputStream(tmp)) {
+                os.write(xml.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            tmp.setReadable(true, false);
+            tmp.renameTo(disabledFile);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot patch disabled.plist", e);
         }
     }
 

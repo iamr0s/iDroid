@@ -46,8 +46,10 @@ public final class MainActivity extends Activity {
         panel = new PanelView(this);
         sensors = new HostSensors(this);
         hostNetwork = new HostNetwork(this);
-        hostBluetooth = new HostBluetooth(this);
-        hostWifi = new HostWifi(this);
+        hostBluetooth = HostBluetooth.getInstance(this);
+        hostWifi = HostWifi.getInstance(this);
+        hostBluetooth.start();
+        hostWifi.start();
         link = new PanelLink(panelListener());
         panel.setLink(link);
         sensors.setLink(link);
@@ -213,8 +215,9 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
-        hostWifi.stop();
-        hostBluetooth.stop();
+        // Keep hostWifi (port 27045) and hostBluetooth (port 27044) alive across Activity
+        // pauses/stops (such as Android's WifiNetworkSpecifier or Bluetooth pairing dialogs)
+        // because ikernel and guest daemons continue running in the background.
         hostNetwork.stop();
         sensors.stop();
         sound.stop();

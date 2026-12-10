@@ -31,6 +31,7 @@
 #include "signals.h"
 #include "vm.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap { void set_host_network(bool online, uint32_t transport, uint32_t flags); }
 
 namespace idroid::iokit {
@@ -626,6 +627,9 @@ void add_host_devices() {
     ctrl.chain = {"AppleBCMWLANCore", "IO80211Controller", "IONetworkController", "IOService", "IORegistryEntry", "OSObject"};
     ctrl.id = ++top;
     ctrl.planes = 3;
+    Value ctrl_mac;
+    ctrl_mac.t = Value::kData;
+    ctrl_mac.s.assign("\x02\x00\x00\x00\x00\x01", 6);
     ctrl.props.t = Value::kDict;
     ctrl.props.dict = {
         {"IOClass", make_str("AppleBCMWLANCore")},
@@ -633,6 +637,8 @@ void add_host_devices() {
         {"IO80211HardwareVersion", make_str("Broadcom")},
         {"IO80211DriverVersion", make_str("1.0")},
         {"IOModel", make_str("Wireless Network Adapter (802.11 a/b/g/n/ac/ax)")},
+        {"WiFiHardwareHealthy", make_bool(true)},
+        {"IOMACAddress", std::move(ctrl_mac)},
     };
     ctrl.parent = dt_parent;
     int ctrl_idx = static_cast<int>(g_nodes.size());
@@ -653,11 +659,14 @@ void add_host_devices() {
         {"IOClass", make_str("IO80211Interface")},
         {"IOUserClientClass", make_str("IO80211APIUserClient")},
         {"BSD Name", make_str("en0")},
+        {"IOInterfaceName", make_str("en0")},
         {"IOInterfaceNamePrefix", make_str("en")},
+        {"IOInterfaceType", make_num(6)},
         {"IOInterfaceUnit", make_num(0)},
         {"IOPrimaryInterface", make_bool(true)},
         {"IOBuiltin", make_bool(true)},
-        {"IO80211InterfaceRole", make_num(1)},
+        {"IO80211InterfaceRole", make_str("Infrastructure")},
+        {"WiFiHardwareHealthy", make_bool(true)},
         {"IO80211HardwareVersion", make_str("Broadcom")},
         {"IO80211DriverVersion", make_str("1.0")},
         {"IOMACAddress", std::move(mac)},
@@ -665,6 +674,31 @@ void add_host_devices() {
     iface.parent = ctrl_idx;
     g_nodes[ctrl_idx].children.push_back(static_cast<int>(g_nodes.size()));
     g_nodes.push_back(std::move(iface));
+
+    // Publish IONetworkStack so configd's InterfaceNamer names en0 immediately
+    // instead of stalling SCNetworkInterfaceCopyAll() for WaitStackTimeout (60s).
+    int res_parent = platform;
+    for (size_t i = 0; i < g_nodes.size(); ++i) {
+      if (g_nodes[i].name == "IOResources" || g_nodes[i].cls == "IOResources") {
+        res_parent = static_cast<int>(i);
+        break;
+      }
+    }
+    Node ns;
+    ns.name = ns.cls = "IONetworkStack";
+    ns.chain = {"IONetworkStack", "IOService", "IORegistryEntry", "OSObject"};
+    ns.id = ++top;
+    ns.planes = 1;
+    ns.props.t = Value::kDict;
+    ns.props.dict = {
+        {"IOClass", make_str("IONetworkStack")},
+        {"IOProviderClass", make_str("IOResources")},
+        {"IOMatchCategory", make_str("IONetworkStack")},
+        {"IOUserClientClass", make_str("IONetworkStackUserClient")},
+    };
+    ns.parent = res_parent;
+    g_nodes[res_parent].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(ns));
   }
 }
 
@@ -1608,8 +1642,7 @@ void input_from_host(const hostlink::Input& in) {
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
          cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "AppleSmartBattery" ||
-         cls == "IOMobileFramebufferShim" || cls == "IO80211Interface" || cls == "AppleBCMWLANCore" ||
-         cls == "IO80211Controller" || cls == "IO80211APIUserClient";
+         cls == "IOMobileFramebufferShim" || cls == "IONetworkStack" || cls == "IONetworkStackUserClient";
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -2030,6 +2063,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!need_node()) return true;
       uint32_t type = rd.u32();
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
+      if (conforms(g_nodes[node], "IO80211Controller") || conforms(g_nodes[node], "IO80211Interface")) {
+        // Refuse IO80211APIUserClient so IO80211.framework takes Apple80211BindToInterfaceWithIOCTL.
+        out.ret = kIOReturnUnsupported;
+        return true;
+      }
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
         // A shared event's port: no connection of this process's, an object every process
         // that is handed it reads the same.

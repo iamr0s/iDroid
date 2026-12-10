@@ -13,6 +13,7 @@
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/xattr.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -1070,8 +1071,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return host(ioctl(static_cast<int>(a[0]), 0x5413, gp<void>(a[2])));
       }
       switch (static_cast<uint32_t>(a[1])) {
-        case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
+        case 0x800c6502u: {  // SIOCSKEVFILT: the kernel event socket's filter
+          Sys wr;
+          (void)wifi_ioctl(static_cast<int>(a[0]), 0x800c6502u, a[2], &wr);
           return Sys::ok();
+        }
         case 0xc0644e03u:  // CTLIOCGINFO (struct ctl_info: id, name[96]): any name has id 1
           if (a[2]) { uint32_t id = 1; memcpy(gp<void>(a[2]), &id, 4); }
           return Sys::ok();
@@ -1091,6 +1095,65 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0x40046501u:  // SIOCGKEVID: the id of the last event
           if (a[2]) memset(gp<void>(a[2]), 0, 4);
           return Sys::ok();
+        // Darwin PTY & raw termios ioctls (used by idroid-bt openpty() and accessoryd/iapd com-ports)
+        case 0x20007454u:  // TIOCPTYGRANT
+          return Sys::ok();
+        case 0x20007452u: {  // TIOCPTYUNLK -> Linux TIOCSPTLCK(0) + raw master discipline
+          int fd = static_cast<int>(a[0]), zero = 0;
+          if (ioctl(fd, 0x40045431u, &zero) != 0) return Sys::fail(d::err(errno));
+          struct termios tio;
+          if (tcgetattr(fd, &tio) == 0) {
+            cfmakeraw(&tio);
+            tcsetattr(fd, TCSANOW, &tio);
+          }
+          return Sys::ok();
+        }
+        case 0x40807453u: {  // TIOCPTYGNAME (128-byte buffer) -> Linux TIOCGPTN ("/dev/pts/%u")
+          unsigned int ptn = 0;
+          if (ioctl(static_cast<int>(a[0]), 0x80045430u, &ptn) != 0) return Sys::fail(d::err(errno));
+          char name[128] = {};
+          snprintf(name, sizeof name, "/dev/pts/%u", ptn);
+          if (a[2]) memcpy(gp<void>(a[2]), name, sizeof name);
+          return Sys::ok();
+        }
+        case 0x40487413u: {  // TIOCGETA (72-byte Darwin struct termios)
+          int fd = static_cast<int>(a[0]);
+          struct termios ltio;
+          if (tcgetattr(fd, &ltio) != 0) return Sys::fail(d::ENOTTY_);
+          cfmakeraw(&ltio);
+          tcsetattr(fd, TCSANOW, &ltio);
+          if (a[2]) {
+            uint64_t dtio[9] = {};
+            dtio[2] = 0x0000cb00ULL;  // CS8 | CREAD | CLOCAL
+            reinterpret_cast<uint8_t*>(&dtio[4])[16] = 1;  // VMIN = 1
+            dtio[7] = 115200;
+            dtio[8] = 115200;
+            memcpy(gp<void>(a[2]), dtio, 72);
+          }
+          return Sys::ok();
+        }
+        case 0x80487414u:  // TIOCSETA
+        case 0x80487415u:  // TIOCSETAW
+        case 0x80487416u: {  // TIOCSETAF
+          int fd = static_cast<int>(a[0]);
+          struct termios ltio;
+          if (tcgetattr(fd, &ltio) != 0) return Sys::fail(d::ENOTTY_);
+          cfmakeraw(&ltio);
+          tcsetattr(fd, TCSANOW, &ltio);
+          return Sys::ok();
+        }
+        case 0x80047410u:  // TIOCFLUSH
+        case 0x2000745eu:  // TIOCDRAIN
+        case 0x2000740du:  // TIOCEXCL
+        case 0x2000740eu:  // TIOCNXCL
+        case 0x80047404u:  // TIOCMODS
+          return Sys::ok();
+        case 0x40047403u:  // TIOCMODG
+        case 0x4004746au: {  // TIOCMGET
+          uint32_t m = 0x066;  // TIOCM_DTR | TIOCM_RTS | TIOCM_CTS | TIOCM_CAR
+          if (a[2]) memcpy(gp<void>(a[2]), &m, 4);
+          return Sys::ok();
+        }
       }
       if (Sys wr; wifi_ioctl(static_cast<int>(a[0]), static_cast<uint32_t>(a[1]), a[2], &wr)) {
         return wr;

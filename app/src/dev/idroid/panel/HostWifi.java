@@ -40,6 +40,14 @@ import java.util.Map;
 final class HostWifi {
     private static final String TAG = "iDroid";
     static final int PORT = 27045;
+    private static HostWifi instance;
+
+    static synchronized HostWifi getInstance(Context context) {
+        if (instance == null) {
+            instance = new HostWifi(context.getApplicationContext());
+        }
+        return instance;
+    }
 
     private final Context context;
     private final WifiManager wifi;

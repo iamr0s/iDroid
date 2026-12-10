@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v7\n"
+const launchdPruneVersion = "p1-2-v8\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -73,8 +73,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.facemetricsd",
 	"com.apple.nearbyd",
 	"com.apple.wirelessinsightsd",
-	"com.apple.accessoryd",
-	"com.apple.caraccessoryd",
 	"com.apple.dockaccessoryd",
 	"com.apple.nfcd",
 
@@ -210,7 +208,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.sharingd",
 	"com.apple.cloudpaird",
 	"com.apple.coreservices.useractivityd",
-	"com.apple.carkitd",
 	"com.apple.deviceaccessd",
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
@@ -267,6 +264,9 @@ var launchdReenabledLabels = []string{
 	"com.apple.dasd",
 	"com.apple.assistantd",
 	"com.apple.AccessibilityUIServer",
+	"com.apple.accessoryd",
+	"com.apple.caraccessoryd",
+	"com.apple.carkitd",
 }
 
 // Non-default system wallpaper and StandBy (Ambient) Poster extensions removed from
@@ -323,7 +323,6 @@ var launchdCoreKeepLabels = map[string]bool{
 	"com.apple.devicerecoveryassistant":          true,
 	"com.apple.dhcp6d":                           true,
 	"com.apple.sntpd":                            true,
-	"com.apple.bluetoothd":                       true,
 	"com.apple.wifid":                            true,
 	"com.apple.WirelessRadioManager":             true,
 	"com.apple.PerfPowerServices":                true,
@@ -429,6 +428,7 @@ func pruneLaunchdDoc(doc map[string]any) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const btJobKey = "/System/Library/LaunchDaemons/dev.idroid.bt.plist"
+const appleBtJobKey = "/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
@@ -485,11 +485,40 @@ func ensureOwnJobs(root string) error {
 	}
 	_, btErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-bt"))
 	if btErr == nil {
+		btServices := map[string]any{
+			"com.apple.server.bluetooth.general.xpc":                                               true,
+			"com.apple.server.bluetooth.le.att.xpc":                                                true,
+			"com.apple.server.bluetooth.le.pipe.xpc":                                               true,
+			"com.apple.server.bluetooth.classic.xpc":                                               true,
+			"com.apple.server.bluetooth.bbprovider.xpc":                                            true,
+			"com.apple.server.bluetooth":                                                           true,
+			"com.apple.bluetooth.xpc":                                                              true,
+			"com.apple.bluetooth.cloudkit.xpc":                                                     true,
+			"com.apple.bluetooth.BTPacketLogger":                                                   true,
+			"com.apple.bluetooth.BTPacketLogger.ios":                                               true,
+			"com.apple.BTAudioHALPlugin.xpc":                                                       true,
+			"com.apple.ExposureNotification":                                                       true,
+			"com.apple.ULLAConcierge.xpc.diagnostics":                                              true,
+			"com.apple.usernotifications.delegate.com.apple.ExposureNotification.UserNotification": true,
+			"com.apple.wirelessproxd":                                                              true,
+			"dev.idroid.bt.service":                                                                true,
+		}
+		if appleBt, ok := lds[appleBtJobKey].(map[string]any); ok {
+			if ms, ok := appleBt["MachServices"].(map[string]any); ok {
+				for k, v := range ms {
+					btServices[k] = v
+				}
+			}
+			delete(lds, appleBtJobKey)
+			changed = true
+		}
 		btJob := map[string]any{
 			"Label":            "dev.idroid.bt",
 			"ProgramArguments": []any{"/usr/libexec/idroid-bt"},
 			"UserName":         "mobile",
-			"MachServices":     map[string]any{"dev.idroid.bt.service": true},
+			"RunAtLoad":        true,
+			"KeepAlive":        true,
+			"MachServices":     btServices,
 		}
 		changed = changed || !reflect.DeepEqual(lds[btJobKey], btJob)
 		lds[btJobKey] = btJob

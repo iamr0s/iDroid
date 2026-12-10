@@ -14,6 +14,7 @@
 
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
+Sys net_iflist(int op, int af, uint64_t oldp, uint64_t oldlenp);
 namespace {
 
 namespace d = idroid::darwin;
@@ -295,6 +296,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   }
   const Entry* e = by_oid(name, n);
   if (!e) {
+    if (n >= 5 && name[0] == 4 && name[1] == 17 && (name[4] == 3 || name[4] == 6)) {
+      // CTL_NET (4), PF_ROUTE (17), 0, af, NET_RT_IFLIST (3) / NET_RT_IFLIST2 (6)
+      return net_iflist(name[4], name[3], a[2], a[3]);
+    }
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
       ILOG(kMissing, "sysctl kern.proc %d", n > 2 ? name[2] : -1);
       if (a[3]) { uint64_t z = 0; memcpy(reinterpret_cast<void*>(a[3]), &z, 8); }
