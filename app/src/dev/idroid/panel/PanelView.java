@@ -541,6 +541,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         switch (action) {
             case MotionEvent.ACTION_DOWN:
+                // Self-heal any leaked finger slots if a previous gesture was swallowed by the OEM system bar.
+                if (e.getPointerCount() == 1) {
+                    long at = timeOf(e);
+                    for (int f = 0; f < MAX_FINGERS; ++f) {
+                        if (pointerOfFinger[f] >= 0) {
+                            link.touch(at, f, PanelLink.CANCEL, 0.5f, 0.5f);
+                            pointerOfFinger[f] = -1;
+                        }
+                    }
+                }
+                // fall through
             case MotionEvent.ACTION_POINTER_DOWN: {
                 int i = e.getActionIndex();
                 int f = fingerOf(e.getPointerId(i), true);
@@ -572,10 +583,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 break;
             }
             case MotionEvent.ACTION_CANCEL:
-                for (int i = 0; i < e.getPointerCount(); ++i) {
-                    int f = fingerOf(e.getPointerId(i), false);
-                    if (f >= 0) {
-                        send(timeOf(e), f, PanelLink.CANCEL, e.getX(i), e.getY(i));
+                for (int f = 0; f < MAX_FINGERS; ++f) {
+                    if (pointerOfFinger[f] >= 0) {
+                        link.touch(timeOf(e), f, PanelLink.CANCEL, 0.5f, 0.5f);
                         pointerOfFinger[f] = -1;
                     }
                 }

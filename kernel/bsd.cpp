@@ -45,6 +45,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a);
 Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
+bool wifi_ioctl(int fd, uint32_t req, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
@@ -1090,6 +1091,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0x40046501u:  // SIOCGKEVID: the id of the last event
           if (a[2]) memset(gp<void>(a[2]), 0, 4);
           return Sys::ok();
+      }
+      if (Sys wr; wifi_ioctl(static_cast<int>(a[0]), static_cast<uint32_t>(a[1]), a[2], &wr)) {
+        return wr;
       }
       if (struct stat img; (static_cast<uint32_t>(a[1]) & 0xff00) == ('d' << 8) &&
                            fd_is_disk(static_cast<int>(a[0]), &img)) {

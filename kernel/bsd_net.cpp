@@ -11,8 +11,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "darwin.h"
 #include "shm.h"
@@ -240,8 +244,8 @@ Sys necp_action(const uint64_t* a) {
     auto* hs = shm::host_state();
     uint32_t tr = hs ? hs->net_transport.load(std::memory_order_relaxed) : g_host_net_transport.load(std::memory_order_relaxed);
     uint32_t nflags = hs ? hs->net_flags.load(std::memory_order_relaxed) : g_host_net_flags.load(std::memory_order_relaxed);
-    // NECP interface types: 1=Wifi, 2=Cellular, 3=Wired (upstream used 3; map Wi-Fi->1/3 safely, Cellular->2).
-    uint32_t necp_type = (tr == 2) ? 2u : 3u;
+    // NECP interface types: 1=Wifi, 2=Cellular, 3=Wired.
+    uint32_t necp_type = (tr == 1) ? 1u : (tr == 2) ? 2u : 3u;
     uint32_t if_flags = 0x1400u | ((nflags & 1u) ? 0x0001u : 0u);
     Interface iface{"en0", kInterfaceIndex, 1, necp_type, 0, if_flags, 1500};
     memset(buf, 0, size);
@@ -289,6 +293,440 @@ void set_host_network(bool online, uint32_t transport, uint32_t flags) {
   g_host_net_transport.store(transport, std::memory_order_relaxed);
   g_host_net_flags.store(flags, std::memory_order_relaxed);
   g_host_net_seen.store(true, std::memory_order_relaxed);
+}
+
+namespace {
+constexpr uint16_t kHostWifiPort = 27045;
+
+struct HostWifiNet {
+  std::string ssid;
+  uint8_t bssid[6]{};
+  int32_t rssi = -70;
+  int32_t freq = 2412;
+  int32_t channel = 1;
+  std::string security;
+};
+
+struct HostWifiState {
+  bool enabled = true;
+  bool connected = false;
+  std::string ssid;
+  uint8_t bssid[6]{};
+  int32_t rssi = -100;
+  int32_t freq = 0;
+  int32_t channel = 0;
+  int32_t link_speed = 0;
+  uint32_t ip_be = 0;
+};
+
+std::mutex g_wifi_mu;
+std::vector<HostWifiNet> g_wifi_scan_cache;
+size_t g_wifi_scan_cursor = 0;
+
+std::string host_wifi_rpc(const std::string& req_json) {
+  int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return {};
+  timeval tv{};
+  tv.tv_sec = 0;
+  tv.tv_usec = 500000;  // 500ms timeout so ioctl never hangs
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  sockaddr_in sa{};
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(kHostWifiPort);
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0) {
+    close(fd);
+    return {};
+  }
+  std::string line = req_json + "\n";
+  if (send(fd, line.data(), line.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(line.size())) {
+    close(fd);
+    return {};
+  }
+  std::string out;
+  char buf[4096];
+  ssize_t r;
+  while ((r = recv(fd, buf, sizeof buf, 0)) > 0) {
+    out.append(buf, static_cast<size_t>(r));
+    if (out.find('\n') != std::string::npos || out.size() > 65536) break;
+  }
+  close(fd);
+  return out;
+}
+
+std::string json_str(const std::string& s, const char* key, size_t start = 0, size_t end = std::string::npos) {
+  std::string pat = std::string("\"") + key + "\":\"";
+  size_t p = s.find(pat, start);
+  if (p == std::string::npos || (end != std::string::npos && p >= end)) return {};
+  p += pat.size();
+  std::string out;
+  while (p < s.size() && (end == std::string::npos || p < end)) {
+    char c = s[p++];
+    if (c == '\\' && p < s.size()) {
+      out.push_back(s[p++]);
+    } else if (c == '"') {
+      break;
+    } else {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+int32_t json_int(const std::string& s, const char* key, int32_t def = 0, size_t start = 0, size_t end = std::string::npos) {
+  std::string pat = std::string("\"") + key + "\":";
+  size_t p = s.find(pat, start);
+  if (p == std::string::npos || (end != std::string::npos && p >= end)) return def;
+  p += pat.size();
+  return static_cast<int32_t>(strtol(s.c_str() + p, nullptr, 10));
+}
+
+bool json_bool(const std::string& s, const char* key, bool def = false, size_t start = 0, size_t end = std::string::npos) {
+  std::string pat = std::string("\"") + key + "\":";
+  size_t p = s.find(pat, start);
+  if (p == std::string::npos || (end != std::string::npos && p >= end)) return def;
+  p += pat.size();
+  if (s.compare(p, 4, "true") == 0) return true;
+  if (s.compare(p, 5, "false") == 0) return false;
+  return def;
+}
+
+void parse_mac(const std::string& mac, uint8_t out[6]) {
+  memset(out, 0, 6);
+  unsigned v[6]{};
+  if (sscanf(mac.c_str(), "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6) {
+    for (int i = 0; i < 6; ++i) out[i] = static_cast<uint8_t>(v[i]);
+  }
+}
+
+HostWifiState query_host_wifi_state() {
+  HostWifiState st;
+  std::string resp = host_wifi_rpc("{\"op\":\"state\"}");
+  if (resp.empty()) return st;
+  st.enabled = json_bool(resp, "enabled", true);
+  st.connected = json_bool(resp, "connected", false);
+  st.ssid = json_str(resp, "ssid");
+  parse_mac(json_str(resp, "bssid"), st.bssid);
+  st.rssi = json_int(resp, "rssi", -100);
+  st.freq = json_int(resp, "freq", 0);
+  st.channel = json_int(resp, "channel", 0);
+  st.link_speed = json_int(resp, "link_speed", 0);
+  std::string ip = json_str(resp, "ip");
+  in_addr ia{};
+  if (!ip.empty() && inet_pton(AF_INET, ip.c_str(), &ia) == 1) st.ip_be = ia.s_addr;
+  return st;
+}
+
+void refresh_host_wifi_scan() {
+  std::string resp = host_wifi_rpc("{\"op\":\"scan\"}");
+  std::vector<HostWifiNet> nets;
+  size_t arr = resp.find("\"networks\":[");
+  if (arr != std::string::npos) {
+    size_t pos = arr + 12;
+    while (true) {
+      size_t obj = resp.find('{', pos);
+      if (obj == std::string::npos) break;
+      size_t end = resp.find('}', obj);
+      if (end == std::string::npos) break;
+      HostWifiNet net;
+      net.ssid = json_str(resp, "ssid", obj, end);
+      parse_mac(json_str(resp, "bssid", obj, end), net.bssid);
+      net.rssi = json_int(resp, "rssi", -70, obj, end);
+      net.freq = json_int(resp, "freq", 2412, obj, end);
+      net.channel = json_int(resp, "channel", 1, obj, end);
+      net.security = json_str(resp, "security", obj, end);
+      if (!net.ssid.empty()) nets.push_back(std::move(net));
+      pos = end + 1;
+    }
+  }
+  std::lock_guard<std::mutex> lk(g_wifi_mu);
+  g_wifi_scan_cache = std::move(nets);
+  g_wifi_scan_cursor = 0;
+}
+
+struct Apple80211Req {
+  char if_name[16];
+  uint32_t type;
+  int32_t val;
+  uint32_t len;
+  uint32_t pad;
+  uint64_t data;
+};
+static_assert(sizeof(Apple80211Req) == 40);
+
+struct Apple80211Channel {
+  uint32_t version;
+  uint32_t channel;
+  uint32_t flags;
+};
+
+struct Apple80211ScanResult {
+  uint32_t version;
+  Apple80211Channel channel;
+  int32_t rssi;
+  int32_t noise;
+  uint16_t beacon_interval;
+  uint16_t cap;
+  uint8_t bssid[6];
+  uint8_t nr_rates;
+  uint8_t pad0;
+  uint32_t rates[15];
+  uint32_t ssid_len;
+  uint8_t ssid[32];
+  uint32_t age;
+  uint32_t ie_len;
+  uint64_t ie;
+};
+
+uint32_t channel_flags(int32_t ch) {
+  // 0x2=20MHz, 0x8=2GHz, 0x10=5GHz
+  return ch > 14 ? (0x2u | 0x10u) : (0x2u | 0x8u);
+}
+}  // namespace
+
+bool wifi_ioctl(int /*fd*/, uint32_t req, uint64_t arg, Sys* out) {
+  if (!arg) return false;
+  switch (req) {
+    case 0xc0206911u:  // SIOCGIFFLAGS
+    case 0x80206910u:  // SIOCSIFFLAGS
+    case 0xc0206921u:  // SIOCGIFADDR
+    case 0xc0206933u:  // SIOCGIFMTU
+    case 0xc020695bu:  // SIOCGIFCAP
+    case 0xc02069adu:  // SIOCGIFFUNCTIONALTYPE
+    {
+      if (!vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+      auto* ifr = gp<char>(arg);
+      if (strncmp(ifr, "en0", 4) != 0) return false;
+      if (req == 0xc0206911u) {
+        int16_t fl = static_cast<int16_t>(0x8863);  // UP|BROADCAST|RUNNING|SIMPLEX|MULTICAST
+        memcpy(ifr + 16, &fl, sizeof fl);
+      } else if (req == 0xc0206933u) {
+        int32_t mtu = 1500;
+        memcpy(ifr + 16, &mtu, sizeof mtu);
+      } else if (req == 0xc020695bu) {
+        memset(ifr + 16, 0, 16);
+      } else if (req == 0xc02069adu) {
+        uint32_t ft = 2;  // IFRTYPE_FUNCTIONAL_WIFI_INFRA
+        memcpy(ifr + 16, &ft, sizeof ft);
+      } else if (req == 0xc0206921u) {
+        HostWifiState st = query_host_wifi_state();
+        uint8_t sin[16]{};
+        sin[0] = 16;
+        sin[1] = 2;  // AF_INET
+        memcpy(sin + 4, &st.ip_be, 4);
+        memcpy(ifr + 16, sin, 16);
+      }
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc0286938u: {  // SIOCGIFMEDIA
+      if (!vm::range_in_guest(arg, 40)) { *out = Sys::fail(d::EFAULT_); return true; }
+      auto* ifm = gp<char>(arg);
+      if (strncmp(ifm, "en0", 4) != 0) return false;
+      HostWifiState st = query_host_wifi_state();
+      int32_t current = 0x80;  // IFM_IEEE80211
+      int32_t mask = 0;
+      int32_t status = st.connected ? 0x3 : 0x1;  // IFM_AVALID | (IFM_ACTIVE)
+      int32_t active = 0x80;
+      int32_t count = 0;
+      memcpy(ifm + 16, &current, 4);
+      memcpy(ifm + 20, &mask, 4);
+      memcpy(ifm + 24, &status, 4);
+      memcpy(ifm + 28, &active, 4);
+      memcpy(ifm + 32, &count, 4);
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc02869c9u:  // SIOCGA80211
+    case 0x802869c8u:  // SIOCSA80211
+    {
+      if (!vm::range_in_guest(arg, sizeof(Apple80211Req))) { *out = Sys::fail(d::EFAULT_); return true; }
+      auto* r = gp<Apple80211Req>(arg);
+      if (strncmp(r->if_name, "en0", 4) != 0) return false;
+      const bool is_set = (req == 0x802869c8u);
+      auto write_data = [&](const void* src, size_t n) -> bool {
+        if (!r->data || r->len < n) return false;
+        if (!vm::range_in_guest(r->data, n)) return false;
+        memcpy(gp<void>(r->data), src, n);
+        r->len = static_cast<uint32_t>(n);
+        return true;
+      };
+      if (is_set) {
+        switch (r->type) {
+          case 10:  // APPLE80211_IOC_SCAN_REQ
+          case 86:  // APPLE80211_IOC_SCAN_REQ_MULTIPLE
+            refresh_host_wifi_scan();
+            *out = Sys::ok();
+            return true;
+          case 19:  // APPLE80211_IOC_POWER
+          case 5:   // POWERSAVE
+          case 6:   // PROTMODE
+          case 51:  // COUNTRY_CODE
+            *out = Sys::ok();
+            return true;
+          case 22:  // APPLE80211_IOC_DISASSOCIATE
+            (void)host_wifi_rpc("{\"op\":\"disconnect\"}");
+            *out = Sys::ok();
+            return true;
+          case 20: {  // APPLE80211_IOC_ASSOCIATE
+            // apple80211_assoc_data: version(4), ad_mode(2), ad_auth_lower(2), ad_auth_upper(2),
+            // ad_key(44), ad_ssid_len(4), ad_ssid[32] ...
+            if (r->data && r->len >= 96 && vm::range_in_guest(r->data, 96)) {
+              const auto* p = gp<uint8_t>(r->data);
+              uint32_t slen = 0;
+              memcpy(&slen, p + 56, 4);
+              if (slen > 0 && slen <= 32) {
+                std::string ssid(reinterpret_cast<const char*>(p + 60), slen);
+                std::string json = "{\"op\":\"connect\",\"ssid\":\"" + ssid + "\"}";
+                (void)host_wifi_rpc(json);
+              }
+            }
+            *out = Sys::ok();
+            return true;
+          }
+          default:
+            ILOG(kMissing, "apple80211 SET ioc %u", r->type);
+            *out = Sys::ok();
+            return true;
+        }
+      }
+      // GET (SIOCGA80211)
+      switch (r->type) {
+        case 1: {  // APPLE80211_IOC_SSID
+          HostWifiState st = query_host_wifi_state();
+          if (!st.connected || st.ssid.empty()) { r->len = 0; *out = Sys::ok(); return true; }
+          size_t n = std::min<size_t>(st.ssid.size(), 32);
+          if (!write_data(st.ssid.data(), n)) { *out = Sys::fail(d::EFAULT_); return true; }
+          *out = Sys::ok();
+          return true;
+        }
+        case 2: {  // APPLE80211_IOC_AUTH_TYPE
+          uint32_t d3[3] = {1, 1, 8};  // version=1, lower=OPEN, upper=WPA2_PSK
+          write_data(d3, sizeof d3);
+          *out = Sys::ok();
+          return true;
+        }
+        case 4: {  // APPLE80211_IOC_CHANNEL
+          HostWifiState st = query_host_wifi_state();
+          uint32_t ch = st.channel > 0 ? static_cast<uint32_t>(st.channel) : 1u;
+          struct { uint32_t version; Apple80211Channel ch; } cd{1, {1, ch, channel_flags(static_cast<int32_t>(ch))}};
+          write_data(&cd, sizeof cd);
+          *out = Sys::ok();
+          return true;
+        }
+        case 5: r->val = 0; *out = Sys::ok(); return true;   // POWERSAVE
+        case 6: r->val = 0; *out = Sys::ok(); return true;   // PROTMODE
+        case 7: r->val = 20; *out = Sys::ok(); return true;  // TXPOWER
+        case 8: {  // RATE
+          HostWifiState st = query_host_wifi_state();
+          r->val = st.link_speed > 0 ? st.link_speed : 54;
+          *out = Sys::ok();
+          return true;
+        }
+        case 9: {  // BSSID
+          HostWifiState st = query_host_wifi_state();
+          write_data(st.bssid, 6);
+          *out = Sys::ok();
+          return true;
+        }
+        case 11: {  // APPLE80211_IOC_SCAN_RESULT
+          std::lock_guard<std::mutex> lk(g_wifi_mu);
+          if (g_wifi_scan_cursor >= g_wifi_scan_cache.size()) {
+            *out = Sys::fail(d::EAGAIN_);
+            return true;
+          }
+          const HostWifiNet& net = g_wifi_scan_cache[g_wifi_scan_cursor++];
+          Apple80211ScanResult sr{};
+          sr.version = 1;
+          sr.channel = {1, static_cast<uint32_t>(net.channel > 0 ? net.channel : 1), channel_flags(net.channel)};
+          sr.rssi = net.rssi;
+          sr.noise = -95;
+          sr.beacon_interval = 100;
+          sr.cap = (net.security == "open") ? 0x0001u : 0x0011u;  // ESS | (PRIVACY)
+          memcpy(sr.bssid, net.bssid, 6);
+          sr.nr_rates = 2;
+          sr.rates[0] = 54;
+          sr.rates[1] = 130;
+          sr.ssid_len = static_cast<uint32_t>(std::min<size_t>(net.ssid.size(), 32));
+          memcpy(sr.ssid, net.ssid.data(), sr.ssid_len);
+          if (!write_data(&sr, sizeof sr)) { *out = Sys::fail(d::EFAULT_); return true; }
+          *out = Sys::ok();
+          return true;
+        }
+        case 12: {  // CARD_CAPABILITIES
+          struct { uint32_t version; uint8_t caps[11]; } cd{};
+          cd.version = 1;
+          cd.caps[0] = 0xFF;
+          cd.caps[1] = 0xFF;
+          cd.caps[2] = 0xFF;
+          write_data(&cd, sizeof cd);
+          *out = Sys::ok();
+          return true;
+        }
+        case 13: {  // STATE
+          HostWifiState st = query_host_wifi_state();
+          r->val = st.connected ? 4 : 0;  // APPLE80211_S_RUN : APPLE80211_S_INIT
+          *out = Sys::ok();
+          return true;
+        }
+        case 14: r->val = 0x30; *out = Sys::ok(); return true;  // PHY_MODE (11n|11ac)
+        case 15: r->val = 1; *out = Sys::ok(); return true;     // OP_MODE (STA)
+        case 16: {  // RSSI
+          HostWifiState st = query_host_wifi_state();
+          struct { uint32_t version; uint32_t num_radios; uint32_t unit; int32_t rssi[4]; int32_t agg; int32_t ext[4]; int32_t agg_ext; } rd{};
+          rd.version = 1;
+          rd.num_radios = 1;
+          rd.unit = 1;
+          rd.rssi[0] = st.rssi;
+          rd.agg = st.rssi;
+          write_data(&rd, sizeof rd);
+          *out = Sys::ok();
+          return true;
+        }
+        case 17: {  // NOISE
+          struct { uint32_t version; uint32_t num_radios; uint32_t unit; int32_t noise[4]; int32_t agg; int32_t ext[4]; int32_t agg_ext; } nd{};
+          nd.version = 1;
+          nd.num_radios = 1;
+          nd.unit = 1;
+          nd.noise[0] = -95;
+          nd.agg = -95;
+          write_data(&nd, sizeof nd);
+          *out = Sys::ok();
+          return true;
+        }
+        case 19: {  // POWER
+          HostWifiState st = query_host_wifi_state();
+          struct { uint32_t version; uint32_t num_radios; uint32_t power_state[4]; } pd{};
+          pd.version = 1;
+          pd.num_radios = 1;
+          pd.power_state[0] = st.enabled ? 1u : 0u;
+          write_data(&pd, sizeof pd);
+          *out = Sys::ok();
+          return true;
+        }
+        case 27: {  // SUPPORTED_CHANNELS
+          struct { uint32_t version; uint32_t count; Apple80211Channel ch[20]; } sc{};
+          static constexpr int32_t kChs[] = {1,2,3,4,5,6,7,8,9,10,11,36,40,44,48,149,153,157,161,165};
+          sc.version = 1;
+          sc.count = 20;
+          for (int i = 0; i < 20; ++i) sc.ch[i] = {1, static_cast<uint32_t>(kChs[i]), channel_flags(kChs[i])};
+          write_data(&sc, sizeof sc);
+          *out = Sys::ok();
+          return true;
+        }
+        case 28: r->val = 1; *out = Sys::ok(); return true;  // LOCALE
+        case 44: write_data("1.0", 4); *out = Sys::ok(); return true;        // DRIVER_VERSION
+        case 45: write_data("Broadcom", 9); *out = Sys::ok(); return true;   // HARDWARE_VERSION
+        case 51: write_data("CN", 3); *out = Sys::ok(); return true;         // COUNTRY_CODE
+        default:
+          ILOG(kMissing, "apple80211 GET ioc %u", r->type);
+          *out = Sys::fail(d::ENOTSUP_);
+          return true;
+      }
+    }
+  }
+  return false;
 }
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver

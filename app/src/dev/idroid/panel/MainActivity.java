@@ -25,6 +25,7 @@ public final class MainActivity extends Activity {
     private HostSensors sensors;
     private HostNetwork hostNetwork;
     private HostBluetooth hostBluetooth;
+    private HostWifi hostWifi;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -46,6 +47,7 @@ public final class MainActivity extends Activity {
         sensors = new HostSensors(this);
         hostNetwork = new HostNetwork(this);
         hostBluetooth = new HostBluetooth(this);
+        hostWifi = new HostWifi(this);
         link = new PanelLink(panelListener());
         panel.setLink(link);
         sensors.setLink(link);
@@ -62,15 +64,25 @@ public final class MainActivity extends Activity {
     }
 
     private void requestBluetoothPermissionsIfNeeded() {
-        if (android.os.Build.VERSION.SDK_INT < 31) return;
         java.util.ArrayList<String> need = new java.util.ArrayList<>();
-        if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
-                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            need.add(android.Manifest.permission.BLUETOOTH_CONNECT);
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                need.add(android.Manifest.permission.BLUETOOTH_CONNECT);
+            }
+            if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                need.add(android.Manifest.permission.BLUETOOTH_SCAN);
+            }
         }
-        if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN)
+        if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            need.add(android.Manifest.permission.BLUETOOTH_SCAN);
+            need.add(android.Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.NEARBY_WIFI_DEVICES)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            need.add(android.Manifest.permission.NEARBY_WIFI_DEVICES);
         }
         if (!need.isEmpty()) {
             requestPermissions(need.toArray(new String[0]), 27044);
@@ -194,12 +206,14 @@ public final class MainActivity extends Activity {
         sensors.start();
         hostNetwork.start();
         hostBluetooth.start();
+        hostWifi.start();
         sound = new AudioLink();
         sound.start();
     }
 
     @Override
     protected void onStop() {
+        hostWifi.stop();
         hostBluetooth.stop();
         hostNetwork.stop();
         sensors.stop();

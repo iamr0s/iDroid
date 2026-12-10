@@ -608,6 +608,55 @@ void add_host_devices() {
   add_hid_sensor("gyroscope", "Gyroscope", 0xFF00, 0x0009);
   add_hid_sensor("compass", "Compass", 0xFF00, 0x000A);
   add_hid_sensor("proximity", "Proximity", 0xFF00, 0x0008);
+
+  // 3. Virtual Wi-Fi controller & IO80211Interface (en0) bridged to HostWifi (127.0.0.1:27045)
+  {
+    Node ctrl;
+    ctrl.name = "wlan";
+    ctrl.cls = "AppleBCMWLANCore";
+    ctrl.chain = {"AppleBCMWLANCore", "IO80211Controller", "IONetworkController", "IOService", "IORegistryEntry", "OSObject"};
+    ctrl.id = ++top;
+    ctrl.planes = 1;
+    ctrl.props.t = Value::kDict;
+    ctrl.props.dict = {
+        {"IOClass", make_str("AppleBCMWLANCore")},
+        {"IOUserClientClass", make_str("IO80211APIUserClient")},
+        {"IO80211HardwareVersion", make_str("Broadcom")},
+        {"IO80211DriverVersion", make_str("1.0")},
+        {"IOModel", make_str("Wireless Network Adapter (802.11 a/b/g/n/ac/ax)")},
+    };
+    ctrl.parent = platform;
+    int ctrl_idx = static_cast<int>(g_nodes.size());
+    g_nodes[platform].children.push_back(ctrl_idx);
+    g_nodes.push_back(std::move(ctrl));
+
+    Node iface;
+    iface.name = "en0";
+    iface.cls = "IO80211Interface";
+    iface.chain = {"IO80211Interface", "IOEthernetInterface", "IONetworkInterface", "IOService", "IORegistryEntry", "OSObject"};
+    iface.id = ++top;
+    iface.planes = 1;
+    Value mac;
+    mac.t = Value::kData;
+    mac.s.assign("\x02\x00\x00\x00\x00\x01", 6);
+    iface.props.t = Value::kDict;
+    iface.props.dict = {
+        {"IOClass", make_str("IO80211Interface")},
+        {"IOUserClientClass", make_str("IO80211APIUserClient")},
+        {"BSD Name", make_str("en0")},
+        {"IOInterfaceNamePrefix", make_str("en")},
+        {"IOInterfaceUnit", make_num(0)},
+        {"IOPrimaryInterface", make_bool(true)},
+        {"IOBuiltin", make_bool(true)},
+        {"IO80211InterfaceRole", make_num(1)},
+        {"IO80211HardwareVersion", make_str("Broadcom")},
+        {"IO80211DriverVersion", make_str("1.0")},
+        {"IOMACAddress", std::move(mac)},
+    };
+    iface.parent = ctrl_idx;
+    g_nodes[ctrl_idx].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(iface));
+  }
 }
 
 void load() {
@@ -1549,7 +1598,9 @@ void input_from_host(const hostlink::Input& in) {
 // Accepting clients answer success with zeroed outputs of the sizes asked for.
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
-         cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "AppleSmartBattery" || cls == "IOMobileFramebufferShim";
+         cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "AppleSmartBattery" ||
+         cls == "IOMobileFramebufferShim" || cls == "IO80211Interface" || cls == "AppleBCMWLANCore" ||
+         cls == "IO80211Controller" || cls == "IO80211APIUserClient";
 }
 
 // The layout properties of an IOSurface creation dictionary.
