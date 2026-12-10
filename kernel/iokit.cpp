@@ -25,6 +25,7 @@
 #include "hostlink.h"
 #include "iosurface.h"
 #include "ipc.h"
+#include "shm.h"
 #include "log.h"
 #include "path.h"
 #include "signals.h"
@@ -506,14 +507,15 @@ Value make_num(uint64_t n, uint32_t bits = 64) {
 }
 
 Value battery_props() {
-  uint32_t level = g_battery.level.load(std::memory_order_relaxed);
+  auto* hs = shm::host_state();
+  uint32_t level = hs ? hs->battery_level.load(std::memory_order_relaxed) : g_battery.level.load(std::memory_order_relaxed);
   if (level > 100) level = 100;
-  uint32_t flags = g_battery.flags.load(std::memory_order_relaxed);
+  uint32_t flags = hs ? hs->battery_flags.load(std::memory_order_relaxed) : g_battery.flags.load(std::memory_order_relaxed);
   bool external = (flags & 1u) != 0;
   bool charging = (flags & 2u) != 0;
   bool full = (flags & 4u) != 0;
-  uint32_t mv = g_battery.voltage_mv.load(std::memory_order_relaxed);
-  int32_t temp = g_battery.temp_c100.load(std::memory_order_relaxed);
+  uint32_t mv = hs ? hs->battery_voltage_mv.load(std::memory_order_relaxed) : g_battery.voltage_mv.load(std::memory_order_relaxed);
+  int32_t temp = hs ? hs->battery_temp_c100.load(std::memory_order_relaxed) : g_battery.temp_c100.load(std::memory_order_relaxed);
   constexpr uint64_t kDesignMah = 3279;
   uint64_t raw_mah = kDesignMah * level / 100;
 
@@ -1159,8 +1161,9 @@ struct HidService {
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
-struct { bool down, from_edge; float x, y; } g_fingers[5];
+struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 uint32_t g_motion_seq = 0;
+std::atomic<bool> g_has_motion_clients{false};
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1170,6 +1173,7 @@ HidService* hid_service(int node) {
   h.node = node;
   if (const Value* v = g_nodes[node].props.get("PrimaryUsagePage")) h.usage_page = static_cast<uint32_t>(v->num);
   if (const Value* v = g_nodes[node].props.get("PrimaryUsage")) h.usage = static_cast<uint32_t>(v->num);
+  if (h.usage_page == 0xFF00) g_has_motion_clients.store(true, std::memory_order_release);
   g_hid.push_back(h);
   return &g_hid.back();
 }
@@ -1319,13 +1323,13 @@ constexpr uint32_t kHidOptAbsolute = 1;
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
 void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
-  if (finger >= 5 || phase > 2) return;
+  if (finger >= 5 || phase > 3) return;
   auto& f = g_fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
-  f.down = phase != 2;
-  enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4, kFromEdgeTip = 1u << 11 };  // kIOHIDDigitizerEvent*
+  f.down = phase < 2;
+  enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4, kCancel = 1u << 7, kFromEdgeTip = 1u << 11 };  // kIOHIDDigitizerEvent*
   constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptDisplayIntegrated = 1u << 19;
   constexpr uint32_t kDigitizer = 11, kHand = 3, kFinger = 2;
   uint32_t change = phase == 1 ? kPosition : (kRange | kTouch);
@@ -1341,6 +1345,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // recognizers read the flag from each sample, and one that needs some travel before it
   // begins (the Home gesture from the bottom edge) fails on moves without it.
   if (phase == 0) f.from_edge = f.x < kRimX || f.x > 1 - kRimX || f.y < kRimTopY || f.y > 1 - kRimBottomY;
+  if (phase == 3) change |= kCancel;
   if (f.from_edge) change |= kFromEdgeTip;
   bool any = false;
   for (auto& g : g_fingers) any |= g.down;
@@ -1457,15 +1462,73 @@ void input_from_host(const hostlink::Input& in) {
     return;
   }
   if (in.kind == hostlink::Input::kBattery) {
-    g_battery.level.store(in.a > 100 ? 100 : in.a, std::memory_order_relaxed);
+    uint32_t lvl = in.a > 100 ? 100 : in.a;
+    bool notify_change = false;
+    if (auto* hs = shm::host_state()) {
+      uint32_t prev_lvl = hs->battery_level.exchange(lvl, std::memory_order_relaxed);
+      uint32_t prev_fl = hs->battery_flags.exchange(in.b, std::memory_order_relaxed);
+      if (in.c > 0) hs->battery_voltage_mv.store(in.c, std::memory_order_relaxed);
+      hs->battery_temp_c100.store(static_cast<int32_t>(in.d), std::memory_order_relaxed);
+      uint32_t prev_seen = hs->battery_seen.exchange(1u, std::memory_order_relaxed);
+      notify_change = (prev_seen == 0 || prev_lvl != lvl || prev_fl != in.b);
+      if (notify_change) {
+        shm::HostState::BatteryInterest list[shm::HostState::kMaxBatteryInterest];
+        uint32_t n = 0;
+        {
+          shm::Hold h(hs->battery_interest_lock);
+          n = hs->battery_interest_count;
+          if (n > shm::HostState::kMaxBatteryInterest) n = shm::HostState::kMaxBatteryInterest;
+          for (uint32_t i = 0; i < n; ++i) list[i] = hs->battery_interest[i];
+        }
+        // OSNotificationHeader64 + IOServiceInterestContent64 (pack(4)): 24 + 72 + 12 = 108 bytes.
+        for (uint32_t i = 0; i < n; ++i) {
+          if (!list[i].port_id) continue;
+          uint8_t msg[108]{};
+          uint32_t bits = 19;      // MACH_MSG_TYPE_COPY_SEND
+          uint32_t msize = 108;
+          uint32_t msgid = 53;     // kOSNotificationMessageID
+          uint32_t csize = 12;     // sizeof(IOServiceInterestContent64)
+          uint32_t ntype = 160;    // kIOServiceMessageNotificationType
+          uint32_t mtype = 0xe0000130u;  // kIOMessageServicePropertyChange
+          memcpy(msg + 0, &bits, 4);
+          memcpy(msg + 4, &msize, 4);
+          memcpy(msg + 20, &msgid, 4);
+          memcpy(msg + 24, &csize, 4);
+          memcpy(msg + 28, &ntype, 4);
+          memcpy(msg + 32, list[i].ref, 64);
+          memcpy(msg + 96, &mtype, 4);
+          ipc::kernel_send_port_id(list[i].port_id, msg, sizeof msg);
+        }
+      }
+    }
+    g_battery.level.store(lvl, std::memory_order_relaxed);
     g_battery.flags.store(in.b, std::memory_order_relaxed);
     if (in.c > 0) g_battery.voltage_mv.store(in.c, std::memory_order_relaxed);
     g_battery.temp_c100.store(static_cast<int32_t>(in.d), std::memory_order_relaxed);
     return;
   }
+  if ((in.kind == hostlink::Input::kSensor || in.kind == hostlink::Input::kProximity) &&
+      !g_has_motion_clients.load(std::memory_order_acquire)) {
+    return;
+  }
   std::lock_guard<std::mutex> hold(g_hid_lock);
-  if (in.kind == hostlink::Input::kTouch) {
-    if (HidService* d = hid_service_for_page(kUsagePageDigitizer)) touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
+  if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
+    HidService* d = hid_service_for_page(kUsagePageDigitizer);
+    if (!d) return;
+    if (in.kind == hostlink::Input::kDisconnected) {
+      for (uint32_t i = 0; i < 5; ++i) {
+        auto& f = g_fingers[i];
+        if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
+      }
+      return;
+    }
+    if (in.a >= 5) return;
+    auto& f = g_fingers[in.a];
+    if (in.b == 0) {
+      if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
+      f.source = in.source;
+    } else if (f.source != in.source) return;
+    touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
   } else if (in.kind == hostlink::Input::kKey) {
     if (HidService* d = hid_service_for_page(kUsagePageConsumer)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
   } else if (in.kind == hostlink::Input::kSensor) {
@@ -1638,11 +1701,44 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       out.ports.push_back(iterator_port(found));
       return true;
     }
-    case 2850: case 2869:  // io_service_add_interest_notification(_64)
-      // The notification object: nothing here changes state, so it never fires. A null
-      // object reads as a failure (IORegisterForSystemPower's callers give up).
+    case 2850: case 2869: {  // io_service_add_interest_notification(_64)
+      if (node == g_battery_node && rq.nports > 0) {
+        (void)rd.cstr();  // type_of_interest (e.g. IOGeneralInterest)
+        uint32_t ref_cnt = rd.u32();
+        if (ref_cnt > 8) ref_cnt = 8;
+        uint64_t ref[8]{};
+        for (uint32_t i = 0; i < ref_cnt; ++i) ref[i] = (rq.id == 2869) ? rd.u64() : rd.u32();
+        uint32_t pid = ipc::resolve_port_id(rq.ports[0]);
+        if (pid) {
+          if (auto* hs = shm::host_state()) {
+            bool already_seen = false;
+            {
+              shm::Hold h(hs->battery_interest_lock);
+              if (hs->battery_interest_count < shm::HostState::kMaxBatteryInterest) {
+                auto& slot = hs->battery_interest[hs->battery_interest_count++];
+                slot.port_id = pid;
+                memcpy(slot.ref, ref, sizeof ref);
+              }
+              already_seen = hs->battery_seen.load(std::memory_order_relaxed) != 0;
+            }
+            if (already_seen) {
+              uint8_t msg[108]{};
+              uint32_t bits = 19, msize = 108, msgid = 53, csize = 12, ntype = 160, mtype = 0xe0000130u;
+              memcpy(msg + 0, &bits, 4);
+              memcpy(msg + 4, &msize, 4);
+              memcpy(msg + 20, &msgid, 4);
+              memcpy(msg + 24, &csize, 4);
+              memcpy(msg + 28, &ntype, 4);
+              memcpy(msg + 32, ref, 64);
+              memcpy(msg + 96, &mtype, 4);
+              ipc::kernel_send_port_id(pid, msg, sizeof msg);
+            }
+          }
+        }
+      }
       out.ports.push_back(iterator_port({}));
       return true;
+    }
     case 2809: {  // io_registry_entry_from_path
       std::string p = rd.cstr();
       int i = from_path(p);

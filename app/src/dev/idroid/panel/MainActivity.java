@@ -54,8 +54,27 @@ public final class MainActivity extends Activity {
         setContentView(panel);
         if (android.os.Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (android.os.Build.VERSION.SDK_INT >= 33) takeBack();
-        if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
+        if (savedInstanceState == null) {
+            Installer.handle(this, getIntent());  // IPA files (InstallActivity)
+            requestBluetoothPermissionsIfNeeded();
+        }
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
+    }
+
+    private void requestBluetoothPermissionsIfNeeded() {
+        if (android.os.Build.VERSION.SDK_INT < 31) return;
+        java.util.ArrayList<String> need = new java.util.ArrayList<>();
+        if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            need.add(android.Manifest.permission.BLUETOOTH_CONNECT);
+        }
+        if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            need.add(android.Manifest.permission.BLUETOOTH_SCAN);
+        }
+        if (!need.isEmpty()) {
+            requestPermissions(need.toArray(new String[0]), 27044);
+        }
     }
 
     @Override

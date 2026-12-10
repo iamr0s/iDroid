@@ -1983,6 +1983,30 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   return MACH_MSG_SUCCESS;
 }
 
+uint32_t resolve_port_id(uint32_t name) {
+  IpcHold h;
+  Entry* e = entry(name);
+  if (!e || e->dead_urefs) return 0;
+  return e->port;
+}
+
+uint64_t kernel_send_port_id(uint32_t dest_id, const uint8_t* msg, uint32_t size) {
+  IpcHold h;
+  if (!dest_id || dest_id == kDead || dest_id >= kMaxPorts || !g->ports[dest_id].used || !g->ports[dest_id].alive)
+    return MACH_SEND_INVALID_DEST;
+  uint32_t bits, id;
+  memcpy(&bits, msg, 4);
+  memcpy(&id, msg + 20, 4);
+  Msg* m;
+  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
+  if (r) return r;
+  m->sender_pid = 0;
+  m->sender_uid = m->sender_gid = 0;
+  m->dest_right = R_SEND;
+  enqueue(dest_id, m);
+  return MACH_MSG_SUCCESS;
+}
+
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 1) {
     uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);

@@ -43,7 +43,8 @@ extern int g_port;        // --panel-port; 0: no socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kKey, kBattery, kSensor, kProximity, kNetwork } kind;
+  enum Kind : uint32_t { kTouch, kKey, kBattery, kSensor, kProximity, kNetwork, kDisconnected } kind;
+  int source;
   uint32_t a, b, c, d;  // touch: finger, phase; key: page<<16|usage, down; battery: level, flags, mv, temp_c100; sensor: kind; proximity: near
   float x, y, z;        // touch: x, y; sensor: x, y, z
   uint64_t time_ns;     // touch: when, on the host's monotonic clock (0: now)

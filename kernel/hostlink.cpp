@@ -85,6 +85,7 @@ void* touch_main(void* arg) {
     memcpy(&magic, pkt, 4);
     memcpy(w, pkt + 4, 16);
     Input in{};
+    in.source = fd;
     if (magic == kTouchMagic) {
       in.kind = Input::kTouch;
       in.a = w[0];
@@ -129,6 +130,10 @@ void* touch_main(void* arg) {
     }
     if (InputSink sink = g_sink.load()) sink(in);
   }
+  Input ended{};
+  ended.kind = Input::kDisconnected;
+  ended.source = fd;
+  if (InputSink sink = g_sink.load()) sink(ended);
   pthread_mutex_lock(&g_lock);
   client->gone = true;
   pthread_cond_broadcast(&g_cond);

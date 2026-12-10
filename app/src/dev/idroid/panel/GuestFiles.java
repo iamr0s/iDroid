@@ -33,6 +33,30 @@ final class GuestFiles {
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         if (copy(c, "assets/daemons/", new File(root, "usr/libexec")) > 0) daemonJobs(c, root);
         shallowFramebuffer(root);
+        syncTimezone(root);
+    }
+
+    /** Aligns iOS /var/db/timezone/localtime with Android's current IANA timezone. */
+    private static void syncTimezone(File root) {
+        try {
+            String tz = java.util.TimeZone.getDefault().getID();
+            if (tz == null || tz.isEmpty() || tz.contains("..")) return;
+            File zoneFile = new File(root, "usr/share/zoneinfo.default/" + tz);
+            if (!zoneFile.isFile()) return;
+            String want = "/var/db/timezone/zoneinfo/" + tz;
+            File localtime = new File(root, "var/db/timezone/localtime");
+            File parent = localtime.getParentFile();
+            if (parent != null && !parent.isDirectory()) parent.mkdirs();
+            try {
+                if (want.equals(android.system.Os.readlink(localtime.getPath()))) return;
+            } catch (android.system.ErrnoException ignored) {
+            }
+            localtime.delete();
+            android.system.Os.symlink(want, localtime.getPath());
+            Log.i(TAG, "synced guest timezone to " + tz);
+        } catch (Exception e) {
+            Log.w(TAG, "cannot sync guest timezone", e);
+        }
     }
 
     /**
@@ -73,7 +97,7 @@ final class GuestFiles {
             String jobs = new String(all, java.nio.charset.StandardCharsets.ISO_8859_1);
             File stamp = new File(root, "System/Library/xpc/.launchd.pruned");
             boolean pruneCurrent = stamp.exists()
-                    && "p1-2-v6\n".equals(new String(readAll(stamp), java.nio.charset.StandardCharsets.ISO_8859_1));
+                    && "p1-2-v7\n".equals(new String(readAll(stamp), java.nio.charset.StandardCharsets.ISO_8859_1));
             if (pruneCurrent && jobs.contains("dev.idroid.installd") &&
                     jobs.contains("dev.idroid.dns") == new File(root, "usr/libexec/idroid-dns").exists() &&
                     jobs.contains("dev.idroid.bt") == new File(root, "usr/libexec/idroid-bt").exists()) return;

@@ -21,8 +21,8 @@ import android.os.SystemClock;
 final class HostSensors implements SensorEventListener {
     private static final float GRAVITY_MS2 = 9.80665f;
     private static final float RAD_TO_DEG = (float) (180.0 / Math.PI);
-    private static final long MOTION_MIN_INTERVAL_MS = 33;   // ~30 Hz max for accel & gyro
-    private static final long COMPASS_MIN_INTERVAL_MS = 66;  // ~15 Hz max for magnetometer
+    private static final long MOTION_MIN_INTERVAL_MS = 66;   // ~15 Hz max for accel & gyro
+    private static final long COMPASS_MIN_INTERVAL_MS = 200; // ~5 Hz max for magnetometer
 
     private final Context context;
     private final SensorManager sensors;

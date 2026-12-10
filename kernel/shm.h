@@ -51,4 +51,29 @@ void futex_wake_all(std::atomic<uint32_t>* word);
 // Waits while *word == expect; timeout_ns < 0: forever. Returns false on timeout.
 bool wait(std::atomic<uint32_t>* word, uint32_t expect, int64_t timeout_ns);
 
+// Cross-process shared host state updated by backboardd's PanelLink and read by all guest
+// processes (e.g. powerd for battery status, Safari/apps for NECP network path).
+struct HostState {
+  static constexpr uint32_t kMaxBatteryInterest = 8;
+  struct BatteryInterest {
+    uint32_t port_id;
+    uint64_t ref[8];
+  };
+  std::atomic<uint32_t> battery_level{100};
+  std::atomic<uint32_t> battery_flags{0};
+  std::atomic<uint32_t> battery_voltage_mv{4000};
+  std::atomic<int32_t> battery_temp_c100{2950};
+  std::atomic<uint32_t> battery_seen{0};
+  Lock battery_interest_lock;
+  BatteryInterest battery_interest[kMaxBatteryInterest]{};
+  uint32_t battery_interest_count{0};
+
+  std::atomic<uint32_t> net_online{1};
+  std::atomic<uint32_t> net_transport{1};
+  std::atomic<uint32_t> net_flags{0};
+  std::atomic<uint32_t> net_seen{0};
+};
+
+HostState* host_state();
+
 }  // namespace idroid::shm

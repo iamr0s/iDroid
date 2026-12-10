@@ -28,7 +28,7 @@ final class PanelLink {
     private static final int PROXIMITY = 0x58504449;    // 'IDPX'
     private static final int NETWORK = 0x574E4449;      // 'IDNW'
 
-    static final int DOWN = 0, MOVE = 1, UP = 2;
+    static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
     static final int SENSOR_ACCEL = 1, SENSOR_GYRO = 2, SENSOR_COMPASS = 3;
     /** HID consumer page usages of the phone's buttons. */
     static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
@@ -39,7 +39,7 @@ final class PanelLink {
         void onPower(boolean on);
         /** How often iOS draws at most, a second: what this screen should refresh at. */
         void onRefreshRate(int hz);
-        void onConnection(boolean connected);
+        void onConnection(PanelLink source, boolean connected);
     }
 
     private final Listener listener;
@@ -128,7 +128,7 @@ final class PanelLink {
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
-                listener.onConnection(true);
+                listener.onConnection(this, true);
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (running) {
                     in.readFully(header);
@@ -152,7 +152,7 @@ final class PanelLink {
             } finally {
                 if (socket != null) {
                     socket = null;
-                    listener.onConnection(false);
+                    listener.onConnection(this, false);
                 }
             }
             try {

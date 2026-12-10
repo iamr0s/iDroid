@@ -117,6 +117,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 // `port_name` in the task's space with `disposition` (MOVE_SEND_ONCE, ...). `msg` is a
 // complete message with header; port descriptors carry names in the task's space.
 uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size);
+uint32_t resolve_port_id(uint32_t name);
+uint64_t kernel_send_port_id(uint32_t dest_id, const uint8_t* msg, uint32_t size);
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);

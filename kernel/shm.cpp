@@ -37,6 +37,7 @@ struct Header {
   uint64_t bump;  // offset of the first unused byte
   Block* free_class[kClasses];
   Block* free_large;
+  HostState host;
 };
 
 Header* g_hdr;
@@ -165,6 +166,8 @@ void init() {
   new (g_hdr) Header();
   g_hdr->bump = (sizeof(Header) + 63) & ~63ull;
 }
+
+HostState* host_state() { return g_hdr ? &g_hdr->host : nullptr; }
 
 void* alloc(size_t n) {
   int c = class_of(n + sizeof(Block));
