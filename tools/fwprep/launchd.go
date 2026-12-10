@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v5\n"
+const launchdPruneVersion = "p1-2-v6\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -231,9 +231,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.photoanalysisd",
 
 	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.chronod",
 	"com.apple.searchd",
-	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
 	"com.apple.corespotlightservice",
 	"com.apple.spotlight.IndexAgent",
@@ -267,6 +265,8 @@ var launchdReenabledLabels = []string{
 	"com.apple.nanoregistrylaunchd",
 	"com.apple.dasd",
 	"com.apple.assistantd",
+	"com.apple.chronod",
+	"com.apple.AccessibilityUIServer",
 }
 
 // Non-default system wallpaper and StandBy (Ambient) Poster extensions removed from
@@ -507,6 +507,15 @@ func jobCmd(args []string) error {
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
+	}
+	if err := pruneLaunchdCache(*root); err != nil {
+		return err
+	}
+	launchdDB := filepath.Join(*root, "private/var/db/com.apple.xpc.launchd")
+	if _, err := os.Stat(launchdDB); err == nil {
+		if err := disableDaemons(launchdDB); err != nil {
+			return err
+		}
 	}
 	return ensureOwnJobs(*root)
 }

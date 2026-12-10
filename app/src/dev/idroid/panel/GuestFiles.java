@@ -50,17 +50,9 @@ final class GuestFiles {
         try {
             if (f.exists() && new String(readAll(f), java.nio.charset.StandardCharsets.ISO_8859_1).contains(key)) return;
             if (!f.getParentFile().isDirectory() && !f.getParentFile().mkdirs()) throw new IOException("no " + f.getParent());
-            String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
-"
-                    + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
-"
-                    + "<plist version=\"1.0\">
-<dict>
-	<key>" + key + "</key>
-	<false/>
-</dict>
-</plist>
-";
+            String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                    + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                    + "<plist version=\"1.0\">\n<dict>\n\t<key>" + key + "</key>\n\t<false/>\n</dict>\n</plist>\n";
             File fresh = new File(f.getPath() + ".new");
             try (OutputStream out = new FileOutputStream(fresh)) {
                 out.write(plist.getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -79,7 +71,10 @@ final class GuestFiles {
             // A binary plist keeps its strings as they are: the label is in it once the job is.
             byte[] all = readAll(cache);
             String jobs = new String(all, java.nio.charset.StandardCharsets.ISO_8859_1);
-            if (jobs.contains("dev.idroid.installd") &&
+            File stamp = new File(root, "System/Library/xpc/.launchd.pruned");
+            boolean pruneCurrent = stamp.exists()
+                    && "p1-2-v6\n".equals(new String(readAll(stamp), java.nio.charset.StandardCharsets.ISO_8859_1));
+            if (pruneCurrent && jobs.contains("dev.idroid.installd") &&
                     jobs.contains("dev.idroid.dns") == new File(root, "usr/libexec/idroid-dns").exists()) return;
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
