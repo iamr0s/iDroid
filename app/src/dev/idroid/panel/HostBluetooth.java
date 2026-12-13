@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothDevice;
@@ -12,8 +13,10 @@ import android.bluetooth.BluetoothGattCallback;
 import android.bluetooth.BluetoothGattCharacteristic;
 import android.bluetooth.BluetoothGattDescriptor;
 import android.bluetooth.BluetoothGattService;
+import android.bluetooth.BluetoothHeadset;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
+import android.bluetooth.BluetoothServerSocket;
 import android.bluetooth.BluetoothSocket;
 import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
@@ -24,8 +27,10 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.os.Build;
+import android.os.Looper;
 import android.os.ParcelUuid;
 import android.os.Parcelable;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.BufferedReader;
@@ -45,7 +50,10 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Non-root Android Bluetooth compatibility bridge on 127.0.0.1:27044.
@@ -57,9 +65,29 @@ final class HostBluetooth {
     private static final String TAG = "iDroid";
     static final int PORT = 27044;
     private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+    private static final UUID IAP2_ACCESSORY_UUID = UUID.fromString("00000000-deca-fade-deca-deafdecacaff");
     private static final UUID IAP2_UUID = UUID.fromString("00000000-deca-fade-deca-deafdecacafe");
+    private static final UUID IAP2_V2_SERVER_UUID = UUID.fromString("02030302-1d19-415f-86f2-22a2106a0a77");
+    private static final UUID IAP2_V2_ACCESSORY_UUID = UUID.fromString("02030302-1d19-415f-86f2-22a2106a0a78");
     private static final UUID CARPLAY_UUID = UUID.fromString("2d8d2466-e14d-451c-88bc-7301abea291a");
+    private static final UUID CARPLAY_ALT_UUID = UUID.fromString("ffcacade-afde-cade-defa-cade00000000");
+    private static final UUID XCERTPLAY_UUID = UUID.fromString("2c042b0a-7f57-4c0a-afcf-1762af70257c");
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb");
+
+    private static boolean isCarPlayUuid(UUID u) {
+        return IAP2_ACCESSORY_UUID.equals(u)
+                || IAP2_UUID.equals(u)
+                || IAP2_V2_SERVER_UUID.equals(u)
+                || IAP2_V2_ACCESSORY_UUID.equals(u)
+                || CARPLAY_UUID.equals(u)
+                || CARPLAY_ALT_UUID.equals(u)
+                || XCERTPLAY_UUID.equals(u);
+    }
+    private static final ExecutorService ASYNC_TX = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "bt-async-tx");
+        t.setDaemon(true);
+        return t;
+    });
 
     private static HostBluetooth instance;
 
@@ -79,18 +107,38 @@ final class HostBluetooth {
         volatile boolean connected;
         volatile boolean carplay;
         volatile int rssi = -60;
+        volatile long lastBroadcastMs;
 
         BtDevInfo(String mac) {
             this.mac = mac;
         }
     }
 
+    private static final class ClaimedInboundSocket {
+        final BluetoothSocket socket;
+        final long seq;
+
+        ClaimedInboundSocket(BluetoothSocket socket, long seq) {
+            this.socket = socket;
+            this.seq = seq;
+        }
+    }
+
     private final Context context;
     private final BluetoothAdapter adapter;
     private final AtomicInteger nextHandle = new AtomicInteger(1);
+    private final AtomicLong inboundSeqGen = new AtomicLong(1L);
     private final ConcurrentHashMap<String, BtDevInfo> deviceTable = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, RfcommSession> rfcommSessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, BluetoothSocket> activeRawSockets = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Socket> activeRawTcpSockets = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, BluetoothSocket> inboundRfcommSockets = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<BluetoothSocket, Long> inboundSocketSeqs = new ConcurrentHashMap<>();
+    private final Set<String> inboundIap2Peers = ConcurrentHashMap.newKeySet();
+    private final Set<String> knownCarPlayPeers = ConcurrentHashMap.newKeySet();
+    private static final String PREFS_CARPLAY = "idroid_carplay";
+    private static final String KEY_KNOWN_CARPLAY_MACS = "known_carplay_macs";
+    private final Object inboundLock = new Object();
     private final ConcurrentHashMap<Integer, GattSession> gattSessions = new ConcurrentHashMap<>();
     private final CopyOnWriteArraySet<ClientWriter> subscribers = new CopyOnWriteArraySet<>();
 
@@ -99,6 +147,11 @@ final class HostBluetooth {
     private volatile Boolean virtualPowerOverride;
     private volatile BluetoothProfile a2dpProxy;
     private volatile BluetoothProfile headsetProxy;
+    private volatile long lastBondedRefreshMs;
+    private volatile long lastClassicDiscoveryMs;
+    private volatile BluetoothServerSocket iap2ServerSocket;
+    private volatile BluetoothServerSocket iap2V2ServerSocket;
+    private volatile BluetoothServerSocket carplayServerSocket;
     private ServerSocket server;
     private Thread acceptThread;
     private volatile ClientWriter lastBleClient;
@@ -114,26 +167,91 @@ final class HostBluetooth {
                 int st = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.STATE_OFF);
                 if (st == BluetoothAdapter.STATE_ON) {
                     virtualPowerOverride = null;
-                    refreshBondedDevices();
+                    refreshBondedDevices(true);
+                    startRfcommServersIfNeeded();
+                    broadcastAdapterState();
+                    for (BtDevInfo d : deviceTable.values()) {
+                        broadcastDevice(d);
+                    }
+                } else if (st == BluetoothAdapter.STATE_OFF || st == BluetoothAdapter.STATE_TURNING_OFF) {
+                    if (st == BluetoothAdapter.STATE_OFF) {
+                        virtualPowerOverride = null;
+                    }
+                    stopRfcommServers();
+                    for (BtDevInfo d : deviceTable.values()) {
+                        if (d.connected) {
+                            d.connected = false;
+                            broadcastDevice(d);
+                        }
+                    }
+                    broadcastAdapterState();
                 }
+                return;
+            }
+            if (BluetoothAdapter.ACTION_LOCAL_NAME_CHANGED.equals(action)) {
                 broadcastAdapterState();
                 return;
             }
             BluetoothDevice dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
             if (dev == null) return;
+            if (BluetoothDevice.ACTION_NAME_CHANGED.equals(action)) {
+                BtDevInfo info = upsertDevice(dev, null, null);
+                if (info != null) {
+                    broadcastDevice(info);
+                }
+                return;
+            }
             if (BluetoothDevice.ACTION_FOUND.equals(action)) {
                 int rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, (short) -65);
+                String mac = dev.getAddress() != null ? dev.getAddress().toUpperCase(Locale.US) : null;
+                BtDevInfo prev = mac != null ? deviceTable.get(mac) : null;
+                String prevName = prev != null ? prev.name : "";
+                boolean prevBonded = prev != null && prev.bonded;
+                boolean prevConn = prev != null && prev.connected;
+                boolean prevCarplay = prev != null && prev.carplay;
+                int prevCls = prev != null ? prev.btClass : 0;
                 BtDevInfo info = upsertDevice(dev, rssi, null);
-                if (info != null) broadcastDevice(info);
+                if (info != null) {
+                    long now = SystemClock.elapsedRealtime();
+                    boolean metaChanged = (prev == null) || !prevName.equals(info.name)
+                            || (prevBonded != info.bonded) || (prevConn != info.connected)
+                            || (prevCarplay != info.carplay) || (prevCls != info.btClass);
+                    if (metaChanged || (now - info.lastBroadcastMs) >= 5000L) {
+                        broadcastDevice(info);
+                    }
+                }
             } else if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) {
+                lastBondedRefreshMs = 0L;
                 BtDevInfo info = upsertDevice(dev, null, null);
                 if (info != null) broadcastDevice(info);
             } else if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
+                lastBondedRefreshMs = 0L;
                 BtDevInfo info = upsertDevice(dev, null, Boolean.TRUE);
-                if (info != null) broadcastDevice(info);
+                if (info != null) {
+                    if (!info.carplay && hasConnectPermission()) {
+                        try { dev.fetchUuidsWithSdp(); } catch (Throwable ignored) { }
+                    }
+                    broadcastDevice(info);
+                }
             } else if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)) {
-                BtDevInfo info = upsertDevice(dev, null, Boolean.FALSE);
+                lastBondedRefreshMs = 0L;
+                int transport = intent.getIntExtra("android.bluetooth.device.extra.TRANSPORT", BluetoothDevice.TRANSPORT_AUTO);
+                boolean stillConn = (transport == BluetoothDevice.TRANSPORT_LE) && checkDeviceConnected(dev);
+                BtDevInfo info = upsertDevice(dev, null, stillConn ? Boolean.TRUE : Boolean.FALSE);
                 if (info != null) broadcastDevice(info);
+            } else if (BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED.equals(action)
+                    || BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED.equals(action)) {
+                int st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1);
+                if (st == BluetoothProfile.STATE_CONNECTED) {
+                    lastBondedRefreshMs = 0L;
+                    BtDevInfo info = upsertDevice(dev, null, Boolean.TRUE);
+                    if (info != null) broadcastDevice(info);
+                } else if (st == BluetoothProfile.STATE_DISCONNECTED) {
+                    lastBondedRefreshMs = 0L;
+                    boolean stillConn = checkDeviceConnected(dev);
+                    BtDevInfo info = upsertDevice(dev, null, stillConn);
+                    if (info != null) broadcastDevice(info);
+                }
             } else if (BluetoothDevice.ACTION_UUID.equals(action)) {
                 BtDevInfo info = upsertDevice(dev, null, null);
                 Parcelable[] extraUuids = intent.getParcelableArrayExtra(BluetoothDevice.EXTRA_UUID);
@@ -141,8 +259,9 @@ final class HostBluetooth {
                     for (Parcelable p : extraUuids) {
                         if (p instanceof ParcelUuid) {
                             UUID u = ((ParcelUuid) p).getUuid();
-                            if (IAP2_UUID.equals(u) || CARPLAY_UUID.equals(u)) {
+                            if (isCarPlayUuid(u)) {
                                 info.carplay = true;
+                                rememberCarPlayPeer(info.mac);
                             }
                         }
                     }
@@ -154,8 +273,15 @@ final class HostBluetooth {
 
     HostBluetooth(Context context) {
         this.context = context.getApplicationContext();
+        loadKnownCarPlayPeers();
         BluetoothManager bm = (BluetoothManager) this.context.getSystemService(Context.BLUETOOTH_SERVICE);
         this.adapter = bm != null ? bm.getAdapter() : BluetoothAdapter.getDefaultAdapter();
+        HostShizuku.addListener((granted, resolvedBtMac) -> {
+            if (HostShizuku.isValidHardwareMac(resolvedBtMac)) {
+                String ev = "EVENT_LOCAL_ADDR " + resolvedBtMac;
+                for (ClientWriter w : subscribers) w.send(ev);
+            }
+        });
     }
 
     void start() {
@@ -163,14 +289,23 @@ final class HostBluetooth {
         running = true;
         registerReceiverIfNeeded();
         initProfileProxies();
-        refreshBondedDevices();
+        refreshBondedDevices(true);
+        startRfcommServersIfNeeded();
         acceptThread = new Thread(this::acceptLoop, "bt-bridge");
         acceptThread.start();
+    }
+
+    void onPermissionsGranted() {
+        initProfileProxies();
+        refreshBondedDevices(true);
+        startRfcommServersIfNeeded();
+        broadcastAdapterState();
     }
 
     void stop() {
         running = false;
         stopDiscoveryAndBle();
+        stopRfcommServers();
         closeAllSessions();
         if (receiverRegistered) {
             receiverRegistered = false;
@@ -188,10 +323,14 @@ final class HostBluetooth {
         if (receiverRegistered) return;
         IntentFilter f = new IntentFilter();
         f.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        f.addAction(BluetoothAdapter.ACTION_LOCAL_NAME_CHANGED);
         f.addAction(BluetoothDevice.ACTION_FOUND);
+        f.addAction(BluetoothDevice.ACTION_NAME_CHANGED);
         f.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
         f.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
         f.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
+        f.addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED);
+        f.addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED);
         f.addAction(BluetoothDevice.ACTION_UUID);
         try {
             if (Build.VERSION.SDK_INT >= 33) {
@@ -212,7 +351,10 @@ final class HostBluetooth {
             public void onServiceConnected(int profile, BluetoothProfile proxy) {
                 if (profile == BluetoothProfile.A2DP) a2dpProxy = proxy;
                 else if (profile == BluetoothProfile.HEADSET) headsetProxy = proxy;
-                refreshBondedDevices();
+                refreshBondedDevices(true);
+                for (BtDevInfo d : deviceTable.values()) {
+                    if (d.connected) broadcastDevice(d);
+                }
             }
 
             @Override
@@ -261,8 +403,41 @@ final class HostBluetooth {
             } catch (Throwable ignored) {
             }
         }
-        BluetoothSocket raw = activeRawSockets.get(dev.getAddress().toUpperCase(Locale.US));
+        String mac = dev.getAddress().toUpperCase(Locale.US);
+        BluetoothSocket inbound = inboundRfcommSockets.get(mac);
+        if (inbound != null && inbound.isConnected()) return true;
+        BluetoothSocket raw = activeRawSockets.get(mac);
         return raw != null && raw.isConnected();
+    }
+
+    private void loadKnownCarPlayPeers() {
+        try {
+            Set<String> saved = context.getSharedPreferences(PREFS_CARPLAY, Context.MODE_PRIVATE)
+                    .getStringSet(KEY_KNOWN_CARPLAY_MACS, null);
+            if (saved != null) {
+                for (String m : saved) {
+                    if (m != null && !m.isEmpty()) {
+                        knownCarPlayPeers.add(m.toUpperCase(Locale.US));
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void rememberCarPlayPeer(String mac) {
+        if (mac == null || mac.isEmpty()) return;
+        String norm = mac.toUpperCase(Locale.US);
+        if (knownCarPlayPeers.add(norm)) {
+            try {
+                java.util.HashSet<String> copy = new java.util.HashSet<>(knownCarPlayPeers);
+                context.getSharedPreferences(PREFS_CARPLAY, Context.MODE_PRIVATE)
+                        .edit()
+                        .putStringSet(KEY_KNOWN_CARPLAY_MACS, copy)
+                        .apply();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -298,8 +473,11 @@ final class HostBluetooth {
                 ParcelUuid[] uuids = dev.getUuids();
                 if (uuids != null) {
                     for (ParcelUuid pu : uuids) {
-                        if (pu != null && (IAP2_UUID.equals(pu.getUuid()) || CARPLAY_UUID.equals(pu.getUuid()))) {
+                        if (pu != null && isCarPlayUuid(pu.getUuid())) {
                             info.carplay = true;
+                            if (XCERTPLAY_UUID.equals(pu.getUuid())) {
+                                inboundIap2Peers.add(mac);
+                            }
                         }
                     }
                 }
@@ -308,15 +486,31 @@ final class HostBluetooth {
         }
         if (connOverride != null) {
             info.connected = connOverride;
-        } else if (info.bonded) {
+        } else if (info.bonded || inboundRfcommSockets.containsKey(mac) || activeRawSockets.containsKey(mac)) {
             info.connected = checkDeviceConnected(dev);
+        }
+        if (inboundIap2Peers.contains(mac) || knownCarPlayPeers.contains(mac)) {
+            info.carplay = true;
         }
         String lower = info.name.toLowerCase(Locale.US);
         if (lower.contains("carplay") || lower.contains("car ") || lower.contains("my car")
+                || lower.contains("aion") || lower.contains("gac") || lower.contains("trumpchi")
+                || lower.contains("geely") || lower.contains("zeekr") || lower.contains("lynk")
+                || lower.contains("changan") || lower.contains("haval") || lower.contains("nio")
+                || lower.contains("xpeng") || lower.contains("lixiang") || lower.contains("chery")
                 || lower.contains("bmw") || lower.contains("audi") || lower.contains("mercedes")
                 || lower.contains("vw") || lower.contains("byd") || lower.contains("xiaomi su7")
+                || lower.contains("honda") || lower.contains("toyota") || lower.contains("ford")
+                || lower.contains("frontlander") || lower.contains("wildlander") || lower.contains("highlander")
+                || lower.contains("camry") || lower.contains("corolla") || lower.contains("rav4")
+                || lower.contains("levin") || lower.contains("crown") || lower.contains("sienna")
+                || lower.contains("avalon") || lower.contains("lexus")
+                || lower.contains("hyundai") || lower.contains("kia") || lower.contains("mazda")
                 || lower.contains("carlink") || lower.contains("autokit")) {
             info.carplay = true;
+        }
+        if (info.carplay) {
+            rememberCarPlayPeer(mac);
         }
         // Filter pure unnamed BLE beacons so iOS Settings -> Bluetooth only shows named/bonded devices
         if (info.name.isEmpty() && !info.bonded) {
@@ -329,9 +523,18 @@ final class HostBluetooth {
         return info;
     }
 
-    @SuppressLint("MissingPermission")
     private void refreshBondedDevices() {
+        refreshBondedDevices(false);
+    }
+
+    @SuppressLint("MissingPermission")
+    private void refreshBondedDevices(boolean force) {
         if (adapter == null || !adapter.isEnabled() || !hasConnectPermission()) return;
+        long now = SystemClock.elapsedRealtime();
+        if (!force && lastBondedRefreshMs != 0L && (now - lastBondedRefreshMs) < 3000L) {
+            return;
+        }
+        lastBondedRefreshMs = now;
         try {
             Set<BluetoothDevice> bonded = adapter.getBondedDevices();
             if (bonded != null) {
@@ -353,6 +556,176 @@ final class HostBluetooth {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private synchronized void startRfcommServersIfNeeded() {
+        if (!running || adapter == null || !adapter.isEnabled() || !hasConnectPermission()) return;
+        if (iap2ServerSocket == null) {
+            BluetoothServerSocket srv = listenRfcommSdp("Wireless iAP", IAP2_UUID, true);
+            if (srv != null) {
+                iap2ServerSocket = srv;
+                Thread t = new Thread(() -> acceptInboundRfcommLoop("Wireless iAP", IAP2_UUID, srv, true), "bt-sdp-iap2");
+                t.setDaemon(true);
+                t.start();
+            }
+        }
+        if (iap2V2ServerSocket == null) {
+            BluetoothServerSocket srv = listenRfcommSdp("Wireless iAP v2", IAP2_V2_SERVER_UUID, true);
+            if (srv != null) {
+                iap2V2ServerSocket = srv;
+                Thread t = new Thread(() -> acceptInboundRfcommLoop("Wireless iAP v2", IAP2_V2_SERVER_UUID, srv, true), "bt-sdp-iap2-v2");
+                t.setDaemon(true);
+                t.start();
+            }
+        }
+        if (carplayServerSocket == null) {
+            BluetoothServerSocket srv = listenRfcommSdp("Wireless CarPlay", CARPLAY_UUID, true);
+            if (srv != null) {
+                carplayServerSocket = srv;
+                Thread t = new Thread(() -> acceptInboundRfcommLoop("Wireless CarPlay", CARPLAY_UUID, srv, true), "bt-sdp-carplay");
+                t.setDaemon(true);
+                t.start();
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private BluetoothServerSocket listenRfcommSdp(String serviceName, UUID uuid, boolean preferInsecure) {
+        try {
+            return preferInsecure
+                    ? adapter.listenUsingInsecureRfcommWithServiceRecord(serviceName, uuid)
+                    : adapter.listenUsingRfcommWithServiceRecord(serviceName, uuid);
+        } catch (Throwable firstErr) {
+            try {
+                return preferInsecure
+                        ? adapter.listenUsingRfcommWithServiceRecord(serviceName, uuid)
+                        : adapter.listenUsingInsecureRfcommWithServiceRecord(serviceName, uuid);
+            } catch (Throwable secondErr) {
+                Log.w(TAG, "rfcomm SDP register failed for " + serviceName + " (" + uuid + ")", secondErr);
+                return null;
+            }
+        }
+    }
+
+    private synchronized void stopRfcommServers() {
+        BluetoothServerSocket s1 = iap2ServerSocket;
+        iap2ServerSocket = null;
+        if (s1 != null) {
+            try { s1.close(); } catch (IOException ignored) { }
+        }
+        BluetoothServerSocket s1v2 = iap2V2ServerSocket;
+        iap2V2ServerSocket = null;
+        if (s1v2 != null) {
+            try { s1v2.close(); } catch (IOException ignored) { }
+        }
+        BluetoothServerSocket s2 = carplayServerSocket;
+        carplayServerSocket = null;
+        if (s2 != null) {
+            try { s2.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private void acceptInboundRfcommLoop(String serviceName, UUID uuid, BluetoothServerSocket srv, boolean isIap2) {
+        String uuidKey = uuid.toString().toLowerCase(Locale.US);
+        try {
+            while (running) {
+                BluetoothSocket sock = srv.accept();
+                if (sock == null) continue;
+                BluetoothDevice dev = sock.getRemoteDevice();
+                if (dev == null || dev.getAddress() == null) {
+                    try { sock.close(); } catch (IOException ignored) { }
+                    continue;
+                }
+                String mac = dev.getAddress().toUpperCase(Locale.US);
+                long seq = isIap2 ? inboundSeqGen.getAndIncrement() : 0L;
+                Log.i(TAG, "accepted inbound RFCOMM (" + serviceName + ", seq=" + seq + ") from " + mac);
+                BluetoothSocket oldKeyed;
+                BluetoothSocket oldDefault = null;
+                BluetoothSocket prevActiveBt = null;
+                Socket prevActiveTcp = null;
+                synchronized (inboundLock) {
+                    if (seq > 0L) {
+                        inboundSocketSeqs.put(sock, seq);
+                    }
+                    oldKeyed = inboundRfcommSockets.put(mac + "|" + uuidKey, sock);
+                    if (isIap2) {
+                        inboundIap2Peers.add(mac);
+                        rememberCarPlayPeer(mac);
+                        prevActiveBt = activeRawSockets.remove(mac);
+                        prevActiveTcp = activeRawTcpSockets.remove(mac);
+                        oldDefault = inboundRfcommSockets.put(mac, sock);
+                        inboundLock.notifyAll();
+                    }
+                }
+                if (oldKeyed != null && oldKeyed != sock) {
+                    inboundSocketSeqs.remove(oldKeyed);
+                    try { oldKeyed.close(); } catch (IOException ignored) { }
+                }
+                if (oldDefault != null && oldDefault != sock && oldDefault != oldKeyed) {
+                    inboundSocketSeqs.remove(oldDefault);
+                    try { oldDefault.close(); } catch (IOException ignored) { }
+                }
+                if (prevActiveBt != null && prevActiveBt != sock && prevActiveBt != oldKeyed && prevActiveBt != oldDefault) {
+                    Log.i(TAG, "closing superseded active RFCOMM session for " + mac + " before seq=" + seq);
+                    try { prevActiveBt.close(); } catch (IOException ignored) { }
+                }
+                if (prevActiveTcp != null) {
+                    try { prevActiveTcp.close(); } catch (IOException ignored) { }
+                }
+                BtDevInfo info = upsertDevice(dev, null, Boolean.TRUE);
+                if (info != null) {
+                    info.connected = true;
+                    info.carplay = true;
+                    rememberCarPlayPeer(mac);
+                    if (isIap2) {
+                        CarPlayTrace.log("BT_SDP", "RX", "INBOUND_RFCOMM_ACCEPT",
+                                "service=" + serviceName + " uuid=" + uuid + " mac=" + mac + " seq=" + seq);
+                        // Emit sequence-tagged EVENT_IAP2_INBOUND BEFORE broadcastDevice(info) so
+                        // idroid-bt never spawns a worker via EVENT_DEV and then kills it 1ms later!
+                        String inbEvt = "EVENT_IAP2_INBOUND " + mac + " " + seq;
+                        for (ClientWriter w : subscribers) w.send(inbEvt);
+                        broadcastDevice(info);
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+        } finally {
+            synchronized (this) {
+                if (iap2ServerSocket == srv) iap2ServerSocket = null;
+                if (iap2V2ServerSocket == srv) iap2V2ServerSocket = null;
+                if (carplayServerSocket == srv) carplayServerSocket = null;
+            }
+            try { srv.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    private ClaimedInboundSocket takeInboundRfcommSocket(String mac, UUID uuid) {
+        synchronized (inboundLock) {
+            String keyed = mac + "|" + uuid.toString().toLowerCase(Locale.US);
+            BluetoothSocket sock = inboundRfcommSockets.remove(keyed);
+            if (sock != null) {
+                inboundRfcommSockets.remove(mac, sock);
+                Long seqObj = inboundSocketSeqs.remove(sock);
+                if (sock.isConnected()) {
+                    return new ClaimedInboundSocket(sock, seqObj != null ? seqObj : 0L);
+                }
+                try { sock.close(); } catch (IOException ignored) { }
+            }
+            sock = inboundRfcommSockets.remove(mac);
+            if (sock != null) {
+                for (Map.Entry<String, BluetoothSocket> e : inboundRfcommSockets.entrySet()) {
+                    if (e.getValue() == sock) inboundRfcommSockets.remove(e.getKey(), sock);
+                }
+                Long seqObj = inboundSocketSeqs.remove(sock);
+                if (sock.isConnected()) {
+                    return new ClaimedInboundSocket(sock, seqObj != null ? seqObj : 0L);
+                }
+                try { sock.close(); } catch (IOException ignored) { }
+            }
+            return null;
+        }
+    }
+
     private String formatDevFields(BtDevInfo d) {
         return d.mac + " " + (d.bonded ? 1 : 0) + " " + (d.connected ? 1 : 0) + " "
                 + Integer.toHexString(d.btClass) + " " + (d.carplay ? 1 : 0) + " "
@@ -367,6 +740,7 @@ final class HostBluetooth {
     }
 
     private void broadcastDevice(BtDevInfo d) {
+        d.lastBroadcastMs = SystemClock.elapsedRealtime();
         String msg = "EVENT_DEV " + formatDevFields(d);
         for (ClientWriter w : subscribers) w.send(msg);
     }
@@ -441,6 +815,9 @@ final class HostBluetooth {
     private void dispatch(String line, ClientWriter out) {
         String[] parts = line.split("\\s+");
         String cmd = parts[0];
+        if (CarPlayTrace.isEnabled() && !"STATE".equals(cmd) && !"DEVICES".equals(cmd)) {
+            CarPlayTrace.log("BT_CTRL", "TX", cmd, line);
+        }
         if ("STATE".equals(cmd)) {
             boolean present = adapter != null;
             boolean enabled = isEffectiveEnabled();
@@ -448,14 +825,29 @@ final class HostBluetooth {
                     + (hasConnectPermission() ? 1 : 0) + " " + (hasScanPermission() ? 1 : 0) + " " + getAdapterName());
             return;
         }
+        if ("LOCAL_ADDR".equals(cmd)) {
+            String mac = HostShizuku.resolveBluetoothMac(context);
+            if (!HostShizuku.isValidHardwareMac(mac)) mac = "02:00:00:00:00:02";
+            out.send("OK LOCAL_ADDR " + mac);
+            return;
+        }
         if ("SUBSCRIBE".equals(cmd)) {
             subscribers.add(out);
             refreshBondedDevices();
             out.send("OK SUBSCRIBE");
+            String localMac = HostShizuku.resolveBluetoothMac(context);
+            if (HostShizuku.isValidHardwareMac(localMac)) {
+                out.send("EVENT_LOCAL_ADDR " + localMac);
+            }
             out.send("EVENT_ADAPTER " + (isEffectiveEnabled() ? 1 : 0) + " " + getAdapterName());
             for (BtDevInfo d : deviceTable.values()) {
                 out.send("EVENT_DEV " + formatDevFields(d));
             }
+            return;
+        }
+        if ("UNSUBSCRIBE".equals(cmd)) {
+            subscribers.remove(out);
+            out.send("OK UNSUBSCRIBE");
             return;
         }
         if ("SET_POWER".equals(cmd) && parts.length >= 2) {
@@ -463,15 +855,31 @@ final class HostBluetooth {
             if (wantOn) {
                 virtualPowerOverride = null;
                 if (adapter != null && !adapter.isEnabled() && hasConnectPermission()) {
+                    boolean enabledDirectly = false;
                     try {
-                        Intent req = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
-                        req.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        context.startActivity(req);
+                        enabledDirectly = adapter.enable();
                     } catch (Throwable ignored) {
+                    }
+                    if (!enabledDirectly) {
+                        try {
+                            Intent req = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
+                            req.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            context.startActivity(req);
+                        } catch (Throwable ignored) {
+                        }
                     }
                 }
             } else {
-                virtualPowerOverride = Boolean.FALSE;
+                boolean disabledDirectly = false;
+                if (adapter != null && adapter.isEnabled() && hasConnectPermission()) {
+                    try {
+                        disabledDirectly = adapter.disable();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (!disabledDirectly) {
+                    virtualPowerOverride = Boolean.FALSE;
+                }
                 stopDiscoveryAndBle();
             }
             broadcastAdapterState();
@@ -495,10 +903,16 @@ final class HostBluetooth {
         } else if ("SCAN_START".equals(cmd)) {
             refreshBondedDevices();
             if (hasScanPermission()) {
-                try {
-                    if (adapter.isDiscovering()) adapter.cancelDiscovery();
-                    adapter.startDiscovery();
-                } catch (Throwable ignored) {
+                long now = SystemClock.elapsedRealtime();
+                boolean hasActiveIap2 = !activeRawSockets.isEmpty() || !inboundRfcommSockets.isEmpty();
+                if (!hasActiveIap2 && (lastClassicDiscoveryMs == 0L || (now - lastClassicDiscoveryMs) >= 30000L)) {
+                    try {
+                        if (!adapter.isDiscovering()) {
+                            lastClassicDiscoveryMs = now;
+                            adapter.startDiscovery();
+                        }
+                    } catch (Throwable ignored) {
+                    }
                 }
                 startBleScanInternal();
             }
@@ -511,10 +925,13 @@ final class HostBluetooth {
             connectClassicDevice(parts[1].toUpperCase(Locale.US), out);
         } else if ("DISCONNECT".equals(cmd) && parts.length >= 2) {
             String mac = parts[1].toUpperCase(Locale.US);
-            BluetoothSocket raw = activeRawSockets.remove(mac);
-            if (raw != null) {
-                try { raw.close(); } catch (IOException ignored) { }
+            lastBondedRefreshMs = 0L;
+            try {
+                BluetoothDevice dev = adapter.getRemoteDevice(mac);
+                if (dev != null) tryDisconnectProfiles(dev);
+            } catch (Throwable ignored) {
             }
+            drainSocketsForMac(mac);
             BtDevInfo info = deviceTable.get(mac);
             if (info != null) {
                 info.connected = false;
@@ -583,18 +1000,109 @@ final class HostBluetooth {
         }
     }
 
+    private void drainSocketsForMac(String mac) {
+        if (mac == null || mac.isEmpty()) return;
+        inboundIap2Peers.remove(mac);
+        String prefix = mac + "|";
+        BluetoothSocket raw;
+        Socket rawTcp;
+        java.util.ArrayList<BluetoothSocket> toClose = new java.util.ArrayList<>();
+        synchronized (inboundLock) {
+            for (Map.Entry<String, BluetoothSocket> e : inboundRfcommSockets.entrySet()) {
+                String k = e.getKey();
+                if (mac.equals(k) || k.startsWith(prefix)) {
+                    BluetoothSocket s = inboundRfcommSockets.remove(k);
+                    if (s != null) {
+                        inboundSocketSeqs.remove(s);
+                        toClose.add(s);
+                    }
+                }
+            }
+            raw = activeRawSockets.remove(mac);
+            rawTcp = activeRawTcpSockets.remove(mac);
+        }
+        for (BluetoothSocket s : toClose) {
+            try { s.close(); } catch (IOException ignored) { }
+        }
+        if (raw != null) {
+            try { raw.close(); } catch (IOException ignored) { }
+        }
+        if (rawTcp != null) {
+            try { rawTcp.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    private boolean tryConnectProfiles(BluetoothDevice dev) {
+        boolean any = false;
+        BluetoothProfile a2dp = a2dpProxy;
+        if (a2dp != null) {
+            if (HostShizuku.setBluetoothProfileConnection(a2dp, dev, true)) {
+                any = true;
+            } else {
+                try {
+                    Method m = a2dp.getClass().getMethod("connect", BluetoothDevice.class);
+                    Object r = m.invoke(a2dp, dev);
+                    if (r instanceof Boolean && (Boolean) r) any = true;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        BluetoothProfile hfp = headsetProxy;
+        if (hfp != null) {
+            if (HostShizuku.setBluetoothProfileConnection(hfp, dev, true)) {
+                any = true;
+            } else {
+                try {
+                    Method m = hfp.getClass().getMethod("connect", BluetoothDevice.class);
+                    Object r = m.invoke(hfp, dev);
+                    if (r instanceof Boolean && (Boolean) r) any = true;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return any;
+    }
+
+    private void tryDisconnectProfiles(BluetoothDevice dev) {
+        BluetoothProfile a2dp = a2dpProxy;
+        if (a2dp != null) {
+            if (!HostShizuku.setBluetoothProfileConnection(a2dp, dev, false)) {
+                try {
+                    Method m = a2dp.getClass().getMethod("disconnect", BluetoothDevice.class);
+                    m.invoke(a2dp, dev);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        BluetoothProfile hfp = headsetProxy;
+        if (hfp != null) {
+            if (!HostShizuku.setBluetoothProfileConnection(hfp, dev, false)) {
+                try {
+                    Method m = hfp.getClass().getMethod("disconnect", BluetoothDevice.class);
+                    m.invoke(hfp, dev);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private void connectClassicDevice(String mac, ClientWriter out) {
         try {
+            lastBondedRefreshMs = 0L;
             BluetoothDevice dev = adapter.getRemoteDevice(mac);
             BtDevInfo info = upsertDevice(dev, null, null);
+            boolean hasActiveIap2 = activeRawSockets.containsKey(mac) || inboundRfcommSockets.containsKey(mac);
             if (dev.getBondState() == BluetoothDevice.BOND_NONE) {
                 dev.createBond();
-            } else {
-                try { dev.fetchUuidsWithSdp(); } catch (Throwable ignored) { }
+            } else if (!hasActiveIap2) {
+                tryConnectProfiles(dev);
+                if (info == null || !info.carplay) {
+                    try { dev.fetchUuidsWithSdp(); } catch (Throwable ignored) { }
+                }
             }
             if (info != null) {
-                if (dev.getBondState() == BluetoothDevice.BOND_BONDED) {
+                if (dev.getBondState() == BluetoothDevice.BOND_BONDED || hasActiveIap2) {
                     info.connected = true;
                 }
                 broadcastDevice(info);
@@ -614,6 +1122,7 @@ final class HostBluetooth {
             return;
         }
         BluetoothSocket btSock = null;
+        long claimedSeq = 0L;
         try {
             if (hasScanPermission() && adapter.isDiscovering()) {
                 try { adapter.cancelDiscovery(); } catch (Throwable ignored) { }
@@ -623,28 +1132,80 @@ final class HostBluetooth {
             try {
                 primaryUuid = UUID.fromString(uuidStr);
             } catch (IllegalArgumentException e) {
-                primaryUuid = IAP2_UUID;
+                primaryUuid = IAP2_ACCESSORY_UUID;
             }
-            btSock = connectRfcommWithFallback(dev, primaryUuid);
-            BluetoothSocket prev = activeRawSockets.put(mac, btSock);
-            if (prev != null && prev != btSock) {
-                try { prev.close(); } catch (IOException ignored) { }
+            ClaimedInboundSocket claimed = takeInboundRfcommSocket(mac, primaryUuid);
+            if (claimed == null && isCarPlayUuid(primaryUuid)) {
+                long waitMs = (inboundIap2Peers.contains(mac) || knownCarPlayPeers.contains(mac)) ? 2500L : 1200L;
+                long deadline = SystemClock.elapsedRealtime() + waitMs;
+                synchronized (inboundLock) {
+                    while (running && (claimed = takeInboundRfcommSocket(mac, primaryUuid)) == null) {
+                        long rem = deadline - SystemClock.elapsedRealtime();
+                        if (rem <= 0L) break;
+                        try {
+                            inboundLock.wait(rem);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+            }
+            if (claimed == null) {
+                claimed = connectRfcommWithFallbackClaimed(dev, primaryUuid);
+            }
+            btSock = claimed.socket;
+            claimedSeq = claimed.seq;
+
+            BluetoothSocket prevBt;
+            Socket prevTcp;
+            synchronized (inboundLock) {
+                if (claimedSeq == 0L) {
+                    ClaimedInboundSocket lateInbound = takeInboundRfcommSocket(mac, primaryUuid);
+                    if (lateInbound != null) {
+                        try { btSock.close(); } catch (IOException ignored) { }
+                        btSock = lateInbound.socket;
+                        claimedSeq = lateInbound.seq;
+                    }
+                }
+                prevBt = activeRawSockets.put(mac, btSock);
+                prevTcp = activeRawTcpSockets.put(mac, tcpSock);
+            }
+            if (prevBt != null && prevBt != btSock) {
+                try { prevBt.close(); } catch (IOException ignored) { }
+            }
+            if (prevTcp != null && prevTcp != tcpSock) {
+                try { prevTcp.close(); } catch (IOException ignored) { }
             }
             BtDevInfo info = upsertDevice(dev, null, Boolean.TRUE);
             if (info != null) broadcastDevice(info);
 
-            out.send("OK RFCOMM_RAW");
+            Log.i(TAG, "RFCOMM_RAW bound for " + mac + " (inboundSeq=" + claimedSeq + ")");
+            CarPlayTrace.log("BT_IAP2", "INFO", "RFCOMM_RAW_BOUND",
+                    "mac=" + mac + " uuid=" + primaryUuid + " inboundSeq=" + claimedSeq);
+            out.send("OK RFCOMM_RAW " + claimedSeq);
 
             final BluetoothSocket activeBt = btSock;
+            final long sessionSeq = claimedSeq;
+            final String sessionUuid = primaryUuid.toString();
             OutputStream tcpOut = tcpSock.getOutputStream();
             InputStream btIn = activeBt.getInputStream();
             OutputStream btOut = activeBt.getOutputStream();
 
             Thread tx = new Thread(() -> {
                 byte[] buf = new byte[4096];
+                int txCount = 0;
                 try {
                     int n;
                     while ((n = tcpIn.read(buf)) > 0) {
+                        txCount++;
+                        if (txCount <= 3) {
+                            Log.i(TAG, "iAP2 RFCOMM TX #" + txCount + " -> " + mac + " (" + n + "B, seq=" + sessionSeq + "): " + toHex(buf, Math.min(n, 12)));
+                        }
+                        if (CarPlayTrace.isEnabled()) {
+                            CarPlayTrace.logBytes("BT_IAP2", "TX", "RFCOMM_RAW_TX", mac, buf, n,
+                                    "seq=" + sessionSeq + " pkt=" + txCount + " uuid=" + sessionUuid);
+                        }
                         btOut.write(buf, 0, n);
                         btOut.flush();
                     }
@@ -656,8 +1217,17 @@ final class HostBluetooth {
             tx.start();
 
             byte[] rxBuf = new byte[4096];
+            int rxCount = 0;
             int n;
             while ((n = btIn.read(rxBuf)) > 0) {
+                rxCount++;
+                if (rxCount <= 3) {
+                    Log.i(TAG, "iAP2 RFCOMM RX #" + rxCount + " <- " + mac + " (" + n + "B, seq=" + sessionSeq + "): " + toHex(rxBuf, Math.min(n, 12)));
+                }
+                if (CarPlayTrace.isEnabled()) {
+                    CarPlayTrace.logBytes("BT_IAP2", "RX", "RFCOMM_RAW_RX", mac, rxBuf, n,
+                            "seq=" + sessionSeq + " pkt=" + rxCount + " uuid=" + sessionUuid);
+                }
                 tcpOut.write(rxBuf, 0, n);
                 tcpOut.flush();
             }
@@ -668,34 +1238,76 @@ final class HostBluetooth {
                 activeRawSockets.remove(mac, btSock);
                 try { btSock.close(); } catch (IOException ignored) { }
             }
+            activeRawTcpSockets.remove(mac, tcpSock);
+            if (claimedSeq > 0L || btSock != null) {
+                Log.i(TAG, "RFCOMM_RAW closed for " + mac + " (inboundSeq=" + claimedSeq + ")");
+                CarPlayTrace.log("BT_IAP2", "INFO", "RFCOMM_RAW_CLOSED", "mac=" + mac + " inboundSeq=" + claimedSeq);
+            }
             out.close();
         }
     }
 
     @SuppressLint("MissingPermission")
-    private BluetoothSocket connectRfcommWithFallback(BluetoothDevice dev, UUID uuid) throws IOException {
-        UUID[] tries = IAP2_UUID.equals(uuid) ? new UUID[]{IAP2_UUID, SPP_UUID} : new UUID[]{uuid, IAP2_UUID, SPP_UUID};
+    private ClaimedInboundSocket connectRfcommWithFallbackClaimed(BluetoothDevice dev, UUID uuid) throws IOException {
+        String mac = dev.getAddress() != null ? dev.getAddress().toUpperCase(Locale.US) : "";
+        if (!mac.isEmpty()) {
+            ClaimedInboundSocket inbound = takeInboundRfcommSocket(mac, uuid);
+            if (inbound != null) return inbound;
+        }
+        java.util.LinkedHashSet<UUID> candidateSet = new java.util.LinkedHashSet<>();
+        if (uuid != null && (!isCarPlayUuid(uuid) || !SPP_UUID.equals(uuid))) {
+            candidateSet.add(uuid);
+        }
+        if (isCarPlayUuid(uuid)) {
+            candidateSet.add(IAP2_ACCESSORY_UUID);
+            candidateSet.add(IAP2_V2_ACCESSORY_UUID);
+            candidateSet.add(CARPLAY_UUID);
+            candidateSet.add(XCERTPLAY_UUID);
+        } else {
+            candidateSet.add(IAP2_ACCESSORY_UUID);
+            candidateSet.add(SPP_UUID);
+        }
+        UUID[] tries = candidateSet.toArray(new UUID[0]);
         IOException lastErr = null;
         for (UUID u : tries) {
+            if (!mac.isEmpty()) {
+                ClaimedInboundSocket inbound = takeInboundRfcommSocket(mac, u);
+                if (inbound != null) return inbound;
+            }
             BluetoothSocket s = null;
             try {
-                s = dev.createRfcommSocketToServiceRecord(u);
+                s = dev.createInsecureRfcommSocketToServiceRecord(u);
                 s.connect();
-                return s;
+                return new ClaimedInboundSocket(s, 0L);
             } catch (IOException e1) {
                 lastErr = e1;
                 if (s != null) try { s.close(); } catch (IOException ignored) { }
-                try {
-                    s = dev.createInsecureRfcommSocketToServiceRecord(u);
-                    s.connect();
-                    return s;
-                } catch (IOException e2) {
-                    lastErr = e2;
-                    if (s != null) try { s.close(); } catch (IOException ignored) { }
+                if (!mac.isEmpty()) {
+                    ClaimedInboundSocket inbound = takeInboundRfcommSocket(mac, u);
+                    if (inbound != null) return inbound;
+                }
+                if (!inboundIap2Peers.contains(mac)) {
+                    try {
+                        s = dev.createRfcommSocketToServiceRecord(u);
+                        s.connect();
+                        return new ClaimedInboundSocket(s, 0L);
+                    } catch (IOException e2) {
+                        lastErr = e2;
+                        if (s != null) try { s.close(); } catch (IOException ignored) { }
+                    }
                 }
             }
         }
+        if (!mac.isEmpty()) {
+            ClaimedInboundSocket inbound = takeInboundRfcommSocket(mac, uuid);
+            if (inbound != null) return inbound;
+        }
         throw lastErr != null ? lastErr : new IOException("rfcomm_connect_failed");
+    }
+
+    @SuppressLint("MissingPermission")
+    private BluetoothSocket connectRfcommWithFallback(BluetoothDevice dev, UUID uuid) throws IOException {
+        return connectRfcommWithFallbackClaimed(dev, uuid).socket;
     }
 
     @SuppressLint("MissingPermission")
@@ -736,13 +1348,18 @@ final class HostBluetooth {
                 }
                 if (!name.isEmpty()) {
                     String mac = dev.getAddress().toUpperCase(Locale.US);
+                    boolean existed = deviceTable.containsKey(mac);
                     BtDevInfo info = deviceTable.computeIfAbsent(mac, BtDevInfo::new);
+                    boolean nameChanged = !name.equals(info.name);
                     info.name = name;
                     info.rssi = result.getRssi();
                     if (info.type == BluetoothDevice.DEVICE_TYPE_CLASSIC) {
                         info.type = BluetoothDevice.DEVICE_TYPE_LE;
                     }
-                    broadcastDevice(info);
+                    long now = SystemClock.elapsedRealtime();
+                    if (!existed || nameChanged || (now - info.lastBroadcastMs) >= 5000L) {
+                        broadcastDevice(info);
+                    }
                 }
                 ClientWriter w = lastBleClient;
                 if (w != null) {
@@ -800,10 +1417,19 @@ final class HostBluetooth {
     private void closeAllSessions() {
         for (Map.Entry<Integer, RfcommSession> e : rfcommSessions.entrySet()) e.getValue().close();
         rfcommSessions.clear();
+        for (Map.Entry<String, BluetoothSocket> e : inboundRfcommSockets.entrySet()) {
+            try { e.getValue().close(); } catch (IOException ignored) { }
+        }
+        inboundRfcommSockets.clear();
+        inboundSocketSeqs.clear();
         for (Map.Entry<String, BluetoothSocket> e : activeRawSockets.entrySet()) {
             try { e.getValue().close(); } catch (IOException ignored) { }
         }
         activeRawSockets.clear();
+        for (Map.Entry<String, Socket> e : activeRawTcpSockets.entrySet()) {
+            try { e.getValue().close(); } catch (IOException ignored) { }
+        }
+        activeRawTcpSockets.clear();
         for (Map.Entry<Integer, GattSession> e : gattSessions.entrySet()) e.getValue().close();
         gattSessions.clear();
     }
@@ -815,8 +1441,17 @@ final class HostBluetooth {
         ClientWriter(Socket socket) { this.socket = socket; }
 
         void send(String line) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                ASYNC_TX.execute(() -> writeSync(line));
+            } else {
+                writeSync(line);
+            }
+        }
+
+        private void writeSync(String line) {
             synchronized (lock) {
                 try {
+                    if (socket.isClosed()) return;
                     OutputStream os = socket.getOutputStream();
                     os.write((line + "\n").getBytes(StandardCharsets.UTF_8));
                     os.flush();
@@ -843,6 +1478,9 @@ final class HostBluetooth {
 
         boolean write(byte[] data) {
             try {
+                if (CarPlayTrace.isEnabled()) {
+                    CarPlayTrace.logBytes("BT_IAP2", "TX", "RFCOMM_SEND", "handle=" + handle, data, data.length, "");
+                }
                 OutputStream os = socket.getOutputStream();
                 os.write(data);
                 os.flush();
@@ -858,6 +1496,9 @@ final class HostBluetooth {
                 InputStream is = socket.getInputStream();
                 int n;
                 while ((n = is.read(buf)) > 0) {
+                    if (CarPlayTrace.isEnabled()) {
+                        CarPlayTrace.logBytes("BT_IAP2", "RX", "RFCOMM_DATA", "handle=" + handle, buf, n, "");
+                    }
                     out.send("RFCOMM_DATA " + handle + " " + toHex(buf, n));
                 }
             } catch (IOException ignored) {
@@ -913,12 +1554,20 @@ final class HostBluetooth {
             @Override
             public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic ch, int status) {
                 byte[] v = ch.getValue();
+                if (CarPlayTrace.isEnabled() && v != null) {
+                    CarPlayTrace.logBytes("BT_GATT", "RX", "BLE_READ_VAL", "handle=" + handle, v, v.length,
+                            "char=" + ch.getUuid() + " status=" + status);
+                }
                 out.send("BLE_READ_VAL " + handle + " " + ch.getUuid() + " " + status + " " + (v != null ? toHex(v, v.length) : ""));
             }
 
             @Override
             public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic ch) {
                 byte[] v = ch.getValue();
+                if (CarPlayTrace.isEnabled() && v != null) {
+                    CarPlayTrace.logBytes("BT_GATT", "RX", "BLE_NOTIFY_DATA", "handle=" + handle, v, v.length,
+                            "char=" + ch.getUuid());
+                }
                 out.send("BLE_NOTIFY_DATA " + handle + " " + ch.getUuid() + " " + (v != null ? toHex(v, v.length) : ""));
             }
         };

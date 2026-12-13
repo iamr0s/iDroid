@@ -80,6 +80,25 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       proc::Cred cr{};
       proc::cred_of_pid(pid, &cr);  // the target's ids
       switch (flavor) {
+        case 2: {  // PROC_PIDTASKALLINFO: proc_bsdinfo (136) + proc_taskinfo (96) = 232 bytes
+          uint8_t b[232] = {};
+          uint32_t v[12] = {0x10 /*LP64*/, 2 /*SRUN*/, 0, static_cast<uint32_t>(self),
+                            static_cast<uint32_t>(target_ppid), cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid,
+                            cr.svgid};
+          memcpy(b, v, 48);
+          strncpy(reinterpret_cast<char*>(b + 48), exe_name(target_path), 16);
+          strncpy(reinterpret_cast<char*>(b + 64), exe_name(target_path), 32);
+          uint32_t pgid = static_cast<uint32_t>(self);
+          memcpy(b + 100, &pgid, 4);
+          uint64_t start = static_cast<uint64_t>(g_start);
+          memcpy(b + 120, &start, 8);
+          uint64_t vsz = 1ull << 32, rsz = 64ull << 20;
+          memcpy(b + 136, &vsz, 8);
+          memcpy(b + 136 + 8, &rsz, 8);
+          int32_t prio = 31;  // pti_priority (BASEPRI_DEFAULT) for FigThreadSetPriority
+          memcpy(b + 136 + 92, &prio, 4);
+          return copy_out(buf, cap, b, sizeof b);
+        }
         case 3: {  // PROC_PIDTBSDINFO
           uint8_t b[136] = {};
           uint32_t v[12] = {0x10 /*LP64*/, 2 /*SRUN*/, 0, static_cast<uint32_t>(self),

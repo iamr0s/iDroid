@@ -38,6 +38,14 @@ void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void vlogf(const char* fmt, va_list ap);
 [[noreturn]] void fatal(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
+// CarPlay protocol & native-call JSONL tracer (controlled by <home>/carplay-trace.enabled).
+bool carplay_trace_enabled();
+bool is_carplay_proc(const char* exe);
+void carplay_tracef(const char* layer, const char* fn, const char* proc, const char* fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+void carplay_trace_payload(const char* layer, const char* fn, const char* proc, const char* peer,
+                           const void* buf, size_t len);
+
 }  // namespace idroid
 
 #define ILOG(kind, ...)                                     \

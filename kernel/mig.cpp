@@ -356,10 +356,59 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_semaphore_create: {
       // policy, value
       // The new right is the caller's only one: hand it over (MOVE_SEND).
-      uint32_t name = ipc::semaphore_create(arg<int32_t>(rq, 4)), disp = MACH_MSG_TYPE_MOVE_SEND;
+      int32_t value = arg<int32_t>(rq, 4);
+      if (value < 0) {
+        n = r.simple(18 /*KERN_INVALID_VALUE*/);
+        return 0;
+      }
+      uint32_t name = ipc::semaphore_create(value), disp = MACH_MSG_TYPE_MOVE_SEND;
       n = r.ports(&name, &disp, 1);
       return 0;
     }
+    case gen::MIG_mach_eventlink_create: {
+      if (kind != Kobj::kTask || (arg<uint32_t>(rq, 0) & 2)) {
+        n = r.simple(KERN_NOT_SUPPORTED);
+        return 0;
+      }
+      uint32_t names[2], disp[2] = {MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND};
+      ipc::eventlink_create(names);
+      n = r.ports(names, disp, 2);
+      return 0;
+    }
+    case gen::MIG_task_create_identity_token: {
+      const int t = static_cast<int>(rq.kobj_data);
+      const int32_t pid = ipc::pid_of_task(t);
+      if (kind != Kobj::kTask || pid < 0) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t name = ipc::kobject_port(Kobj::kTaskIdentityToken,
+                                        static_cast<uint64_t>(pid) << 32 | static_cast<uint32_t>(t)),
+               disp = MACH_MSG_TYPE_MOVE_SEND;
+      n = r.ports(&name, &disp, 1);
+      return 0;
+    }
+    case gen::MIG_task_identity_token_get_task_port: {
+      if (kind != Kobj::kTaskIdentityToken) break;
+      const int t = static_cast<int>(static_cast<uint32_t>(rq.kobj_data));
+      uint32_t name = ipc::task_port_name(t, static_cast<int32_t>(rq.kobj_data >> 32)),
+               disp = MACH_MSG_TYPE_MOVE_SEND;
+      n = name ? r.ports(&name, &disp, 1) : r.simple(KERN_INVALID_ARGUMENT);
+      return 0;
+    }
+    case gen::MIG_mach_eventlink_destroy:
+      if (kind != Kobj::kEventlink) break;
+      n = r.simple(static_cast<int>(ipc::eventlink_destroy(rq.remote)));
+      return 0;
+    case gen::MIG_mach_eventlink_associate:
+      if (kind != Kobj::kEventlink) break;
+      n = r.simple(static_cast<int>(ipc::eventlink_associate(
+          rq.remote, rq.size >= 84 && (arg<uint32_t>(rq, 32) & 1) ? ipc::kEventlinkOnWait : ipc::kEventlinkThread)));
+      return 0;
+    case gen::MIG_mach_eventlink_disassociate:
+      if (kind != Kobj::kEventlink) break;
+      n = r.simple(static_cast<int>(ipc::eventlink_associate(rq.remote, ipc::kEventlinkNoThread)));
+      return 0;
     case gen::MIG_mach_vm_allocate: {
       // address, size, flags
       uint64_t addr = arg<uint64_t>(rq, 0);
@@ -588,6 +637,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_mach_port_get_refs: {
+      if (kind != Kobj::kTask) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       uint32_t refs = 0;
       int kr = ipc::port_get_refs(static_cast<int>(rq.kobj_data), arg<uint32_t>(rq, 0),
                                   arg<uint32_t>(rq, 4), &refs);
@@ -663,6 +716,67 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
       return 0;
     }
+    case gen::MIG_thread_info: {
+      // (flavor, thread_info_outCnt) -> thread_info_outCnt, thread_info_out[*]
+      // Required by H264SW.videocodec (JVTlib worker pool in airplayd / VideoToolbox),
+      // which queries THREAD_BASIC_INFO (3) and POLICY_TIMESHARE_INFO (10) right after
+      // pthread_create and aborts/UAFs if thread_info returns MIG_BAD_ID.
+      uint32_t flavor = arg<uint32_t>(rq, 0), want = arg<uint32_t>(rq, 4);
+      uint32_t info[32] = {};
+      uint32_t cnt = 0;
+      switch (flavor) {
+        case 3:  // THREAD_BASIC_INFO (10 words)
+          cnt = 10;
+          info[5] = 1;  // POLICY_TIMESHARE
+          info[6] = 1;  // TH_STATE_RUNNING
+          break;
+        case 4: {  // THREAD_IDENTIFIER_INFO (6 words)
+          cnt = 6;
+          uint64_t tid = rq.kobj_data ? rq.kobj_data : static_cast<uint64_t>(gettid());
+          memcpy(&info[0], &tid, 8);
+          break;
+        }
+        case 5:  // THREAD_EXTENDED_INFO (28 words = 112 bytes)
+          cnt = 28;
+          info[5] = 1;    // pth_policy = POLICY_TIMESHARE
+          info[6] = 1;    // pth_run_state = TH_STATE_RUNNING
+          info[9] = 31;   // pth_curpri
+          info[10] = 31;  // pth_priority
+          info[11] = 63;  // pth_maxpriority
+          break;
+        case 6:  // THREAD_EVENTS_INFO (statistics: zeroes)
+          cnt = want < 16 ? want : 16;
+          break;
+        case 10:  // POLICY_TIMESHARE_INFO / THREAD_SCHED_TIMESHARE_INFO (5 words)
+          cnt = 5;
+          info[0] = 63;  // max_priority
+          info[1] = 31;  // base_priority
+          info[2] = 31;  // cur_priority
+          break;
+        case 11:  // POLICY_RR_INFO / THREAD_SCHED_RR_INFO (5 words)
+          cnt = 5;
+          info[0] = 63;  // max_priority
+          info[1] = 31;  // base_priority
+          info[2] = 10;  // quantum (ms)
+          break;
+        case 12:  // POLICY_FIFO_INFO / THREAD_SCHED_FIFO_INFO (4 words)
+          cnt = 4;
+          info[0] = 63;  // max_priority
+          info[1] = 31;  // base_priority
+          break;
+        default:
+          ILOG(kMissing, "thread_info flavor %u want %u", flavor, want);
+          break;
+      }
+      if (!cnt || want < cnt) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t reply[1 + 32] = {cnt};
+      memcpy(reply + 1, info, 4 * cnt);
+      n = r.simple(KERN_SUCCESS, reply, 4 * (1 + cnt));
+      return 0;
+    }
     case gen::MIG_thread_policy_get: {
       // (flavor, count, get_default) -> policy_info[count], get_default. Policies set
       // are not kept (thread_policy_set is a hint here), so every thread is a timeshare
@@ -704,7 +818,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   switch (rq.id) {
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
     case gen::MIG_thread_policy_set:
+    case gen::MIG_thread_set_policy:
     case gen::MIG_thread_policy:
+    case gen::MIG_thread_wire:
+    case gen::MIG_thread_depress_abort_from_user:
     case gen::MIG_mach_port_set_attributes:
       n = r.simple(KERN_SUCCESS);
       return 0;

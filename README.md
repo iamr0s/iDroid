@@ -1,4 +1,44 @@
-# iDroid
+# iDroid (Wireless CarPlay & Shizuku Fork)
+
+本仓库基于上游 [tiann/iDroid](https://github.com/tiann/iDroid) `v0.6`（包含硬件 GPU 渲染与 XNU / Timebase / IOSurface 优化），在不依赖 Root 的前提下，通过 **Shizuku** 深度对接 Android 系统 Wi-Fi 与蓝牙栈，补全并修复了 **无线 CarPlay（Wireless CarPlay）** 所需的关键系统组件，同时内置了面向协议研究的 **CarPlay 协议与原生调用日志追踪器**。
+
+> 下载预构建安装包请前往本仓库 [Releases](https://github.com/iamr0s/iDroid/releases)（包名 `dev.idroid.panel`，支持直接覆盖安装，不会清除已有 iOS 镜像数据）。
+
+## 本分支核心特性与修复
+
+### 1. Shizuku 免 Root 对接 Android 系统 Wi-Fi 与蓝牙
+- **系统 Wi-Fi 桥接（`HostShizuku` + `HostWifi`）**：通过 Shizuku 调用系统 `IWifiManager` 接口，实现免弹窗连接车机 5GHz CarPlay SoftAP 热点、同步 Wi-Fi 扫描与连接状态，并在 `ikernel` 内核层对接 `IO80211` / `Apple80211` ioctl（`SIOCSA80211`、`APPLE80211_IOC_ASSOCIATE` 等）。
+- **系统蓝牙桥接（`HostBluetooth` + `idroid-bt`）**：支持经典蓝牙 iAP2 / Wireless CarPlay RFCOMM SDP 服务监听与主动连接、BLE GATT 读写与通知转发，并同步宿主蓝牙硬件 MAC 地址至 iOS 客户机。
+- **纯净 DEX 兼容**：隐藏 API 仅在编译期引用（`HIDDEN_API_DEX_CLASS_LEAKS=0`），运行时通过 `HiddenApiBypass` 与 Shizuku Binder 动态调用。
+
+### 2. CarPlay 相关原生组件与网络修复
+- **VideoToolbox H.264 硬件编码卸载（`guest/vt/idroid-vt.dylib` + `HostVideoEncoder`）**：将 iOS `VideoToolbox` H.264 编码请求桥接至 Android `MediaCodec` 硬件编码器，大幅降低 CPU 占用并提升车机 CarPlay 投屏流畅度。
+- **车机输入桥接（`IOHIDUserDevice`）**：修复 `ikernel` 中的 `IOHIDUserDevice` 与 `handleReport` 实现，支持车机触摸屏、旋钮及按键事件回传至 iOS。
+- **网络、DNS 与系统服务修复**：为 `idroid-bt` 补充 DER 编码 Entitlements 签名并向 `configd` 写入 Primary Service，修复 FlClash / VPN 代理环境下 WAN DNS 与局域网 mDNS 共存路由；恢复原生 `locationd` 与 `routined` 定位及行程服务。
+
+### 3. CarPlay 协议与原生调用日志追踪（CarPlay Protocol Trace）
+为便于排查无线 CarPlay 握手问题及开展协议逆向/开源实现（如 CarVeX）研究，内置了零轮询、低开销的双层结构化 JSONL 追踪器：
+- **开关方式**：
+  - 在 App **设置（Settings）→ CarPlay Protocol Trace** 中一键开启/关闭，并可实时查看日志大小；
+  - 或通过 ADB 广播控制（支持开启前清空旧日志）：
+    ```sh
+    adb shell am broadcast -a dev.idroid.panel.ACTION_SET_CARPLAY_TRACE --ez enabled true --ez clear true
+    ```
+- **记录内容**：
+  - **宿主层（`carplay-trace-host.jsonl`）**：
+    - `BT_SDP` / `BT_CTRL` / `BT_GATT`：RFCOMM 入站监听、蓝牙控制指令与 BLE GATT 读写/通知；
+    - `BT_IAP2`：RFCOMM 原始收发帧，内置 **iAP2 Link (`FF 5A`) + Control Session (`40 40`) 解析器**，自动标注 CarPlay/iAP2 消息 ID（如 `StartIdentification`、`BluetoothComponentInfo`、`RequestAppLaunch`、`StartWiFiInformationSharing` 等）并附带原始 Hex；
+    - `WIFI_STATE` / `WIFI_CTRL`：Wi-Fi 状态流转与控制 RPC（自动对 PSK 密码字段脱敏）；
+    - `VENC_H264`：硬件编码器首帧 SPS/PPS、IDR 关键帧及周期帧率统计。
+  - **内核/原生层（`carplay-trace-kernel.jsonl`）**：
+    - `WIFI_80211`：`SIOCSA80211` / `APPLE80211_IOC_ASSOCIATE` 等 802.11 原生 ioctl 调用；
+    - `WIFI_NET`：CarPlay 相关守护进程（`CarPlay`、`AirPlayXPCHelper`、`IAPTransportd`、`accessoryd`、`BTServer`、`wifid`、`mDNSResponder` 等）的 `connectx`/`bind`/`connect`/`sendto`/`recvfrom` 控制面报文（自动识别 RTSP/HTTP/AirPlay 文本头与二进制控制包，跳过高频 RTP 视频媒体流）；
+    - `IOKIT` / `CARPLAY_HID`：CarPlay 进程触发的 `IOServiceOpen`、`IOConnectCallMethod`、`IOConnectCallAsyncMethod` 与 `IOHIDUserDevice.handleReport` 原生调用。
+- **导出方式**：在设置页点击 **Export CarPlay Trace** 一键打包导出 ZIP 分享（常规日志分享也会自动附带这两份 JSONL 文件）。
+
+---
+
+# iDroid (Upstream README)
 
 iDroid runs the user space of an unmodified iOS firmware on Android: launchd, about two
 hundred daemons, backboardd and SpringBoard, up to the Home Screen. The firmware's code

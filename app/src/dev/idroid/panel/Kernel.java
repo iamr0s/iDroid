@@ -41,7 +41,9 @@ final class Kernel {
         if (process != null && process.isAlive()) return State.RUNNING;
         if (panelAnswers()) return State.RUNNING;
         killAll();  // what is left of a boot that no longer serves the panel
+        DiagReceiver.archivePreBootLogs(c);
         File home = home(c);
+        new File(home, "ikernel.reboot").delete();
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
@@ -54,12 +56,16 @@ final class Kernel {
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         try {
-            process = new ProcessBuilder(cmd)
+            ProcessBuilder pb = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"))
-                    .start();
-            Log.i(TAG, "booted: " + ikernel);
+                    .redirectOutput(new File(home, "ikernel.log"));
+            String btMac = HostShizuku.resolveBluetoothMac(c);
+            if (HostShizuku.isValidHardwareMac(btMac)) {
+                pb.environment().put("IDROID_BT_MAC", btMac);
+            }
+            process = pb.start();
+            Log.i(TAG, "booted: " + ikernel + (HostShizuku.isValidHardwareMac(btMac) ? " (btMac=" + btMac + ")" : ""));
             return State.RUNNING;
         } catch (IOException e) {
             Log.e(TAG, "cannot start ikernel", e);
@@ -85,6 +91,40 @@ final class Kernel {
         return args;
     }
 
+    /** Watches launchd for guest Power Off ('H' / "halt") or Restart ('R' / "reboot", #648). */
+    static void watchEnd(final Context c, final Runnable onHalt) {
+        final Process p;
+        synchronized (Kernel.class) { p = process; }
+        if (p == null) return;
+        Thread watcher = new Thread(() -> {
+            int code;
+            try {
+                code = p.waitFor();
+            } catch (InterruptedException e) {
+                return;
+            }
+            synchronized (Kernel.class) {
+                if (process != p) return;
+                process = null;
+            }
+            File flag = new File(home(c), "ikernel.reboot");
+            java.util.List<String> action = lines(flag);
+            flag.delete();
+            String what = action.isEmpty() ? "" : action.get(0);
+            if ("reboot".equals(what) || code == 'R') {
+                Log.i(TAG, "guest requested restart");
+                boot(c);
+                watchEnd(c, onHalt);
+            } else if ("halt".equals(what) || code == 'H') {
+                Log.i(TAG, "guest requested power off");
+                shutdown();
+                if (onHalt != null) onHalt.run();
+            }
+        }, "ikernel-end");
+        watcher.setDaemon(true);
+        watcher.start();
+    }
+
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
         killAll();
@@ -94,7 +134,18 @@ final class Kernel {
     private static boolean panelAnswers() {
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress("127.0.0.1", PanelLink.PORT), 300);
-            return true;
+            s.setSoTimeout(300);
+            java.io.InputStream in = s.getInputStream();
+            byte[] hdr = new byte[4];
+            int got = 0;
+            while (got < 4) {
+                int r = in.read(hdr, got, 4 - got);
+                if (r < 0) return false;
+                got += r;
+            }
+            int magic = (hdr[0] & 0xff) | ((hdr[1] & 0xff) << 8)
+                    | ((hdr[2] & 0xff) << 16) | ((hdr[3] & 0xff) << 24);
+            return magic == 0x57504449 /* 'IDPW' */ || magic == 0x42464449 /* 'IDFB' */;
         } catch (IOException e) {
             return false;
         }

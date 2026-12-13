@@ -44,8 +44,8 @@ public final class SettingsActivity extends Activity {
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView updateDetail, logsDetail;
-    private boolean checking, collecting;
+    private TextView updateDetail, logsDetail, shizukuDetail, traceDetail, traceExportDetail;
+    private boolean checking, collecting, exportingTrace;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -87,7 +87,21 @@ public final class SettingsActivity extends Activity {
             textAsset = saved.getString("text");
         }
         if (Build.VERSION.SDK_INT >= 33) takeBack();
+        CarPlayTrace.init(this);
+        HostShizuku.init(this);
         render();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (shizukuDetail != null) {
+            shizukuDetail.setText(HostShizuku.statusSummary());
+        }
+        if (traceDetail != null) {
+            traceDetail.setText(CarPlayTrace.statusSummary(this));
+            traceDetail.setTextColor(CarPlayTrace.isEnabled() ? GREEN : GREY);
+        }
     }
 
     @Override
@@ -124,7 +138,7 @@ public final class SettingsActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
-        updateDetail = logsDetail = null;
+        updateDetail = logsDetail = shizukuDetail = traceDetail = traceExportDetail = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -140,6 +154,21 @@ public final class SettingsActivity extends Activity {
         LinearLayout g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
+        g = group(null);
+        shizukuDetail = row(g, "Wireless CarPlay (Shizuku)", HostShizuku.statusSummary(), v -> {
+            HostShizuku.requestPermissionOrOpenManager(this);
+            if (shizukuDetail != null) shizukuDetail.setText(HostShizuku.statusSummary());
+        });
+        traceDetail = row(g, "CarPlay Protocol Trace", CarPlayTrace.statusSummary(this), v -> {
+            boolean nowOn = CarPlayTrace.setEnabled(this, !CarPlayTrace.isEnabled());
+            if (traceDetail != null) {
+                traceDetail.setText(CarPlayTrace.statusSummary(this));
+                traceDetail.setTextColor(nowOn ? GREEN : GREY);
+            }
+        });
+        traceDetail.setTextColor(CarPlayTrace.isEnabled() ? GREEN : GREY);
+        traceExportDetail = row(g, "Export CarPlay Trace", "Share BT/Wi-Fi/RTSP/IOKit/VT JSONL archive", v -> exportCarPlayTrace());
+        if (exportingTrace) traceExportDetail.setText("Packaging CarPlay trace…");
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
@@ -284,6 +313,36 @@ public final class SettingsActivity extends Activity {
                 if (z != null) LogShare.share(this, z);
             });
         }, "logs").start();
+    }
+
+    private void exportCarPlayTrace() {
+        if (exportingTrace) return;
+        exportingTrace = true;
+        if (traceExportDetail != null) {
+            traceExportDetail.setText("Packaging CarPlay trace…");
+            traceExportDetail.setTextColor(GREY);
+        }
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            java.io.File zip = null;
+            String error = null;
+            try {
+                zip = CarPlayTrace.exportZip(app);
+            } catch (IOException | RuntimeException e) {
+                error = String.valueOf(e.getMessage());
+            }
+            final java.io.File z = zip;
+            final String err = error;
+            runOnUiThread(() -> {
+                exportingTrace = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (traceExportDetail != null) {
+                    traceExportDetail.setText(z != null ? "Share BT/Wi-Fi/RTSP/IOKit/VT JSONL archive" : ("Export failed: " + err));
+                    traceExportDetail.setTextColor(z != null ? GREY : RED);
+                }
+                if (z != null) CarPlayTrace.share(this, z);
+            });
+        }, "carplay-trace-export").start();
     }
 
     private void feedback() {

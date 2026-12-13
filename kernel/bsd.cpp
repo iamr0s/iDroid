@@ -22,6 +22,7 @@
 #include <ctime>
 #include <utility>
 
+#include "commpage.h"
 #include "hostlink.h"
 #include "iokit.h"
 #include "darwin.h"
@@ -46,6 +47,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a);
 Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
+void net_fd_closed(int fd);
 bool wifi_ioctl(int fd, uint32_t req, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
@@ -261,8 +263,16 @@ Sys do_fcntl(const uint64_t* a) {
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
-    case 0: return host(fcntl(fd, F_DUPFD, static_cast<int>(arg)));
-    case 67: return host(fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    case 0: {
+      int nfd = fcntl(fd, F_DUPFD, static_cast<int>(arg));
+      if (nfd >= 0) kevent::socket_duplicated(fd, nfd);
+      return host(nfd);
+    }
+    case 67: {
+      int nfd = fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg));
+      if (nfd >= 0) kevent::socket_duplicated(fd, nfd);
+      return host(nfd);
+    }
     case 1: return host(fcntl(fd, F_GETFD));
     case 2: return host(fcntl(fd, F_SETFD, static_cast<int>(arg)));
     case 3: {
@@ -449,6 +459,59 @@ Sys psynch_cvwait(const uint64_t* a) {
 Sys psynch_cvwake(uint64_t cv, bool all) {
   syscall(SYS_futex, cv_useq(cv), FUTEX_WAKE, all ? INT32_MAX : 1, nullptr, nullptr, 0);
   return Sys::ok(0);
+}
+
+Sys psynch_cvsignal(const uint64_t* a) {
+  if (!a[3]) return psynch_cvwake(a[0], false);
+
+  // We deliver directed signals as broadcasts. Unlike pthread_cond_broadcast,
+  // pthread_cond_signal_thread_np does not advance U before entering the kernel.
+  // Publish the signaller's L before waking: a waiter may have released its
+  // mutex and sampled U without having reached FUTEX_WAIT yet.
+  if (!vm::range_in_guest(a[0], 48)) return Sys::fail(d::EFAULT_);
+  uint32_t bits = 0;
+  iovec local{&bits, sizeof bits}, remote{reinterpret_cast<void*>(a[0] + 12), sizeof bits};
+  if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != sizeof bits) return Sys::fail(d::EFAULT_);
+  uint64_t u_addr = a[0] + (((bits >> 29) & 1) ? 24 : 32);
+  if ((u_addr & 3) || !vm::range_in_guest(u_addr, 4)) return Sys::fail(d::EFAULT_);
+  uint32_t* u = reinterpret_cast<uint32_t*>(u_addr);
+
+  uint32_t seen = static_cast<uint32_t>(a[2]);
+  uint32_t limit = static_cast<uint32_t>(a[1]) & ~0xffu;
+  for (int faults = 0; static_cast<int32_t>(limit - seen) > 0;) {
+    int r = idroid_guest_cas32(u, &seen, limit);
+    if (r > 0) break;
+    if (r < 0) {
+      if (++faults >= 3) return Sys::fail(d::EFAULT_);
+      sched_yield();
+    }
+  }
+  syscall(SYS_futex, u, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
+  return Sys::ok(0);
+}
+
+Sys eventlink_result(uint64_t kr, uint64_t count) {
+  return Sys::ok(kr << 56 | (count & 0x00FFFFFFFFFFFFFFull));
+}
+
+Sys eventlink_wait_trap(const uint64_t* a, bool signal) {
+  const uint64_t deadline = a[signal ? 3 : 2], option = a[signal ? 5 : 4];
+  int64_t timeout_ns = -1;
+  if (option & 1) {
+    timeout_ns = 0;
+  } else if (deadline) {
+    const uint64_t now = commpage::absolute_time();
+    if (deadline <= now) {
+      timeout_ns = 0;
+    } else {
+      const unsigned __int128 ns = static_cast<unsigned __int128>(deadline - now) *
+                                   commpage::kTimebaseNumer / commpage::kTimebaseDenom;
+      timeout_ns = ns > INT64_MAX ? -1 : static_cast<int64_t>(ns);
+    }
+  }
+  uint64_t count = a[1];
+  uint64_t kr = ipc::eventlink_wait(static_cast<uint32_t>(a[0]), &count, signal, timeout_ns);
+  return eventlink_result(kr, count);
 }
 
 // psynch mutexes (fairshare and firstfit policies, chosen per mutex). The userspace side
@@ -944,12 +1007,35 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2])));
     }
     case B_guarded_close_np:
-    case B_close: case B_close_nocancel:
-      if (static_cast<int>(a[0]) == kLogFd) return Sys::fail(d::EBADF_);
-      return host(close(static_cast<int>(a[0])));
+    case B_close: case B_close_nocancel: {
+      int fd = static_cast<int>(a[0]);
+      if (fd == kLogFd) return Sys::fail(d::EBADF_);
+      if (fd >= 0) {
+        if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
+        net_fd_closed(fd);
+      }
+      return host(close(fd));
+    }
     case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
     // Guarded descriptors (path, guard*, guardflags, flags, mode): the guard only makes
     // misuse of the fd fatal, so they are plain descriptors here.
+    case B_change_fdguard_np: {
+      // (fd, guard*, guardflags, nguard*, nguardflags, fdflagsp*): guards are not enforced
+      // here, but preserve XNU's FD_CLOEXEC transition and return the previous fd flags.
+      int fd = static_cast<int>(a[0]);
+      if (a[5] && !vm::range_in_guest(a[5], sizeof(int))) return Sys::fail(d::EFAULT_);
+      int old_flags = fcntl(fd, F_GETFD);
+      if (old_flags < 0) return Sys::fail(d::err(errno));
+      int new_flags = old_flags;
+      if (a[3] && (a[4] & 2 /*GUARD_DUP*/)) {
+        new_flags = FD_CLOEXEC;
+      } else if (!a[3]) {
+        new_flags = a[5] ? (*gp<int>(a[5]) & FD_CLOEXEC) : 0;
+      }
+      if (new_flags != old_flags && fcntl(fd, F_SETFD, new_flags) < 0) return Sys::fail(d::err(errno));
+      if (a[5]) *gp<int>(a[5]) = old_flags;
+      return Sys::ok();
+    }
     case B_guarded_open_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[4]));
     case B_guarded_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[6]));
     case B_open: case B_open_nocancel: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[2]));
@@ -958,10 +1044,23 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat_dprotected_np: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return host(dup(static_cast<int>(a[0])));
-    case B_dup2:
-      if (static_cast<int>(a[1]) == kLogFd) return Sys::fail(d::EBADF_);
-      return host(dup2(static_cast<int>(a[0]), static_cast<int>(a[1])));
+    case B_dup: {
+      int oldfd = static_cast<int>(a[0]);
+      int nfd = dup(oldfd);
+      if (nfd >= 0) kevent::socket_duplicated(oldfd, nfd);
+      return host(nfd);
+    }
+    case B_dup2: {
+      int oldfd = static_cast<int>(a[0]), newfd = static_cast<int>(a[1]);
+      if (newfd == kLogFd) return Sys::fail(d::EBADF_);
+      if (oldfd != newfd && newfd >= 0 && fcntl(oldfd, F_GETFD) >= 0 && fcntl(newfd, F_GETFD) >= 0) {
+        if (int err = kevent::fd_closed(newfd)) return Sys::fail(err);
+        net_fd_closed(newfd);
+      }
+      int r = dup2(oldfd, newfd);
+      if (r >= 0) kevent::socket_duplicated(oldfd, r);
+      return host(r);
+    }
     case B_fstat64: {
       int fd = static_cast<int>(a[0]);
       struct stat st;
@@ -1064,9 +1163,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_getdirentries64: return do_getdirentries64(a);
     case B_fcntl: case B_fcntl_nocancel: return do_fcntl(a);
     case B_ioctl: {
-      // isatty(): TIOCGETA. Answer "not a tty" except for real terminals.
-      if (static_cast<uint32_t>(a[1]) == 0x40487413u)
-        return isatty(static_cast<int>(a[0])) ? Sys::ok() : Sys::fail(d::ENOTTY_);
       if (static_cast<uint32_t>(a[1]) == 0x40087468u) {  // TIOCGWINSZ
         return host(ioctl(static_cast<int>(a[0]), 0x5413, gp<void>(a[2])));
       }
@@ -1295,11 +1391,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(gp<uint8_t>(a[0]), v, 16);
       }
       if (a[2]) {
-        uint64_t t;
-        asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-        uint64_t off;
-        memcpy(&off, gp<uint8_t>(vm::kCommpage + 0x88), 8);
-        t += off;
+        uint64_t t = commpage::absolute_time();
         memcpy(gp<uint8_t>(a[2]), &t, 8);
       }
       return Sys::ok(0, 0);
@@ -1422,20 +1514,296 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(gp<uint8_t>(args[0]), &result, 8);
         return Sys::ok();
       }
-      if (policy && strcmp(policy, "Sandbox") == 0 && call == 0x105) {
-        // rootless_set_storage_class: {int64_t fd, const char* storage_class}. Writes the
-        // com.apple.rootless extended attribute checked by rootless_check_datavault_flag.
+      if (policy && strcmp(policy, "Sandbox") == 0 && call == 5) {
+        // __sandbox_extension_issue: {ext_class, type, data, flags, out_token_buf, pid, pidver}.
+        // libsystem_sandbox allocates out_token_buf (0x3ff0 bytes) via malloc without zeroing it
+        // and returns it directly as a C-string when __mac_syscall returns 0. Leaving it unwritten
+        // feeds uninitialized non-UTF-8 heap bytes into linkd / Foundation / AppIntents XPC coders,
+        // crashing widget and intent .appex processes with NSInvalidUnarchiveOperationException.
+        uint64_t args[7]{};
+        if (!vm::range_in_guest(a[2], 40)) return Sys::fail(d::EFAULT_);
+        size_t copy_sz = vm::range_in_guest(a[2], sizeof args) ? sizeof args : 40;
+        memcpy(args, gp<uint8_t>(a[2]), copy_sz);
+        if (!args[4] || !vm::range_in_guest(args[4], 256)) return Sys::fail(d::EFAULT_);
+        const char* cls = (args[0] && vm::range_in_guest(args[0], 1)) ? gstr(args[0]) : "com.apple.app-sandbox.read";
+        const char* target = "/";
+        if ((args[1] == 0 || args[1] == 1 || args[1] == 2) && args[2] && vm::range_in_guest(args[2], 1)) {
+          target = gstr(args[2]);
+        }
+        size_t max_out = vm::range_in_guest(args[4], 1024) ? 1024 : 256;
+        snprintf(gp<char>(args[4]), max_out,
+                 "0000000000000000000000000000000000000000000000000000000000000000;"
+                 "00;00000000;00000000;00000000;000000000000001a;%s;00;00000000;0000000000000000;%s",
+                 cls ? cls : "com.apple.app-sandbox.read", target ? target : "/");
+        return Sys::ok();
+      }
+      if (policy && strcmp(policy, "Sandbox") == 0 && call == 6) {
+        // _sandbox_extension_consume: {token, token_len_plus_1, int64_t* out_handle}.
+        uint64_t args[3]{};
+        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+        if (args[2] && vm::range_in_guest(args[2], 8)) {
+          int64_t handle = 1;
+          memcpy(gp<uint8_t>(args[2]), &handle, 8);
+        }
+        return Sys::ok();
+      }
+      if (policy && strcmp(policy, "Sandbox") == 0 && call == 7) {
+        // _sandbox_extension_release: {int64_t handle}.
+        return Sys::ok();
+      }
+      if (policy && strcmp(policy, "Sandbox") == 0 && (call == 0x105 || call == 0x107)) {
+        // 0x105: rootless_set_storage_class({int64_t fd, const char* storage_class})
+        // 0x107: rootless_remove_datavault_in_favor_of_static_storage_class({int64_t fd, const char* storage_class})
+        // Note: _rootless_check_datavault_flag checks stat64.st_flags & UF_DATAVAULT (0x80) first!
         uint64_t args[2];
         if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
         memcpy(args, gp<uint8_t>(a[2]), sizeof args);
         int fd = static_cast<int>(args[0]);
         if (!args[1]) return Sys::fail(d::EINVAL_);
         const char* sc = gstr(args[1]);
+        char fd_link[64], host_buf[4096];
+        const char* hp = nullptr;
+        snprintf(fd_link, sizeof fd_link, "/proc/self/fd/%d", fd);
+        ssize_t n = readlink(fd_link, host_buf, sizeof host_buf - 1);
+        if (n > 0) {
+          host_buf[n] = 0;
+          hp = host_buf;
+        }
         int r = fsetxattr(fd, "user.com.apple.rootless", sc, strlen(sc), 0);
+        if (r < 0 && errno == EBADF && hp) {
+          r = lsetxattr(hp, "user.com.apple.rootless", sc, strlen(sc), 0);
+        }
         if (r < 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return Sys::fail(d::err(errno));
+        uint32_t cur_flags = hp ? d::get_guest_flags(hp, -1, false) : d::get_guest_flags(nullptr, fd);
+        uint32_t new_flags = (call == 0x105) ? (cur_flags | 0x80u) : (cur_flags & ~0x80u);
+        if (hp) d::set_guest_flags(hp, -1, new_flags, false);
+        else d::set_guest_flags(nullptr, fd, new_flags);
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
+      if (policy && strcmp(policy, "iDroidVT") == 0) {
+        if (call == 2) {
+          if (a[2] && vm::range_in_guest(a[2], 1)) {
+            char msg[512]{};
+            const char* src = gstr(a[2]);
+            size_t i = 0;
+            for (; i + 1 < sizeof msg && vm::range_in_guest(a[2] + i, 1); ++i) {
+              char ch = src[i];
+              if (!ch) break;
+              msg[i] = ch;
+            }
+            while (i > 0 && (msg[i - 1] == '\n' || msg[i - 1] == '\r')) msg[--i] = 0;
+            if (i > 0) logf("idroid-vt (pid %d %s): %s", proc::self_pid(), g_exe_path, msg);
+          }
+          return Sys::ok();
+        }
+        if (call == 1) {
+          struct VtHookBatch {
+            uint64_t count;
+            uint64_t entries_addr;
+          };
+          struct VtHookEntry {
+            uint64_t target_va;
+            uint64_t replace_va;
+            uint64_t orig_va;
+          };
+          VtHookBatch batch{};
+          if (!vm::range_in_guest(a[2], sizeof batch)) return Sys::fail(d::EFAULT_);
+          memcpy(&batch, gp<uint8_t>(a[2]), sizeof batch);
+          if (batch.count == 0 || batch.count > 64) return Sys::fail(d::EINVAL_);
+          size_t entries_bytes = static_cast<size_t>(batch.count) * sizeof(VtHookEntry);
+          if (!vm::range_in_guest(batch.entries_addr, entries_bytes)) return Sys::fail(d::EFAULT_);
+
+          VtHookEntry entries[64]{};
+          memcpy(entries, gp<uint8_t>(batch.entries_addr), entries_bytes);
+
+          auto strip_pac = [](uint64_t p) -> uint64_t {
+            return p & 0x00007FFFFFFFFFFFULL;
+          };
+          auto encode_b_rel = [](uint64_t from, uint64_t to, uint32_t* out) -> bool {
+            int64_t delta = static_cast<int64_t>(to - from);
+            if ((delta & 3) != 0) return false;
+            int64_t rel = delta >> 2;
+            if (rel < -(1LL << 25) || rel >= (1LL << 25)) return false;
+            *out = 0x14000000u | (static_cast<uint32_t>(rel) & 0x03FFFFFFu);
+            return true;
+          };
+          auto alloc_near_rx_page = [](uint64_t target) -> uint64_t {
+            constexpr uint64_t kSpan = 0x07800000ULL;  // 120 MiB (< 128 MiB ARM64 B range)
+            uint64_t up_start = vm::round_up(target + 4);
+            if (up_start < vm::kGuestLo) up_start = vm::kGuestLo;
+            uint64_t up_end = target + kSpan;
+            if (up_end > vm::kNestingStart) up_end = vm::kNestingStart;
+            for (uint64_t p = up_start; p + vm::kPage <= up_end; p += vm::kPage) {
+              if (!vm::is_free(p, vm::kPage)) continue;
+              void* m = mmap(reinterpret_cast<void*>(p), vm::kPage, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+              if (m == MAP_FAILED) continue;
+              memset(m, 0, vm::kPage);
+              if (mprotect(m, vm::kPage, PROT_READ | PROT_EXEC) != 0) {
+                mmap(m, vm::kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+                continue;
+              }
+              vm::mark(p, vm::kPage, true);
+              return p;
+            }
+            uint64_t dn_end = (target > kSpan) ? (target - kSpan) : vm::kGuestLo;
+            if (dn_end < vm::kGuestLo) dn_end = vm::kGuestLo;
+            uint64_t dn_start = vm::round_down(target);
+            if (dn_start >= dn_end + vm::kPage) {
+              for (uint64_t p = dn_start - vm::kPage; p >= dn_end; p -= vm::kPage) {
+                if (vm::is_free(p, vm::kPage)) {
+                  void* m = mmap(reinterpret_cast<void*>(p), vm::kPage, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                  if (m != MAP_FAILED) {
+                    memset(m, 0, vm::kPage);
+                    if (mprotect(m, vm::kPage, PROT_READ | PROT_EXEC) == 0) {
+                      vm::mark(p, vm::kPage, true);
+                      return p;
+                    }
+                    mmap(m, vm::kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+                  }
+                }
+                if (p < dn_end + vm::kPage) break;
+              }
+            }
+            return 0;
+          };
+
+          uint64_t cur_island = 0;
+          uint32_t island_slots = 0;
+          uint32_t hooked = 0;
+
+          for (uint64_t i = 0; i < batch.count; ++i) {
+            uint64_t tva = strip_pac(entries[i].target_va);
+            uint64_t rva = strip_pac(entries[i].replace_va);
+            entries[i].orig_va = 0;
+            if (!tva || !rva || (tva & 3) != 0 || (rva & 3) != 0 ||
+                !vm::range_in_guest(tva, 8) || !vm::range_in_guest(rva, 4)) {
+              continue;
+            }
+
+            // Guard against Identical Code Folding / symbol aliases sharing the same target_va.
+            bool dup = false;
+            for (uint64_t j = 0; j < i; ++j) {
+              if (strip_pac(entries[j].target_va) == tva && entries[j].orig_va != 0) {
+                entries[i].orig_va = entries[j].orig_va;
+                ++hooked;
+                dup = true;
+                break;
+              }
+            }
+            if (dup) continue;
+
+            uint32_t b_to_stub = 0;
+            if (!cur_island || island_slots >= (vm::kPage / 64) ||
+                !encode_b_rel(tva, cur_island + static_cast<uint64_t>(island_slots) * 64ULL, &b_to_stub)) {
+              cur_island = alloc_near_rx_page(tva);
+              island_slots = 0;
+              if (!cur_island || !encode_b_rel(tva, cur_island, &b_to_stub)) continue;
+            }
+
+            uint64_t slot_va = cur_island + static_cast<uint64_t>(island_slots) * 64ULL;
+            uint32_t orig_insn = 0;
+            memcpy(&orig_insn, reinterpret_cast<const void*>(tva), 4);
+
+            alignas(8) uint8_t slot_buf[64]{};
+            auto* sw = reinterpret_cast<uint32_t*>(slot_buf);
+            // +0x00..0x0F: entry stub jumping to replacement function rva
+            sw[0] = 0x58000000u | (2u << 5) | 16u;  // ldr x16, [pc, #8]
+            sw[1] = 0xD61F0200u;                    // br x16
+            memcpy(slot_buf + 8, &rva, 8);
+
+            // +0x10..0x3F: relocated 1-insn original prologue jumping to tva + 4 (or branch target)
+            uint32_t* ow = sw + 4;
+            uint8_t* ob = slot_buf + 16;
+            uint64_t next_va = tva + 4;
+
+            if ((orig_insn & 0xFC000000u) == 0x14000000u) {
+              // Unconditional B imm26
+              int64_t imm26 = static_cast<int32_t>(orig_insn << 6) >> 6;
+              uint64_t dest = tva + static_cast<uint64_t>(imm26 * 4);
+              ow[0] = 0x58000000u | (2u << 5) | 16u;  // ldr x16, [pc, #8]
+              ow[1] = 0xD61F0200u;                    // br x16
+              memcpy(ob + 8, &dest, 8);
+            } else if ((orig_insn & 0xFC000000u) == 0x94000000u) {
+              // Unconditional BL imm26
+              int64_t imm26 = static_cast<int32_t>(orig_insn << 6) >> 6;
+              uint64_t dest = tva + static_cast<uint64_t>(imm26 * 4);
+              ow[0] = 0x58000000u | (4u << 5) | 16u;  // ldr x16, [pc, #16]
+              ow[1] = 0xD63F0200u;                    // blr x16
+              ow[2] = 0x58000000u | (4u << 5) | 16u;  // ldr x16, [pc, #16] (+8+16=+24)
+              ow[3] = 0xD61F0200u;                    // br x16
+              memcpy(ob + 16, &dest, 8);
+              memcpy(ob + 24, &next_va, 8);
+            } else if ((orig_insn & 0x1F000000u) == 0x10000000u) {
+              // ADR / ADRP Xd, label
+              bool is_adrp = (orig_insn & 0x80000000u) != 0;
+              uint32_t rd = orig_insn & 0x1Fu;
+              int64_t immlo = (orig_insn >> 29) & 3u;
+              int64_t immhi = static_cast<int32_t>((orig_insn >> 5) & 0x7FFFFu);
+              if (immhi & (1LL << 18)) immhi -= (1LL << 19);
+              int64_t imm21 = (immhi << 2) | immlo;
+              uint64_t val = is_adrp ? ((tva & ~0xFFFull) + static_cast<uint64_t>(imm21 * 4096LL))
+                                     : (tva + static_cast<uint64_t>(imm21));
+              uint32_t tmp = (rd == 16u) ? 17u : 16u;
+              ow[0] = (rd == 31u) ? 0xD503201Fu : (0x58000000u | (4u << 5) | rd);
+              ow[1] = 0x58000000u | (5u << 5) | tmp;  // +4+20=+24
+              ow[2] = 0xD61F0000u | (tmp << 5);
+              ow[3] = 0xD503201Fu;
+              memcpy(ob + 16, &val, 8);
+              memcpy(ob + 24, &next_va, 8);
+            } else if ((orig_insn & 0xFF000010u) == 0x54000000u ||
+                       (orig_insn & 0x7E000000u) == 0x34000000u ||
+                       (orig_insn & 0x7E000000u) == 0x36000000u) {
+              // B.cond, CBZ/CBNZ, TBZ/TBNZ
+              uint64_t branch_dest = 0;
+              uint32_t rewritten = 0;
+              if ((orig_insn & 0x7E000000u) == 0x36000000u) {
+                int64_t imm14 = static_cast<int32_t>((orig_insn >> 5) & 0x3FFFu);
+                if (imm14 & (1LL << 13)) imm14 -= (1LL << 14);
+                branch_dest = tva + static_cast<uint64_t>(imm14 * 4);
+                rewritten = (orig_insn & 0xFFF8001Fu) | (4u << 5);  // +16 bytes -> ow[4]
+              } else {
+                int64_t imm19 = static_cast<int32_t>((orig_insn >> 5) & 0x7FFFFu);
+                if (imm19 & (1LL << 18)) imm19 -= (1LL << 19);
+                branch_dest = tva + static_cast<uint64_t>(imm19 * 4);
+                rewritten = (orig_insn & 0xFF00001Fu) | (4u << 5);  // +16 bytes -> ow[4]
+              }
+              ow[0] = rewritten;
+              ow[1] = 0x58000000u | (5u << 5) | 16u;  // not taken: +4+20=+24 -> next_va
+              ow[2] = 0xD61F0200u;
+              ow[3] = 0xD503201Fu;
+              ow[4] = 0x58000000u | (4u << 5) | 16u;  // taken: +16+16=+32 -> branch_dest
+              ow[5] = 0xD61F0200u;
+              memcpy(ob + 24, &next_va, 8);
+              memcpy(ob + 32, &branch_dest, 8);
+            } else {
+              // Non-PC-relative instruction (PACIBSP, BTI, STP, SUB SP, MOV, ...)
+              ow[0] = orig_insn;
+              ow[1] = 0x58000000u | (3u << 5) | 16u;  // +4+12=+16 -> next_va
+              ow[2] = 0xD61F0200u;
+              ow[3] = 0xD503201Fu;
+              memcpy(ob + 16, &next_va, 8);
+            }
+
+            if (!vm::write_code(slot_va, slot_buf, sizeof slot_buf)) continue;
+            if (!vm::write_code(tva, &b_to_stub, 4)) continue;
+
+            entries[i].orig_va = slot_va + 16ULL;
+            ++island_slots;
+            ++hooked;
+          }
+
+          memcpy(gp<uint8_t>(batch.entries_addr), entries, entries_bytes);
+          logf("ikernel: iDroidVT hooked %u/%llu VideoToolbox exports in pid %d (%s) island=%#llx",
+               hooked, (unsigned long long)batch.count, proc::self_pid(), g_exe_path,
+               (unsigned long long)cur_island);
+          return Sys::ok(hooked);
+        }
+        return Sys::fail(d::ENOSYS_);
+      }
       ILOG(kMissing, "__mac_syscall %s %u", policy ? policy : "?", call);
       return Sys::fail(d::ENOSYS_);
     }
@@ -1480,7 +1848,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // legacy condition variables.
       uint32_t cond = static_cast<uint32_t>(a[0]), mutex = static_cast<uint32_t>(a[1]);
       if (mutex) ipc::semaphore_signal(mutex, false);
-      int64_t ns = a[2] ? static_cast<int64_t>(a[4]) * 1000000000 + static_cast<int64_t>(a[5]) : -1;
+      int64_t ns = -1;
+      if (a[2]) {
+        int64_t sec = static_cast<int64_t>(a[4]), nsec = static_cast<int64_t>(a[5]);
+        if (sec < 0) sec = 0;
+        if (nsec < 0) nsec = 0;
+        if (sec > INT64_MAX / 1000000000ll - 1) ns = INT64_MAX;
+        else {
+          int64_t s = sec * 1000000000ll;
+          ns = nsec > INT64_MAX - s ? INT64_MAX : s + nsec;
+        }
+      }
       if (cond) {
         uint64_t kr = ipc::semaphore_wait(cond, ns);
         if (kr == 49) return Sys::fail(d::ETIMEDOUT_);
@@ -1501,7 +1879,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_psynch_mutexwait: return psynch_mutexwait(a[0]);
     case B_psynch_mutexdrop: return psynch_mutexdrop(a[0]);
     case B_psynch_cvwait: return psynch_cvwait(a);
-    case B_psynch_cvsignal: return psynch_cvwake(a[0], a[3] != 0);  // to a given thread: wake all
+    case B_psynch_cvsignal: return psynch_cvsignal(a);
     case B_psynch_cvbroad: return psynch_cvwake(a[0], true);
     case B_psynch_cvclrprepost: return Sys::ok(0);
     case B_psynch_rw_rdlock: return psynch_rw_lock(0, a);
@@ -1510,6 +1888,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_ulock_wait: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3] * 1000);
     case B_ulock_wait2: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3]);
     case B_ulock_wake: return do_ulock_wake(static_cast<uint32_t>(a[0]), a[1]);
+    case B_mach_eventlink_signal: return eventlink_result(ipc::eventlink_signal(static_cast<uint32_t>(a[0])), 0);
+    case B_mach_eventlink_wait_until: return eventlink_wait_trap(a, false);
+    case B_mach_eventlink_signal_wait_until: return eventlink_wait_trap(a, true);
     case B_kdebug_trace64: case B_kdebug_trace: case B_kdebug_trace_string: return Sys::ok();
     case B_kdebug_typefilter: return Sys::fail(d::EINVAL_);
     case B_terminate_with_payload: case B_abort_with_payload: {

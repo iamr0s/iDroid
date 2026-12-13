@@ -52,6 +52,7 @@ final class Gpu {
         new File(dir, "tmp").mkdirs();
         try {
             installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
+            DiagReceiver.archivePreBootLogs(c);
             log.delete();
             // The frames go to this app's window through the relay the package carries for a
             // host of another user (the development boot's): for this one it only connects.
@@ -122,19 +123,28 @@ final class Gpu {
         }
     }
 
+    static int allowedRate(Context c, int hz) {
+        android.os.PowerManager pm = c.getSystemService(android.os.PowerManager.class);
+        if (pm != null && pm.isPowerSaveMode()) return Math.min(hz, 60);
+        return hz;
+    }
+
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
     private static List<String> options(Context c) {
         List<String> o = new ArrayList<>();
-        Collections.addAll(o, "--gpu", SOCKET, "--gpu-not", "cameracaptured",
+        Collections.addAll(o, "--gpu", SOCKET,
+                "--gpu-not", "cameracaptured",
                 "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                 "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
                 "--guest-env", "RB_DISABLE_GPU=1",
-                "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1");
+                "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
+                "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
         // iOS draws as often as this screen refreshes at its fastest.
         float fastest = 0;
         Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
         if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
-        if (Math.round(fastest) > 60) Collections.addAll(o, "--refresh", String.valueOf(Math.round(fastest)));
+        int rate = allowedRate(c, Math.round(fastest));
+        if (rate > 60) Collections.addAll(o, "--refresh", String.valueOf(rate));
         return o;
     }
 

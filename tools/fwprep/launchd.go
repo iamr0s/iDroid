@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v8\n"
+const launchdPruneVersion = "p1-2-v11\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -53,7 +53,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.iomfb_fdr_loader",
 	"com.apple.mtmergeprops",
 	"com.apple.batterytrapd",
-	"com.apple.chronod",
 	"com.apple.peakpowermanagerd",
 	"com.apple.accessoryupdaterd",
 	"com.apple.driverkitd",
@@ -107,7 +106,8 @@ var launchdDisabledLabels = []string{
 	"com.apple.ap.adprivacyd",
 
 	// Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
-	"com.apple.biomed",
+	// Note: com.apple.biomed is kept enabled on-demand (RunAtLoad/KeepAlive stripped) so chronod
+	// can resolve com.apple.biome.access.user for CarPlay widget descriptors.
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
 	"com.apple.duetexpertd",
@@ -130,14 +130,15 @@ var launchdDisabledLabels = []string{
 	"com.apple.ThreadCommissionerService",
 
 	// Siri / Speech / AI / MicroLocation / AppIntents.
+	// Note: com.apple.siriactionsd is kept enabled on-demand (RunAtLoad/KeepAlive/LaunchEvents stripped)
+	// so VCVoiceShortcutClient (com.apple.siri.VoiceShortcuts.xpc) can serialize AppIntent parameters
+	// for WidgetKit ControlAction / CHSIntentReference without nilError crashes in .appex widgets.
 	"com.apple.sirittsd",
 	"com.apple.corespeechd",
 	"com.apple.generativeexperiencesd",
-	"com.apple.siriactionsd",
 	"com.apple.ospredictiond",
 	"com.apple.intelligentroutingd",
 	"com.apple.milod",
-	"com.apple.linkd",
 
 	// Cellular / Telephony / FaceTime / iMessage / Voicemail.
 	"com.apple.CommCenter",
@@ -204,11 +205,9 @@ var launchdDisabledLabels = []string{
 	"com.apple.appmanagedfeaturesd",
 
 	// Continuity / AirDrop / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
-	"com.apple.rapportd",
-	"com.apple.sharingd",
 	"com.apple.cloudpaird",
+	"com.apple.progressd",
 	"com.apple.coreservices.useractivityd",
-	"com.apple.deviceaccessd",
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
@@ -217,7 +216,8 @@ var launchdDisabledLabels = []string{
 	"com.apple.privacyaccountingd",
 	"com.apple.batteryintelligenced",
 	"com.apple.powerexperienced",
-	"com.apple.ctkd",
+	"com.apple.PerfPowerServicesExtended",
+	"com.apple.perfpowermetricd",
 	"com.apple.remoted",
 	"com.apple.centaurid",
 	"com.apple.networkserviceproxy",
@@ -265,8 +265,18 @@ var launchdReenabledLabels = []string{
 	"com.apple.assistantd",
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessoryd",
+	"com.apple.biomed",
 	"com.apple.caraccessoryd",
 	"com.apple.carkitd",
+	"com.apple.chronod",
+	"com.apple.ctkd",
+	"com.apple.deviceaccessd",
+	"com.apple.iapd",
+	"com.apple.linkd",
+	"com.apple.mobile.lockdown",
+	"com.apple.rapportd",
+	"com.apple.sharingd",
+	"com.apple.siriactionsd",
 }
 
 // Non-default system wallpaper and StandBy (Ambient) Poster extensions removed from

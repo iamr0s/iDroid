@@ -1,4 +1,5 @@
 /work/
 /build/
+/local-backups/
 __pycache__/
 .DS_Store

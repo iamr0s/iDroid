@@ -30,6 +30,7 @@
 #include "trap.h"
 #include "proc.h"
 #include "shm.h"
+#include "vm.h"
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -451,6 +452,87 @@ int xattr_name(const char* darwin_name, char* out, size_t cap) {
   return n > 0 && static_cast<size_t>(n) < cap ? 0 : d::ENAMETOOLONG_;
 }
 
+Sys do_setattrlist(const char* host_path, uint64_t alist, uint64_t buf, uint64_t size, uint64_t options,
+                   int fd = -1) {
+  if (!alist || !vm::range_in_guest(alist, 24) || (size && (!buf || !vm::range_in_guest(buf, size))))
+    return Sys::fail(d::EFAULT_);
+  uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
+  memcpy(al, gp<uint8_t>(alist), 24);
+  if ((al[0] & 0xffffu) != 5 || (al[1] & 0x80000000u)) return Sys::fail(d::EINVAL_);
+  const bool follow = !(options & 1 /*FSOPT_NOFOLLOW*/);
+  struct stat st;
+  int r = fd >= 0 ? fstat(fd, &st) : follow ? stat(host_path, &st) : lstat(host_path, &st);
+  if (r != 0) return Sys::fail(d::err(errno));
+  uint32_t common = al[1];
+  const uint8_t* p = gp<uint8_t>(buf);
+  uint64_t off = 0;
+  bool has_atime = false, has_mtime = false, has_uid = false, has_gid = false, has_mode = false, has_flags = false;
+  struct timespec ts[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
+  uint32_t new_uid = 0, new_gid = 0, new_mode = 0, new_flags = 0;
+  for (int b = 0; b < 31; ++b) {
+    if (!(common & (1u << b))) continue;
+    uint32_t sz = (cmn_size(b) + 3) & ~3u;
+    if (off + sz > size) return Sys::fail(d::EINVAL_);
+    auto read_ts = [&](struct timespec& out) {
+      int64_t v[2];
+      memcpy(v, p + off, 16);
+      if (v[1] < 0 || v[1] >= 1000000000) return false;
+      out.tv_sec = static_cast<time_t>(v[0]);
+      out.tv_nsec = static_cast<long>(v[1]);
+      return true;
+    };
+    switch (1u << b) {
+      case 0x400:   // ATTR_CMN_MODTIME
+        if (!read_ts(ts[1])) return Sys::fail(d::EINVAL_);
+        has_mtime = true;
+        break;
+      case 0x1000:  // ATTR_CMN_ACCTIME
+        if (!read_ts(ts[0])) return Sys::fail(d::EINVAL_);
+        has_atime = true;
+        break;
+      case 0x8000:  // ATTR_CMN_OWNERID
+        memcpy(&new_uid, p + off, 4);
+        has_uid = true;
+        break;
+      case 0x10000:  // ATTR_CMN_GRPID
+        memcpy(&new_gid, p + off, 4);
+        has_gid = true;
+        break;
+      case 0x20000:  // ATTR_CMN_ACCESSMASK
+        memcpy(&new_mode, p + off, 4);
+        has_mode = true;
+        break;
+      case 0x40000:  // ATTR_CMN_FLAGS
+        memcpy(&new_flags, p + off, 4);
+        has_flags = true;
+        break;
+      default:
+        break;
+    }
+    off += sz;
+  }
+  if (has_uid || has_gid) {
+    d::apply_guest_mode(st, fd >= 0 ? nullptr : host_path, fd, follow);
+    if (proc::cred().euid != 0 &&
+        ((has_uid && new_uid != 0xffffffffu && new_uid != st.st_uid) || st.st_uid != proc::cred().euid))
+      return Sys::fail(d::EPERM_);
+    d::set_owner(fd >= 0 ? nullptr : host_path, fd,
+                 (has_uid && new_uid != 0xffffffffu) ? new_uid : st.st_uid,
+                 (has_gid && new_gid != 0xffffffffu) ? new_gid : st.st_gid, follow);
+  }
+  if (has_mode) {
+    if (int e = d::set_guest_mode(fd >= 0 ? nullptr : host_path, fd, new_mode & 07777u, follow)) return Sys::fail(e);
+  }
+  if (has_flags) {
+    if (int e = d::set_guest_flags(fd >= 0 ? nullptr : host_path, fd, new_flags, follow)) return Sys::fail(e);
+  }
+  if (has_atime || has_mtime) {
+    int tr = fd >= 0 ? futimens(fd, ts) : utimensat(AT_FDCWD, host_path, ts, follow ? 0 : AT_SYMLINK_NOFOLLOW);
+    if (tr != 0) return Sys::fail(d::err(errno));
+  }
+  return Sys::ok();
+}
+
 }  // namespace
 
 // Returns true if n is one of the calls here, with its result in *out.
@@ -764,7 +846,20 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts);
       return true;
     }
-    case B_setattrlist: case B_fsetattrlist: *out = Sys::ok(); return true;
+    case B_setattrlist: case B_setattrlistat: case B_fsetattrlist: {
+      if (n == B_fsetattrlist) {
+        *out = do_setattrlist(nullptr, a[1], a[2], a[3], a[4], static_cast<int>(a[0]));
+        return true;
+      }
+      bool isat = n == B_setattrlistat;
+      uint64_t opts = isat ? a[5] : a[4];
+      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], !(opts & 1), hp))) {
+        *out = Sys::fail(e);
+        return true;
+      }
+      *out = do_setattrlist(hp, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts);
+      return true;
+    }
     case B_shm_open: case B_shm_unlink: {
       // POSIX shared memory objects: files shared by every process through the host
       // file system.

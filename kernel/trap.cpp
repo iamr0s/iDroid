@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "commpage.h"
 #include "gen/trap_names.inc"
 #include "log.h"
 #include "signals.h"
@@ -55,6 +56,12 @@ void dispatch(ucontext_t* uc) {
   Ctx c{uc, current_thread()};
   uint64_t* x = c.x();
   uint64_t num = x[16];
+  // XNU osfmk/mach/arm/traps.h: MACH_ARM_TRAP_ABSTIME (-3) and MACH_ARM_TRAP_CONTTIME (-4).
+  constexpr int32_t kArmAbsTime = -3, kArmContTime = -4;
+  if (static_cast<int32_t>(num) == kArmAbsTime || static_cast<int32_t>(num) == kArmContTime) {
+    x[0] = commpage::absolute_time();
+    return;
+  }
   if (num == 0x80000000ull) {  // platform call
     switch (static_cast<uint32_t>(x[3])) {
       case 2:  // set cthread: the guest's TPIDRRO_EL0, which its code reads from x18

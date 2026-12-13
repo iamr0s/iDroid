@@ -20,8 +20,9 @@
 #define TH_TPIDR    48
 #define TH_TMP15    64
 #define TH_TMP16    72
-#define TH_FAST_Q   80
-#define TH_FAST_UC  592
+#define TH_SUSPEND  80
+#define TH_FAST_Q   96
+#define TH_FAST_UC  608
 #define TH_FAST_MC  (TH_FAST_UC + 176)
 #define MC_REGS     8
 #define MC_SP       256
@@ -78,6 +79,39 @@ idroid_enter_guest_regs:
     .globl idroid_fast_svc_entry
     .type idroid_fast_svc_entry, %function
 idroid_fast_svc_entry:
+    // Zero-context-save fast path for mach_absolute_time (-3) and mach_continuous_time (-4).
+    // Preserves NZCV, TPIDR_EL0, SP, Q0..Q31, and all GPRs except x0 (result) and x17.
+    ldr  w16, [x17, #TH_TMP16]
+    add  w15, w16, #3
+    cbz  w15, .Lfast_time
+    add  w15, w16, #4
+    cbz  w15, .Lfast_time
+    b    .Lfast_svc_slow
+
+.Lfast_time:
+    ldr  w15, [x17, #TH_SUSPEND]
+    cbnz w15, .Lfast_svc_slow
+    adrp x15, g_fast_time_mode
+    ldr  w15, [x15, :lo12:g_fast_time_mode]
+    cbz  w15, .Lfast_svc_slow
+    isb
+    mrs  x0, cntvct_el0
+    adrp x16, g_fast_time_boot_cnt
+    ldr  x16, [x16, :lo12:g_fast_time_boot_cnt]
+    sub  x0, x0, x16
+    sub  w15, w15, #1
+    cbz  w15, .Lfast_time_add_base
+    add  x0, x0, x0, lsr #2
+.Lfast_time_add_base:
+    movz x15, #0x3600
+    movk x15, #0x016e, lsl #16
+    add  x0, x0, x15
+    ldr  x15, [x17, #TH_TMP15]
+    ldr  x16, [x17, #TH_TMP16]
+    ldr  x17, [x17, #TH_FAST_MC + MC_PC]
+    br   x17
+
+.Lfast_svc_slow:
     add x16, x17, #TH_FAST_MC           // x16 = &th->fast_uc.uc_mcontext
     stp x0,  x1,  [x16, #MC_REGS + 0*8]
     stp x2,  x3,  [x16, #MC_REGS + 2*8]
@@ -206,5 +240,36 @@ idroid_signal_entry:
     ldp x29, x30, [sp], #32
     ret
     .size idroid_signal_entry, .-idroid_signal_entry
+
+// int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t desired)
+// Fault-contained 32-bit sequentially-consistent compare-exchange on guest memory.
+// Returns 1 on swap, 0 on mismatch (*expected updated), -1 on SIGSEGV/SIGBUS.
+// signals.cpp handles vm::write_held and memobj::on_write_fault before redirecting
+// any remaining fault in [fault_lo, fault_hi) to recover.
+    .globl idroid_guest_cas32
+    .type idroid_guest_cas32, %function
+    .globl idroid_guest_cas32_fault_lo
+    .globl idroid_guest_cas32_fault_hi
+    .globl idroid_guest_cas32_recover
+idroid_guest_cas32:
+    ldr w3, [x1]
+idroid_guest_cas32_fault_lo:
+1:  ldaxr w4, [x0]
+    cmp w4, w3
+    b.ne 2f
+    stlxr w5, w2, [x0]
+idroid_guest_cas32_fault_hi:
+    cbnz w5, 1b
+    mov w0, #1
+    ret
+2:  clrex
+    str w4, [x1]
+    mov w0, #0
+    ret
+idroid_guest_cas32_recover:
+    clrex
+    mov w0, #-1
+    ret
+    .size idroid_guest_cas32, .-idroid_guest_cas32
 
     .section .note.GNU-stack,"",%progbits

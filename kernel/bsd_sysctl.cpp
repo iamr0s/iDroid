@@ -2,17 +2,23 @@
 
 // sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
 // with host counts for CPUs and memory.
+#include <sys/auxv.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
 
 #include <cstring>
 #include <ctime>
+#include <string_view>
 
+#include "commpage.h"
 #include "darwin.h"
 #include "log.h"
 #include "trap.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
+
 namespace idroid::trap {
+Sys addresses(const uint64_t* a);
 Sys resolve4(const uint64_t* a);
 Sys net_iflist(int op, int af, uint64_t oldp, uint64_t oldlenp);
 namespace {
@@ -37,7 +43,28 @@ struct Entry {
   Getter get;
 };
 
+#ifndef HWCAP2_DCPODP
+#define HWCAP2_DCPODP (1UL << 0)
+#endif
+#ifndef HWCAP2_FRINT
+#define HWCAP2_FRINT (1UL << 8)
+#endif
+#ifndef HWCAP2_FLAGM2
+#define HWCAP2_FLAGM2 (1UL << 7)
+#endif
+#ifndef HWCAP2_I8MM
+#define HWCAP2_I8MM (1UL << 13)
+#endif
+#ifndef HWCAP2_BF16
+#define HWCAP2_BF16 (1UL << 14)
+#endif
+#ifndef HWCAP2_BTI
+#define HWCAP2_BTI (1UL << 17)
+#endif
+
 int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
+int hwcap(unsigned long bit) { return (getauxval(AT_HWCAP) & bit) != 0 ? 1 : 0; }
+int hwcap2(unsigned long bit) { return (getauxval(AT_HWCAP2) & bit) != 0 ? 1 : 0; }
 int64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
@@ -73,14 +100,25 @@ const Entry kEntries[] = {
     {"kern.osproductversioncompat", {0}, [] { return str("27.2.1"); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
-    {"kern.hv_vmm_present", {0}, [] { return i32(0); }},
+    {"kern.hv_vmm_present", {0}, [] { return i32(strcmp(g_exe_path, "/usr/sbin/bluetoothd") == 0); }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
     {"kern.development", {0}, [] { return i32(0); }},
     {"kern.num_tasks", {0}, [] { return i32(4096); }},
     {"kern.num_threads", {0}, [] { return i32(20480); }},
+    {"kern.wq_max_threads", {0}, [] { return i32(512); }},
     {"kern.uuid", {0}, [] { return str("2E2AB47B-9C29-3D5B-9F11-2F6E6C2C1A27"); }},
     {"kern.bootsessionuuid", {0}, [] { return str("6F1B2B7C-34A4-4E0C-9B0A-1D4D8E2A9C10"); }},
-    {"kern.osvariant_status", {0}, [] { return i64(0); }},
+    {"kern.osvariant_status", {0}, [] {
+       // Unlock com.apple.coremedia.virtualdisplayprefs & VT transfer/encoder prefs strictly
+       // inside airplayd and videocodecd so FigVirtualDisplayProcessor honors BGRA writeback
+       // and software VTPixelTransferSession (avoiding '420f' Unbuilt::IosurfaceTexture refusals
+       // in metal2vulkan) while keeping UI/system processes 100% retail User (0).
+       std::string_view exe(idroid::g_exe_path);
+       if (exe.ends_with("/airplayd") || exe.ends_with("/videocodecd")) {
+         return i64(0x000000000A32A828LL);
+       }
+       return i64(0);
+     }},
     {"kern.dyld_system_flags", {0}, [] { return i64(0); }},
     {"kern.monotonicclock", {0}, [] { return i32(1); }},
     // The RTC's clock, as CoreTime reads it: microseconds, and its resolution.
@@ -128,11 +166,14 @@ const Entry kEntries[] = {
     {"hw.cpu64bit_capable", {0}, [] { return i32(1); }},
     {"hw.cpufamily", {0}, [] { return i32(static_cast<int32_t>(0xda33d83du)); }},
     {"hw.cpusubfamily", {0}, [] { return i32(2); }},
+    {"hw.cputhreadtype", {0}, [] { return i32(0); }},
+    {"hw.cpufrequency", {0}, [] { return i64(4320000000LL); }},
+    {"hw.cpufrequency_max", {0}, [] { return i64(4320000000LL); }},
     {"hw.cachelinesize", {0}, [] { return i64(128); }},
     {"hw.l1icachesize", {0}, [] { return i64(131072); }},
     {"hw.l1dcachesize", {0}, [] { return i64(65536); }},
     {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
-    {"hw.tbfrequency", {0}, [] { uint64_t f; asm volatile("mrs %0, cntfrq_el0" : "=r"(f)); return i64(static_cast<int64_t>(f)); }},
+    {"hw.tbfrequency", {0}, [] { return i64(commpage::kFrequency); }},
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
     {"hw.targettype", {0}, [] { return str("D27"); }},
     {"hw.product", {0}, [] { return str("iPhone14,7"); }},
@@ -143,12 +184,39 @@ const Entry kEntries[] = {
     {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
     {"hw.optional.arm64", {0}, [] { return i32(1); }},
     {"hw.optional.neon", {0}, [] { return i32(1); }},
+    {"hw.optional.neon_fp16", {0}, [] { return i32(hwcap(HWCAP_FPHP)); }},
     {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
-    {"hw.optional.armv8_crc32", {0}, [] { return i32(1); }},
-    {"hw.optional.arm.FEAT_LSE", {0}, [] { return i32(1); }},
+    {"hw.optional.armv8_crc32", {0}, [] { return i32(hwcap(HWCAP_CRC32)); }},
+    {"hw.optional.armv8_1_atomics", {0}, [] { return i32(hwcap(HWCAP_ATOMICS)); }},
+    {"hw.optional.armv8_2_fhm", {0}, [] { return i32(hwcap(HWCAP_ASIMDFHM)); }},
+    {"hw.optional.armv8_2_sha3", {0}, [] { return i32(hwcap(HWCAP_SHA3)); }},
+    {"hw.optional.armv8_2_sha512", {0}, [] { return i32(hwcap(HWCAP_SHA512)); }},
+    {"hw.optional.armv8_3_compnum", {0}, [] { return i32(hwcap(HWCAP_FCMA)); }},
+    {"hw.optional.arm.FEAT_LSE", {0}, [] { return i32(hwcap(HWCAP_ATOMICS)); }},
+    {"hw.optional.arm.FEAT_LSE2", {0}, [] { return i32(hwcap(HWCAP_USCAT)); }},
+    {"hw.optional.arm.FEAT_FP16", {0}, [] { return i32(hwcap(HWCAP_FPHP)); }},
+    {"hw.optional.arm.FEAT_FHM", {0}, [] { return i32(hwcap(HWCAP_ASIMDFHM)); }},
+    {"hw.optional.arm.FEAT_DotProd", {0}, [] { return i32(hwcap(HWCAP_ASIMDDP)); }},
+    {"hw.optional.arm.FEAT_RDM", {0}, [] { return i32(hwcap(HWCAP_ASIMDRDM)); }},
+    {"hw.optional.arm.FEAT_FCMA", {0}, [] { return i32(hwcap(HWCAP_FCMA)); }},
+    {"hw.optional.arm.FEAT_JSCVT", {0}, [] { return i32(hwcap(HWCAP_JSCVT)); }},
+    {"hw.optional.arm.FEAT_LRCPC", {0}, [] { return i32(hwcap(HWCAP_LRCPC)); }},
+    {"hw.optional.arm.FEAT_LRCPC2", {0}, [] { return i32(hwcap(HWCAP_ILRCPC)); }},
+    {"hw.optional.arm.FEAT_SHA3", {0}, [] { return i32(hwcap(HWCAP_SHA3)); }},
+    {"hw.optional.arm.FEAT_SHA512", {0}, [] { return i32(hwcap(HWCAP_SHA512)); }},
+    {"hw.optional.arm.FEAT_FlagM", {0}, [] { return i32(hwcap(HWCAP_FLAGM)); }},
+    {"hw.optional.arm.FEAT_FlagM2", {0}, [] { return i32(hwcap2(HWCAP2_FLAGM2)); }},
+    {"hw.optional.arm.FEAT_FRINTTS", {0}, [] { return i32(hwcap2(HWCAP2_FRINT)); }},
+    {"hw.optional.arm.FEAT_I8MM", {0}, [] { return i32(hwcap2(HWCAP2_I8MM)); }},
+    {"hw.optional.arm.FEAT_BF16", {0}, [] { return i32(hwcap2(HWCAP2_BF16)); }},
+    {"hw.optional.arm.FEAT_DIT", {0}, [] { return i32(hwcap(HWCAP_DIT)); }},
+    {"hw.optional.arm.FEAT_DPB", {0}, [] { return i32(hwcap(HWCAP_DCPOP)); }},
+    {"hw.optional.arm.FEAT_DPB2", {0}, [] { return i32(hwcap2(HWCAP2_DCPODP)); }},
+    {"hw.optional.arm.FEAT_SB", {0}, [] { return i32(hwcap(HWCAP_SB)); }},
+    {"hw.optional.arm.FEAT_BTI", {0}, [] { return i32(hwcap2(HWCAP2_BTI)); }},
     {"hw.optional.arm.FEAT_SME", {0}, [] { return i32(0); }},
     {"hw.optional.arm.FEAT_SME2", {0}, [] { return i32(0); }},
-    {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(1); }},
+    {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(hwcap(HWCAP_PACA)); }},
     {"hw.optional.amx_version", {0}, [] { return i32(0); }},
     {"vm.memory_pressure", {0}, [] { return i32(0); }},
     {"vm.page_free_count", {0}, [] { return i32(100000); }},
@@ -215,6 +283,8 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
 // Values the guest sets for names this table does not know (hw.mempath, ...): kept so
 // that a later read returns them.
 struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
+constexpr int kAddressesOid = 0x1ffe;
+constexpr int kResolve4Oid = 0x1fff;
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 Dyn g_dyn[64];
 int g_ndyn;
@@ -252,6 +322,16 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     while (nl && nm[nl - 1] == 0) --nl;
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
+    if (!e && ((nl == sizeof("net.idroid.addresses") - 1 &&
+                !memcmp(nm, "net.idroid.addresses", nl)) ||
+               (nl == sizeof("net.idroid.resolve4") - 1 &&
+                !memcmp(nm, "net.idroid.resolve4", nl)))) {
+      int oid = nm[11] == 'a' ? kAddressesOid : kResolve4Oid;
+      memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
+      uint64_t l = 4;
+      memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
+      return Sys::ok();
+    }
     if (!e && nl < sizeof g_dyn[0].name) {
       // Unknown: an OID that reads ENOENT until the guest writes a value.
       Dyn* dv = dyn_find(nm, nl);
@@ -282,9 +362,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
     return Sys::ok();
   }
+  if (n == 1 && name[0] == kAddressesOid) return addresses(a);
+  if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
-    if (!strcmp(dv.name, "net.idroid.resolve4")) return resolve4(a);
     if (a[4]) {
       dv.len = static_cast<uint32_t>(a[5] < sizeof dv.val ? a[5] : sizeof dv.val);
       memcpy(dv.val, reinterpret_cast<void*>(a[4]), dv.len);
@@ -316,6 +397,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
 Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
+  if (a[1] == sizeof("net.idroid.addresses") - 1 && !memcmp(nm, "net.idroid.addresses", a[1])) return addresses(a);
   if (a[1] == sizeof("net.idroid.resolve4") - 1 && !memcmp(nm, "net.idroid.resolve4", a[1])) return resolve4(a);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {

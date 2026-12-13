@@ -30,8 +30,9 @@ int32_t pid_of_task(int t);
 int task_create_for_spawn(int32_t pid, int parent_task);
 void become_task(int task);
 void task_destroy(int task);
-// A send right to task t's task port, inserted into this task's space.
-uint32_t task_port_name(int task);
+// A send right to task t's task port, inserted into this task's space; with a pid, only
+// while task t is that process's (0 when it is not).
+uint32_t task_port_name(int task, int32_t pid = -1);
 // Task special ports (TASK_BOOTSTRAP_PORT 4, ...): get inserts a send right into this
 // task's space; set takes a name from this task's space.
 int special_port_get(int task, int which, uint32_t* name);
@@ -48,6 +49,14 @@ uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
 // timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
 uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns);
+
+// Mach eventlinks (Core Audio real-time converters):
+void eventlink_create(uint32_t names[2]);
+uint64_t eventlink_destroy(uint32_t name);
+inline constexpr uint8_t kEventlinkNoThread = 0, kEventlinkThread = 1, kEventlinkOnWait = 2;
+uint64_t eventlink_associate(uint32_t name, uint8_t mode);
+uint64_t eventlink_signal(uint32_t name);
+uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t timeout_ns);
 
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
@@ -118,16 +127,20 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 // complete message with header; port descriptors carry names in the task's space.
 uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size);
 uint32_t resolve_port_id(uint32_t name);
-uint64_t kernel_send_port_id(uint32_t dest_id, const uint8_t* msg, uint32_t size);
+uint64_t kernel_send_port_id(uint32_t dest_id, const uint8_t* msg, uint32_t size, uint32_t reply_port_id = 0);
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
-uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size);
+uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
+                      uint32_t* out_size, uint32_t* out_member = nullptr,
+                      bool* out_more = nullptr);
 
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);
+using ReadyBatchHook = void (*)(const uint64_t* cookies, int n);
 void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
+void set_ready_batch_hook(ReadyBatchHook hook);
 void clear_ready_hook(uint32_t name);
 
 // --- mk_timer ----------------------------------------------------------------------

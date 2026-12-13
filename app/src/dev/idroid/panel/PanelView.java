@@ -8,7 +8,9 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.RectF;
+import android.os.Build;
 import android.os.SystemClock;
 import android.view.Choreographer;
 import android.view.Display;
@@ -19,6 +21,7 @@ import android.view.Window;
 import android.view.WindowManager;
 
 import java.nio.ByteBuffer;
+import java.util.Collections;
 
 /**
  * The phone's front: the panel showing what iOS presents, as large as this screen takes it
@@ -43,6 +46,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile int requestedHz;
     private static final float DEFAULT_ASPECT = 1170f / 2532f;
     private static final int MAX_FINGERS = 5;
+    /** How near the top or bottom edge, in mm of this screen's glass, a finger comes down to be taken for one coming in over it. */
+    private static final float RIM_MM = 5f;
+    /** Android caps system back-gesture exclusion to 200 dp vertically per edge. */
+    private static final float GESTURE_EXCLUSION_HEIGHT_DP = 200f;
+    private static final float GESTURE_EXCLUSION_WIDTH_DP = 48f;
     private static final long SPLASH_AFTER_MS = 300, SPLASH_FADE_MS = 500;
     /** How wide the robot is, of the panel. */
     private static final float SPLASH_WIDTH = 0.22f;
@@ -69,6 +77,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
+    private final float[] lastNormX = new float[MAX_FINGERS];
+    private final float[] lastNormY = new float[MAX_FINGERS];
+    private boolean exclusionActive;
+    private int exclusionWidth, exclusionHeight;
+    private float exclusionDensity;
     private boolean waking;            // main thread: the touch under way is the side button
     private volatile String status = "", statusDetail = "";  // none for an ordinary boot
     private PanelLink link;
@@ -133,9 +146,24 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    void layoutByFrameSize() {
+        post(() -> {
+            int w = getWidth(), h = getHeight();
+            if (w > 0 && h > 0) {
+                layoutScreen(w, h);
+                draw();
+            }
+        });
+    }
+
     /** The panel's rectangle: as large as fits, in the middle. */
     private void layoutScreen(int width, int height) {
         float aspect = DEFAULT_ASPECT;
+        long gpuSize = DisplayLink.frameSize();
+        int gw = (int) (gpuSize >>> 32), gh = (int) gpuSize;
+        if (gw > 0 && gh > 0) {
+            aspect = (float) gw / gh;
+        }
         synchronized (lock) {
             if (frame != null) aspect = (float) frame.getWidth() / frame.getHeight();
         }
@@ -145,6 +173,33 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             screen.set(left, top, left + w, top + h);
         }
         placeLayer();
+        if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(width, height);
+    }
+
+    @android.annotation.TargetApi(29)
+    private void updateGestureExclusion(int width, int height) {
+        boolean active = showsIos() && width > 0 && height > 0;
+        float density = getResources().getDisplayMetrics().density;
+        if (!active) {
+            if (exclusionActive) {
+                exclusionActive = false;
+                exclusionWidth = exclusionHeight = 0;
+                setSystemGestureExclusionRects(Collections.emptyList());
+            }
+            return;
+        }
+        if (exclusionActive && exclusionWidth == width && exclusionHeight == height && exclusionDensity == density) {
+            return;
+        }
+        int exclH = Math.min(height, Math.round(GESTURE_EXCLUSION_HEIGHT_DP * density));
+        int exclW = Math.min(width / 3, Math.max(1, Math.round(GESTURE_EXCLUSION_WIDTH_DP * density)));
+        exclusionActive = true;
+        exclusionWidth = width;
+        exclusionHeight = height;
+        exclusionDensity = density;
+        int exclTop = (height - exclH) / 2;
+        setSystemGestureExclusionRects(Collections.singletonList(
+                new Rect(0, exclTop, exclW, exclTop + exclH)));
     }
 
     /** Where the GPU's own pictures go, when the host sends those (DisplayLink), and how much they show. */
@@ -288,6 +343,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         panelOn = on;
         placeLayer();
         draw();
+        if (Build.VERSION.SDK_INT >= 29) post(() -> updateGestureExclusion(getWidth(), getHeight()));
     }
 
     /**
@@ -296,7 +352,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * and the layer of the GPU's pictures for that rate. What the system gives is its to say.
      */
     @Override
-    public void onRefreshRate(int hz) {
+    public void onRefreshRate(int rawHz) {
+        final int hz = Gpu.allowedRate(getContext(), rawHz);
         requestedHz = hz;
         DisplayLink.frameRate(this, hz);
         post(() -> {
@@ -334,7 +391,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (isConnected) postDelayed(() -> { draw(); keepMoving(); }, READY_AT_LATEST_MS);
         if (!isConnected) java.util.Arrays.fill(pointerOfFinger, -1);
         draw();
-        post(this::keepMoving);
+        post(() -> {
+            keepMoving();
+            if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(getWidth(), getHeight());
+        });
     }
 
     /** Whether iOS's Home Screen is up, its boot screen gone (HomeReady). Any thread. */
@@ -351,7 +411,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (wasUp && !up(now)) downSince = now;
         }
         draw();
-        post(this::keepMoving);
+        post(() -> {
+            keepMoving();
+            if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(getWidth(), getHeight());
+        });
     }
 
     // ---- touches ----
@@ -377,13 +440,30 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return android.os.Build.VERSION.SDK_INT >= 34 ? e.getHistoricalEventTimeNanos(h) : e.getHistoricalEventTime(h) * 1000000L;
     }
 
+    private float atRim(float py) {
+        android.util.DisplayMetrics m = getResources().getDisplayMetrics();
+        float dpi = m.ydpi >= 100 && m.ydpi <= 1000 ? m.ydpi : m.densityDpi;
+        float band = RIM_MM / 25.4f * dpi;
+        synchronized (lock) {
+            if (py >= screen.bottom - band) return screen.bottom;
+            if (py <= screen.top + band) return screen.top;
+            return py;
+        }
+    }
+
     private void send(long nanos, int finger, int phase, float px, float py) {
         float x, y;
         synchronized (lock) {
             x = (px - screen.left) / screen.width();
             y = (py - screen.top) / screen.height();
         }
-        link.touch(nanos, finger, phase, Math.max(0f, Math.min(1f, x)), Math.max(0f, Math.min(1f, y)));
+        float nx = Math.max(0f, Math.min(1f, x));
+        float ny = Math.max(0f, Math.min(1f, y));
+        if (finger >= 0 && finger < MAX_FINGERS) {
+            lastNormX[finger] = nx;
+            lastNormY[finger] = ny;
+        }
+        link.touch(nanos, finger, phase, nx, ny);
     }
 
     // ---- Android's back ----
@@ -513,8 +593,34 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    static final int EDGE_NONE = 0, EDGE_LEFT = 1, EDGE_RIGHT = 2;
+    private static final float BACK_EDGE_DP = 64f;
+    private float downX = -1;
+    private int takenEdge;
+
+    private void noteEdge(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            downX = e.getX();
+            takenEdge = EDGE_NONE;
+        } else if (action == MotionEvent.ACTION_UP) {
+            downX = -1;
+        } else if (action == MotionEvent.ACTION_CANCEL && downX >= 0) {
+            float edge = Math.min(getWidth() / 4f, BACK_EDGE_DP * getResources().getDisplayMetrics().density);
+            takenEdge = downX <= edge ? EDGE_LEFT : downX >= getWidth() - edge ? EDGE_RIGHT : EDGE_NONE;
+            downX = -1;
+        }
+    }
+
+    int takenEdge() {
+        int edge = takenEdge;
+        takenEdge = EDGE_NONE;
+        return edge;
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        noteEdge(e);
         if (link == null) return false;
         int action = e.getActionMasked();
         synchronized (lock) {
@@ -541,24 +647,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         switch (action) {
             case MotionEvent.ACTION_DOWN:
-                // Self-heal any leaked finger slots (including stuck synthetic edge-back/home slots).
+                // Self-heal any leaked real pointer slots without aborting active synthetic gestures.
                 if (e.getPointerCount() == 1) {
                     long at = timeOf(e);
                     for (int f = 0; f < MAX_FINGERS; ++f) {
-                        if (pointerOfFinger[f] != -1) {
-                            link.touch(at, f, PanelLink.CANCEL, 0.5f, 0.5f);
+                        int pid = pointerOfFinger[f];
+                        if (pid >= 0) {
+                            link.touch(at, f, PanelLink.CANCEL, lastNormX[f], lastNormY[f]);
                             pointerOfFinger[f] = -1;
                         }
                     }
-                    backFinger = -1;
-                    backEnding = false;
-                    homeFinger = -1;
                 }
                 // fall through
             case MotionEvent.ACTION_POINTER_DOWN: {
                 int i = e.getActionIndex();
                 int f = fingerOf(e.getPointerId(i), true);
-                if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), e.getY(i));
+                if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), atRim(e.getY(i)));
                 break;
             }
             case MotionEvent.ACTION_MOVE:
@@ -586,18 +690,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 break;
             }
             case MotionEvent.ACTION_CANCEL:
+                // Cancel only real pointer contacts; preserve SYNTHETIC (-2) and SYNTHETIC_HOME (-3)
+                // because Android fires ACTION_CANCEL at the exact moment OnBackAnimationCallback starts!
                 for (int f = 0; f < MAX_FINGERS; ++f) {
-                    if (pointerOfFinger[f] != -1) {
-                        link.touch(timeOf(e), f, PanelLink.CANCEL, 0.5f, 0.5f);
+                    int pid = pointerOfFinger[f];
+                    if (pid >= 0) {
+                        link.touch(timeOf(e), f, PanelLink.CANCEL, lastNormX[f], lastNormY[f]);
                         pointerOfFinger[f] = -1;
                     }
                 }
-                backFinger = -1;
-                backEnding = false;
-                homeFinger = -1;
                 break;
             default:
                 break;
+        }
+        if (Build.VERSION.SDK_INT >= 29 && !exclusionActive && showsIos()) {
+            updateGestureExclusion(getWidth(), getHeight());
         }
         return true;
     }

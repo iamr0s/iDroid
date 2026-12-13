@@ -40,6 +40,8 @@ uint64_t mach(Ctx& c, int num, const uint64_t* a);
 
 // In a forked child: forget the parent's psynch mutex handoffs.
 void reset_sync_after_fork();
+void necp_route_event();
+void necp_route_tick();
 
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".

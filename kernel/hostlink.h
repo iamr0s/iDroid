@@ -53,6 +53,7 @@ using InputSink = void (*)(const Input&);
 
 // Starts serving (once per process). Input goes to the sink, on the link's thread.
 void start();
+void reset_after_fork();
 void set_input_sink(InputSink sink);
 
 // The panel is switched on or off (it starts on).

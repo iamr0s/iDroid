@@ -10,6 +10,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstddef>
 #include <climits>
 #include <cstring>
@@ -32,10 +33,15 @@ struct Block {  // header in front of every allocation
   Block* next;    // free list link
 };
 
+struct alignas(64) SizeClass {
+  Lock lock;
+  Block* head;
+};
+
 struct Header {
   Lock lock;
   uint64_t bump;  // offset of the first unused byte
-  Block* free_class[kClasses];
+  SizeClass classes[kClasses];
   Block* free_large;
   HostState host;
 };
@@ -136,6 +142,10 @@ void Lock::unlock() {
   if (v & kWaiters) syscall(SYS_futex, &s_, FUTEX_WAKE, 1, nullptr, nullptr, 0);
 }
 
+void futex_wake_one(std::atomic<uint32_t>* w) {
+  syscall(SYS_futex, w, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+}
+
 void futex_wake_all(std::atomic<uint32_t>* w) {
   syscall(SYS_futex, w, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
 }
@@ -145,13 +155,14 @@ void wake_all(std::atomic<uint32_t>* w) {
   futex_wake_all(w);
 }
 
-bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns) {
+bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* interrupted) {
   struct timespec ts, *tp = nullptr;
   if (timeout_ns >= 0) {
     ts = {static_cast<time_t>(timeout_ns / 1000000000), static_cast<long>(timeout_ns % 1000000000)};
     tp = &ts;
   }
   long r = syscall(SYS_futex, w, FUTEX_WAIT, expect, tp, nullptr, 0);
+  if (interrupted) *interrupted = r < 0 && errno == EINTR;
   return !(r < 0 && errno == ETIMEDOUT);
 }
 
@@ -165,41 +176,78 @@ void init() {
   g_hdr = reinterpret_cast<Header*>(g_base);
   new (g_hdr) Header();
   g_hdr->bump = (sizeof(Header) + 63) & ~63ull;
+  if (const char* env_mac = std::getenv("IDROID_BT_MAC")) {
+    unsigned v[6]{};
+    if (std::sscanf(env_mac, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6) {
+      uint8_t m[6];
+      for (int i = 0; i < 6; ++i) m[i] = static_cast<uint8_t>(v[i]);
+      set_hw_bt_mac(m);
+    }
+  }
 }
 
 HostState* host_state() { return g_hdr ? &g_hdr->host : nullptr; }
 
 void* alloc(size_t n) {
   int c = class_of(n + sizeof(Block));
-  Block* b;
+  Block* b = nullptr;
   bool fresh = false;  // fresh arena memory is already zero (memfd pages)
-  {
-    Hold h(g_hdr->lock);
-    if (c >= 0) {
-      uint64_t size = 32ull << c;
-      if ((b = g_hdr->free_class[c])) {
-        g_hdr->free_class[c] = b->next;
-      } else {
-        fresh = true;
-        if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
-        b = reinterpret_cast<Block*>(g_base + g_hdr->bump);
-        g_hdr->bump += size;
+  if (c >= 0) {
+    uint64_t size = 32ull << c;
+    {
+      Hold h(g_hdr->classes[c].lock);
+      if ((b = g_hdr->classes[c].head)) {
+        g_hdr->classes[c].head = b->next;
       }
-      b->size = size;
-    } else {
-      uint64_t size = (n + sizeof(Block) + 4095) & ~4095ull;
-      Block** prev = &g_hdr->free_large;
-      for (b = g_hdr->free_large; b; prev = &b->next, b = b->next)
-        if (b->size == size) { *prev = b->next; break; }
-      if (!b) {
-        fresh = true;
-        g_hdr->bump = (g_hdr->bump + 4095) & ~4095ull;
-        if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
-        b = reinterpret_cast<Block*>(g_base + g_hdr->bump);
-        g_hdr->bump += size;
-      }
-      b->size = size;
     }
+    if (!b) {
+      const int batch = (size <= 1024) ? 4 : 1;
+      Hold h(g_hdr->lock);
+      uint64_t total = size * static_cast<uint64_t>(batch);
+      if (g_hdr->bump + total > kArenaSize) total = size;
+      if (g_hdr->bump + total <= kArenaSize) {
+        uint64_t off = g_hdr->bump;
+        g_hdr->bump += total;
+        b = reinterpret_cast<Block*>(g_base + off);
+        b->size = size;
+        fresh = true;
+        Block* extra_head = nullptr;
+        Block* extra_tail = nullptr;
+        for (uint64_t cur = off + size; cur < off + total; cur += size) {
+          Block* e = reinterpret_cast<Block*>(g_base + cur);
+          e->size = size;
+          e->next = extra_head;
+          if (!extra_tail) extra_tail = e;
+          extra_head = e;
+        }
+        if (extra_head) {
+          Hold ch(g_hdr->classes[c].lock);
+          extra_tail->next = g_hdr->classes[c].head;
+          g_hdr->classes[c].head = extra_head;
+        }
+      } else {
+        Hold ch(g_hdr->classes[c].lock);
+        if ((b = g_hdr->classes[c].head)) {
+          g_hdr->classes[c].head = b->next;
+        }
+      }
+      if (!b) fatal("shared arena exhausted");
+    }
+    b->size = size;
+  } else {
+    Hold h(g_hdr->lock);
+    uint64_t size = (n + sizeof(Block) + 4095) & ~4095ull;
+    Block** prev = &g_hdr->free_large;
+    for (b = g_hdr->free_large; b; prev = &b->next, b = b->next)
+      if (b->size == size) { *prev = b->next; break; }
+    if (!b) {
+      fresh = true;
+      g_hdr->bump = (g_hdr->bump + 4095) & ~4095ull;
+      if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
+      b = reinterpret_cast<Block*>(g_base + g_hdr->bump);
+      g_hdr->bump += size;
+    }
+    b->size = size;
   }
   // The block is the caller's alone by now: cleared without the arena's lock, which every
   // message of every process takes.
@@ -227,11 +275,12 @@ void free(void* p) {
   // Give a large block's pages back to the memfd (before the lock: it is still the
   // caller's alone); the block stays reusable.
   if (!small) madvise(reinterpret_cast<uint8_t*>(b) + 4096, b->size > 4096 ? b->size - 4096 : 0, MADV_REMOVE);
-  Hold h(g_hdr->lock);
   if (small) {
-    b->next = g_hdr->free_class[c];
-    g_hdr->free_class[c] = b;
+    Hold h(g_hdr->classes[c].lock);
+    b->next = g_hdr->classes[c].head;
+    g_hdr->classes[c].head = b;
   } else {
+    Hold h(g_hdr->lock);
     b->next = g_hdr->free_large;
     g_hdr->free_large = b;
   }

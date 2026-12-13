@@ -13,7 +13,11 @@
 
 #include "commpage.h"
 #include "log.h"
+#include "signals.h"
 #include "vm.h"
+
+extern "C" __attribute__((visibility("hidden"))) uint64_t g_fast_time_boot_cnt = 0;
+extern "C" __attribute__((visibility("hidden"))) uint32_t g_fast_time_mode = 0;
 
 namespace idroid::commpage {
 namespace {
@@ -34,6 +38,9 @@ uint64_t cntvct() {
   asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
   return v;
 }
+
+const uint64_t host_frequency = cntfrq();
+const uint64_t boot_counter = cntvct();
 
 // Host HWCAPs -> Darwin cpu_capabilities64.
 uint64_t capabilities(int ncpu) {
@@ -71,7 +78,25 @@ uint64_t capabilities(int ncpu) {
 
 }  // namespace
 
-uint64_t g_timebase_numer = 1, g_timebase_denom = 1;
+uint64_t frequency() { return kFrequency; }
+
+uint64_t absolute_time() {
+  const uint64_t elapsed = cntvct() - boot_counter;
+  if (host_frequency == kFrequency) return kFrequency + elapsed;
+  if (host_frequency == 19200000) return kFrequency + elapsed + (elapsed >> 2);
+  return kFrequency + elapsed / host_frequency * kFrequency +
+         elapsed % host_frequency * kFrequency / host_frequency;
+}
+
+void update_fast_time(bool allow) {
+  g_fast_time_boot_cnt = boot_counter;
+  uint32_t mode = 0;
+  if (allow) {
+    if (host_frequency == kFrequency) mode = 1;
+    else if (host_frequency == 19200000) mode = 2;
+  }
+  __atomic_store_n(&g_fast_time_mode, mode, __ATOMIC_RELEASE);
+}
 
 void install() {
   for (uint64_t addr : {vm::kCommpage, vm::kCommpageRo}) {
@@ -106,29 +131,25 @@ void install() {
     put<uint32_t>(p, 0x080, 0xda33d83d);               // CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15)
     put<uint32_t>(p, 0x084, 0);                        // dev firmware: no
   }
-  // mach_absolute_time() = CNTVCT + offset, in CNTVCT ticks; mach_timebase_info
-  // gives the ratio to nanoseconds. The offset makes absolute time start near zero,
-  // as after a boot.
-  uint64_t f = cntfrq();
-  uint64_t a = 1000000000ull, b = f;
-  while (b) { uint64_t t = a % b; a = b; b = t; }
-  g_timebase_numer = 1000000000ull / a;
-  g_timebase_denom = f / a;
-  // One offset for every process (fork inherits it): absolute time is system-wide.
-  static uint64_t s_offset = static_cast<uint64_t>(-static_cast<int64_t>(cntvct())) + f;
-  put<uint64_t>(rw, 0x088, s_offset);
-  put<uint8_t>(rw, 0x090, 1);                          // USER_TIMEBASE_SPEC: isb; mrs cntvct
+  // The A15 timebase is also used by Swift when it converts task deadlines to ticks.
+  // Only let the guest read the hardware counter directly when its frequency matches.
+  const bool direct = host_frequency == kFrequency;
+  put<uint64_t>(rw, 0x088, direct ? kFrequency - boot_counter : 0);
+  put<uint8_t>(rw, 0x090, direct ? 1 : 0);  // USER_TIMEBASE_SPEC or USER_TIMEBASE_NONE
   put<uint8_t>(rw, 0x091, 0);                          // no continuous hw clock
   put<uint64_t>(rw, 0x098, 0);                         // continuous == absolute (no sleep)
   struct timespec now;
   clock_gettime(CLOCK_REALTIME, &now);
-  put<uint64_t>(rw, 0x0A0, static_cast<uint64_t>(now.tv_sec) * 1000000 + now.tv_nsec / 1000 - 1000000);
+  const uint64_t wall_us = static_cast<uint64_t>(now.tv_sec) * 1000000 + now.tv_nsec / 1000;
+  put<uint64_t>(rw, 0x0A0, wall_us - absolute_time() / (kFrequency / 1000000));
   put<uint8_t>(rw, 0x0C8, 0);                          // no approximate time
   mprotect(ro, vm::kPage, PROT_READ);
   mprotect(rw, vm::kPage, PROT_READ);  // the guest only reads it; the kernel remaps to write
+  update_fast_time(!(log_on(Log::kTrap) || log_on(Log::kEnter) || log_on(Log::kCaller)) &&
+                   !probes_configured());
   ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu timebase %llu/%llu",
        (unsigned long long)caps, ncpu, (unsigned long long)mem,
-       (unsigned long long)g_timebase_numer, (unsigned long long)g_timebase_denom);
+       (unsigned long long)kTimebaseNumer, (unsigned long long)kTimebaseDenom);
 }
 
 }  // namespace idroid::commpage

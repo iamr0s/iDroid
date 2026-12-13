@@ -5,17 +5,22 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <linux/futex.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <mutex>
+#include <vector>
 
 #include "log.h"
 #include "memobj.h"
+#include "path.h"
 #include "shm.h"
 
 namespace idroid::vm {
@@ -127,6 +132,19 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
 
 void set_range(uint64_t p, uint64_t n, bool v) { set_range_bits(p, n, v); }
 
+// Clears allocator bits in [lo, hi) while leaving [kNestingStart, kNestingEnd) marked used,
+// keeping the nesting range's bitmap pages untouched and shared across forks.
+void clear_outside_nesting(uint64_t lo, uint64_t hi) {
+  if (lo < kNestingStart) {
+    uint64_t end = hi < kNestingStart ? hi : kNestingStart;
+    set_range((lo - kGuestLo) / kPage, (end - lo) / kPage, false);
+  }
+  if (hi > kNestingEnd) {
+    uint64_t start = lo > kNestingEnd ? lo : kNestingEnd;
+    set_range((start - kGuestLo) / kPage, (hi - start) / kPage, false);
+  }
+}
+
 }  // namespace
 
 void reserve_all() {
@@ -144,7 +162,7 @@ void reset() {
   mmap(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
-  set_range(0, kPages, false);
+  clear_outside_nesting(kGuestLo, kGuestHi);
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   g_alloc_cur = 0;
   g_heap_cur = 0;
@@ -160,7 +178,7 @@ void reset_keeping(const Range* kept, int nkept) {
         mmap(reinterpret_cast<void*>(cur), kept[i].lo - cur, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
       }
-      set_range((cur - kGuestLo) / kPage, (kept[i].lo - cur) / kPage, false);
+      clear_outside_nesting(cur, kept[i].lo);
     }
     if (kept[i].hi > cur) cur = kept[i].hi;
   }
@@ -169,7 +187,7 @@ void reset_keeping(const Range* kept, int nkept) {
       mmap(reinterpret_cast<void*>(cur), kGuestHi - cur, PROT_NONE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
     }
-    set_range((cur - kGuestLo) / kPage, (kGuestHi - cur) / kPage, false);
+    clear_outside_nesting(cur, kGuestHi);
   }
   g_alloc_cur = 0;
   g_heap_cur = 0;
@@ -379,10 +397,31 @@ int64_t monotonic_ns() {
 
 }  // namespace
 
+std::atomic<uint32_t> g_share_seq{0};
+
+int open_shareable_fd() {
+  // Android's untrusted_app SELinux policy blocks PROT_EXEC on tmpfs (memfd_create),
+  // whereas app_data_file in path::shm_dir() allows read/write/execute (needed for
+  // dual-mapped RX/RW JIT pools such as WebKit JavaScriptCore's 512 MiB pool).
+  const char* dir = path::shm_dir();
+  if (dir && dir[0]) {
+    (void)mkdir(dir, 0700);
+    char tmp[path::kMax + 64];
+    uint32_t seq = g_share_seq.fetch_add(1, std::memory_order_relaxed);
+    snprintf(tmp, sizeof tmp, "%s/twice-%d-%u", dir, static_cast<int>(getpid()), seq);
+    int fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0700);
+    if (fd >= 0) {
+      unlink(tmp);
+      return fd;
+    }
+  }
+  return static_cast<int>(syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
+}
+
 bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   memobj::prepare_write(addr, len);
   note_ro_cache_write(addr, len);
-  int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
+  int fd = open_shareable_fd();
   if (fd < 0) return false;
   if (ftruncate(fd, static_cast<off_t>(len)) != 0) {
     close(fd);
@@ -396,7 +435,33 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   // Read-only while its bytes move, so they are the same in the file as in the memory it
   // replaces.
   mprotect(at, len, PROT_READ);
-  if (pwrite(fd, at, len, 0) != static_cast<ssize_t>(len)) {
+  long hpage_raw = sysconf(_SC_PAGESIZE);
+  const uint64_t hpage = (hpage_raw > 0) ? static_cast<uint64_t>(hpage_raw) : 4096ull;
+  const size_t npages = static_cast<size_t>((len + hpage - 1) / hpage);
+  std::vector<unsigned char> vec(npages, 0);
+  if (mincore(at, static_cast<size_t>(len), vec.data()) == 0) {
+    // Copy only resident pages so large sparse reservations (e.g. 512 MiB JIT pools) stay sparse.
+    size_t i = 0;
+    while (i < npages) {
+      if ((vec[i] & 1u) == 0) {
+        ++i;
+        continue;
+      }
+      size_t j = i + 1;
+      while (j < npages && (vec[j] & 1u) != 0 && (j - i) * hpage < (4ull << 20)) ++j;
+      uint64_t off = static_cast<uint64_t>(i) * hpage;
+      uint64_t chunk = std::min<uint64_t>(static_cast<uint64_t>(j - i) * hpage, len - off);
+      if (pwrite(fd, reinterpret_cast<void*>(addr + off), static_cast<size_t>(chunk),
+                 static_cast<off_t>(off)) != static_cast<ssize_t>(chunk)) {
+        for (uint64_t o = off; o < off + chunk; o += hpage) {
+          uint64_t step = std::min<uint64_t>(hpage, off + chunk - o);
+          (void)!pwrite(fd, reinterpret_cast<void*>(addr + o), static_cast<size_t>(step),
+                        static_cast<off_t>(o));
+        }
+      }
+      i = j;
+    }
+  } else if (pwrite(fd, at, len, 0) != static_cast<ssize_t>(len)) {
     // Some of it cannot be read: page by page, and such a page stays zero.
     for (uint64_t o = 0; o < len; o += kPage)
       (void)!pwrite(fd, reinterpret_cast<void*>(addr + o), kPage, static_cast<off_t>(o));

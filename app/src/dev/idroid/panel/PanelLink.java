@@ -31,7 +31,7 @@ final class PanelLink {
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
     static final int SENSOR_ACCEL = 1, SENSOR_GYRO = 2, SENSOR_COMPASS = 3;
     /** HID consumer page usages of the phone's buttons. */
-    static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
+    static final int USAGE_POWER = 0x30, USAGE_HOME = 0x40, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
 
     interface Listener {
         /** A frame: width * height RGBA pixels in `pixels` (valid until the call returns). */

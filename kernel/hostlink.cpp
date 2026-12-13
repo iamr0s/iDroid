@@ -54,6 +54,8 @@ struct PanelClient {
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
+std::atomic<int> g_panel_listener{-1};
+std::atomic<int> g_audio_listener{-1};
 
 bool write_all(int fd, const void* p, size_t n) {
   const uint8_t* b = static_cast<const uint8_t*>(p);
@@ -279,6 +281,7 @@ void* listen_main(void*) {
     return nullptr;
   }
   logf("ikernel: panel link on 127.0.0.1:%d", g_port);
+  g_panel_listener.store(ls);
   while (true) {
     int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
@@ -292,7 +295,8 @@ void* listen_main(void*) {
     }
     pthread_detach(thread);
   }
-  close(ls);
+  int expected = ls;
+  if (g_panel_listener.compare_exchange_strong(expected, -1)) close(ls);
   return nullptr;
 }
 
@@ -318,6 +322,7 @@ void* audio_main(void* arg) {
       if (ls >= 0) close(ls);
       ls = -1;
     } else {
+      g_audio_listener.store(ls);
       logf("ikernel: audio link on 127.0.0.1:%d", g_port + 1);
     }
   }
@@ -395,7 +400,10 @@ void* audio_main(void* arg) {
     }
   }
   drop_client();
-  if (ls >= 0) close(ls);
+  if (ls >= 0) {
+    int expected = ls;
+    if (g_audio_listener.compare_exchange_strong(expected, -1)) close(ls);
+  }
   close(in);
   return nullptr;
 }
@@ -431,6 +439,14 @@ void start() {
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   create_host_thread(&t, &attr, listen_main, nullptr);
   pthread_attr_destroy(&attr);
+}
+
+void reset_after_fork() {
+  int ls = g_panel_listener.exchange(-1);
+  if (ls >= 0) close(ls);
+  int als = g_audio_listener.exchange(-1);
+  if (als >= 0) close(als);
+  g_started.store(false);
 }
 
 void set_input_sink(InputSink sink) { g_sink.store(sink); }

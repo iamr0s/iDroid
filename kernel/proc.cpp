@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include "gpu.h"
+#include "hostlink.h"
 #include "iokit.h"
 #include "iosurface.h"
 
@@ -32,6 +33,9 @@
 
 namespace idroid {
 extern char g_exe_path[1024];
+}
+namespace idroid::trap {
+void net_reset_after_fork();
 }
 
 namespace idroid::proc {
@@ -121,11 +125,13 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 17): the --guest-env
+// The strings added to a program's environment, into `out` (room for 18): the --guest-env
 // ones, or none of them when --only names other programs (some daemons do not survive a
-// changed environment), and the panel's, which every program gets. Returns how many.
+// changed environment), the CarPlay VideoToolbox bridge for airplayd/videocodecd, and the
+// panel's, which every program gets. Returns how many.
 int guest_env(const char* gpath, const char** out) {
   int n = 0;
+  bool has_dyld_insert = false;
   if (only_matches(gpath))
     for (int i = 0; i < g_nguest_env; ++i) {
       // A later --guest-env of the same name replaces this one (ikernel.args, which follows
@@ -135,8 +141,20 @@ int guest_env(const char* gpath, const char** out) {
       bool replaced = false;
       for (int j = i + 1; j < g_nguest_env && !replaced; ++j)
         replaced = strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
-      if (!replaced) out[n++] = g_guest_env[i];
+      if (!replaced) {
+        if (strncmp(g_guest_env[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) has_dyld_insert = true;
+        out[n++] = g_guest_env[i];
+      }
     }
+  if (!has_dyld_insert && gpath &&
+      (strcmp(gpath, "/usr/libexec/airplayd") == 0 ||
+       strcmp(gpath, "/usr/libexec/videocodecd") == 0 ||
+       strcmp(gpath, "/usr/libexec/idroid-vt-selftest") == 0)) {
+    char vt_host[path::kMax];
+    if (path::resolve("/usr/libexec/idroid-vt.dylib", true, vt_host) == 0 && access(vt_host, R_OK) == 0) {
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-vt.dylib";
+    }
+  }
   if (g_panel_env) out[n++] = g_panel_env;
   return n;
 }
@@ -431,7 +449,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   (void)sigmask;
   bool setexec = flags & 0x40;
   char** argv = copy_strings(a[3]);
-  const char* added[17];
+  const char* added[18];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
@@ -541,9 +559,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     threads::reset_after_fork();
     kevent::reset_after_fork();
     gpu::reset_after_fork();
+    hostlink::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
+    trap::net_reset_after_fork();
   }
   // File actions.
   bool keep[1025] = {};
@@ -567,14 +587,22 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           if (path::resolve(reinterpret_cast<const char*>(act + 14), !(oflag & d::O_NOFOLLOW_), hp) == 0) {
             int nfd = open(hp, d::open_flags_to_linux(oflag), mode);
             if (nfd >= 0 && nfd != fd) {
-              dup2(nfd, fd);
+              if (dup2(nfd, fd) >= 0 && setexec) kevent::socket_gone(fd);
               close(nfd);
             }
           }
           break;
         }
-        case 1: close(fd); break;                                      // CLOSE
-        case 2: { int nfd; memcpy(&nfd, act + 8, 4); dup2(fd, nfd); break; }  // DUP2
+        case 1:
+          if (setexec) kevent::socket_gone(fd);
+          close(fd);
+          break;  // CLOSE
+        case 2: {
+          int nfd;
+          memcpy(&nfd, act + 8, 4);
+          if (dup2(fd, nfd) >= 0 && fd != nfd && setexec) kevent::socket_duplicated(fd, nfd);
+          break;
+        }  // DUP2
         case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
         case 5: path::chdir(reinterpret_cast<const char*>(act + 8)); break;  // CHDIR
         default: ILOG(kMissing, "posix_spawn file action %d", type); break;
@@ -583,7 +611,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) close(fd);
+      if (!keep[fd] && fd != kLogFd) {
+        if (setexec) kevent::socket_gone(fd);
+        close(fd);
+      }
   }
   if (flags & 0x400) setsid();  // SETSID
   if (setexec) note_exec();
@@ -640,9 +671,11 @@ trap::Sys fork() {
   threads::reset_after_fork();
   kevent::reset_after_fork();
   gpu::reset_after_fork();
+  hostlink::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
+  trap::net_reset_after_fork();
   if (ThreadHost* th = current_thread()) {
     th->host_tid = static_cast<int32_t>(gettid());
     th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
@@ -660,7 +693,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
   char** argv = copy_strings(a[1]);
-  const char* added[17];
+  const char* added[18];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).
@@ -671,6 +704,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
+  trap::net_reset_after_fork();
   note_exec();
   exec_image(path_copy, argv, envp);
 }

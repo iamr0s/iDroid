@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "commpage.h"
 #include "darwin.h"
 #include "gpu.h"
 #include "log.h"
@@ -319,6 +320,57 @@ void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
   }
 }
 
+// Align hardcoded 24 MHz mach_absolute_time() conversion literals in CoreAudio / AVFAudio /
+// AudioToolbox / VoiceProcessor / caulk with the host hardware counter rate (e.g. 19.2 MHz).
+void set_counter_rate() {
+  constexpr double kPhoneRate = 24000000.0;
+  const double rate = static_cast<double>(commpage::frequency());
+  if (rate == kPhoneRate) return;
+  static const uint64_t kSecondsPerTick[] = {
+      0x19F1C62F0,  // AudioToolboxCore
+      0x1B2551B70,  // AudioToolbox
+      0x1C1260F88,  // AVFAudio
+      0x206EEF170,  // libAudioDSP
+      0x20DB734B0,  // PHASE
+      0x2265294A8,  // libEmbeddedSystemAUs
+      0x22BEA84B8,  // CoreAudio
+      0x22C2318F8,  // VoiceProcessor
+      0x22C306EC0,  // CoreHaptics
+      0x24BC61C90,  // CoreMIDI
+      0x2833A3D10,  // GameControllerServer
+      0x2C69B7320,  // libAudioDSPCore
+  };
+  static const uint64_t kTicksPerSecond[] = {
+      0x19F1C5EF0,  // AudioToolboxCore
+      0x1B2551A20,  // AudioToolbox
+      0x1C1260F90,  // AVFAudio
+      0x206EEFDD0,  // libAudioDSP
+      0x2070822E8,  // AudioDSPGraph
+      0x20DB73500,  // PHASE
+      0x226528FE8,  // libEmbeddedSystemAUs
+      0x22BEA82F8,  // CoreAudio
+      0x22C231B98,  // VoiceProcessor
+      0x2C0DB7CD8,  // caulk
+  };
+  auto holds = [](uint64_t addr, double v) {
+    return vm::range_in_guest(addr, sizeof v) && !vm::is_free(addr, sizeof v) &&
+           memcmp(reinterpret_cast<void*>(addr), &v, sizeof v) == 0;
+  };
+  bool known = true;
+  for (uint64_t a : kSecondsPerTick) known = known && holds(a, 1 / kPhoneRate);
+  for (uint64_t a : kTicksPerSecond) known = known && holds(a, kPhoneRate);
+  if (!known) {
+    logf("ikernel: the cache's audio libraries are not the ones known: their clock stays at 24 MHz");
+    return;
+  }
+  auto put = [](uint64_t addr, double v) {
+    if (!vm::write_code(addr, &v, sizeof v))
+      fatal("cache constant at %#llx: %s", (unsigned long long)addr, strerror(errno));
+  };
+  for (uint64_t a : kSecondsPerTick) put(a, 1 / rate);
+  for (uint64_t a : kTicksPerSecond) put(a, rate);
+}
+
 // Rewrites `mrs xN, tpidr_el0` -> `mov xN, xzr` (so TPIDR_EL0 can hold ThreadHost* in
 // guest mode) and redirects `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to
 // userspace trampolines, bypassing seccomp/SIGSYS on >99% of guest traps.
@@ -337,7 +389,9 @@ void patch_shared_cache_fast_svc() {
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
     const char* name = reinterpret_cast<const char*>(base + info.path_offset);
     bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
-                   strcmp(name, "/usr/lib/dyld") == 0);
+                   strcmp(name, "/usr/lib/dyld") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/IOKit.framework/IOKit") == 0);
     bool do_tpidr = do_svc ||
                     strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0 ||
@@ -452,6 +506,7 @@ void map_shared_cache(const char* guest_dir) {
   }
   closedir(d);
   if (gpu::present()) restore_metal_compositor();
+  set_counter_rate();
   patch_shared_cache_fast_svc();
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
@@ -543,6 +598,11 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
+static uint32_t be32(const uint8_t* p) {
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+}
+static uint64_t be64(const uint8_t* p) { return (uint64_t(be32(p)) << 32) | be32(p + 4); }
+
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   char host[path::kMax];
   if (int e = path::resolve(guest_path, true, host)) return e;
@@ -550,15 +610,45 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (fd < 0) return darwin::err(errno);
   struct stat st;
   fstat(fd, &st);
+  uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
+  uint8_t fat[8];
+  if (pread(fd, fat, 8, 0) == 8) {
+    uint32_t magic = be32(fat);
+    if (magic == 0xCAFEBABE || magic == 0xCAFEBABF) {
+      bool wide = magic == 0xCAFEBABF;
+      uint32_t n = be32(fat + 4), entsize = wide ? 32 : 20;
+      std::vector<uint8_t> arch(entsize);
+      bool found = false;
+      for (uint32_t i = 0; i < n && !found; ++i) {
+        if (pread(fd, arch.data(), entsize, 8 + static_cast<off_t>(i) * entsize) !=
+            static_cast<ssize_t>(entsize))
+          break;
+        if (be32(arch.data()) != 0x0100000C) continue;
+        uint64_t off = wide ? be64(arch.data() + 8) : be32(arch.data() + 8);
+        uint64_t size = wide ? be64(arch.data() + 16) : be32(arch.data() + 12);
+        if (off <= limit && size <= limit - off) {
+          base = off;
+          limit = size;
+          found = true;
+        }
+      }
+      if (!found) { close(fd); return 8; }
+      ILOG(kLoad, "fat %s: slice at %#llx+%#llx", guest_path, (unsigned long long)base,
+           (unsigned long long)limit);
+    }
+  }
   uint8_t hdr[32];
-  if (pread(fd, hdr, 32, 0) != 32 || rd<uint32_t>(hdr) != 0xFEEDFACF ||
-      rd<uint32_t>(hdr + 4) != 0x0100000C || rd<uint32_t>(hdr + 12) != filetype) {
+  if (limit < 32 || pread(fd, hdr, 32, static_cast<off_t>(base)) != 32 ||
+      rd<uint32_t>(hdr) != 0xFEEDFACF || rd<uint32_t>(hdr + 4) != 0x0100000C ||
+      rd<uint32_t>(hdr + 12) != filetype) {
     close(fd);
     return 8;  // ENOEXEC
   }
   uint32_t ncmds = rd<uint32_t>(hdr + 16), sizeofcmds = rd<uint32_t>(hdr + 20);
+  if (sizeofcmds > limit - 32) { close(fd); return 8; }
   uint8_t* cmds = static_cast<uint8_t*>(alloca(sizeofcmds));
-  if (pread(fd, cmds, sizeofcmds, 32) != static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
+  if (pread(fd, cmds, sizeofcmds, static_cast<off_t>(base) + 32) !=
+      static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
   uint64_t mh = 0, entry = 0;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
@@ -593,10 +683,11 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         if (!vm::range_in_guest(vmaddr, vmsize)) { close(fd); return 8; }
         uint64_t mapped = 0;
         if (filesize) {
+          if (base && (fileoff > limit || filesize > limit - fileoff)) { close(fd); return 8; }
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
           int prot = to_host_prot(initprot) | (initprot ? PROT_READ : 0);
           void* r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
-                         MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(fileoff));
+                         MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(base + fileoff));
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
@@ -669,8 +760,8 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   *stack_lo = lo;
   *stack_hi = kTop;
 
-  uint64_t rnd[6];
-  getrandom(rnd, sizeof rnd, 0);
+  uint64_t rnd[6]{};
+  if (getrandom(rnd, sizeof rnd, 0) < 0) {}
   char apple[12][160];
   int napple = 0;
   snprintf(apple[napple++], 160, "executable_path=%s", guest_path);

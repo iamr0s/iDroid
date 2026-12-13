@@ -15,7 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <initializer_list>
-#include <unordered_map>
+#include <map>
 #include <mutex>
 #include <new>
 
@@ -97,6 +97,30 @@ int g_nkept = 0;
 Record g_record;
 std::vector<uint8_t> g_info;  // the device info, then the video caps
 
+// IOSurface's own alignment of the bytes per row it works out, and the most a host may ask
+// for: a page (reims-vgpu's guest/kext/src/RgfxSurfaceRows.hpp).
+constexpr uint32_t kSurfaceRowsLeast = 64;
+constexpr uint32_t kSurfaceRowsMost = 4096;
+// RgfxDeviceInfo (reims_graphics_wire.h, device info version 3): its `version` word at 0, and its
+// `linear_row_alignment` word at 0x454, which the host writes where it offers the surfaces'
+// pages to every guest, else 0.
+constexpr uint32_t kDeviceInfoVersion = 3;
+constexpr size_t kDeviceInfoRowAlignmentAt = 0x454;
+// From the device info, at adopt (before the first fork).
+uint32_t g_surface_rows = kSurfaceRowsLeast;
+
+// The alignment the device info asks IOSurface for, as the guest kext reads it.
+uint32_t row_alignment_of(const std::vector<uint8_t>& info, uint32_t info_size) {
+  uint32_t version = 0, host = 0;
+  if (info_size < kDeviceInfoRowAlignmentAt + sizeof host || info.size() < info_size) return kSurfaceRowsLeast;
+  memcpy(&version, info.data(), sizeof version);
+  memcpy(&host, info.data() + kDeviceInfoRowAlignmentAt, sizeof host);
+  const bool power = host != 0 && (host & (host - 1)) == 0;
+  if (version != kDeviceInfoVersion || !power || host <= kSurfaceRowsLeast || host > kSurfaceRowsMost)
+    return kSurfaceRowsLeast;
+  return host;
+}
+
 // ---- contexts ------------------------------------------------------------------------------------
 
 // Who holds each context, by host pid (0: free), in the arena: a number and a range of
@@ -148,6 +172,10 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
   g_record = r;
   g_info.assign(bytes.begin() + sizeof r, bytes.end());
   g_present = true;
+  g_surface_rows = row_alignment_of(g_info, r.device_info_size);
+  if (g_surface_rows > kSurfaceRowsLeast)
+    logf("ikernel: IOSurface aligns the bytes per row and plane offsets it works out to %u, as the "
+         "GPU's host takes linear images in place", g_surface_rows);
   return true;
 }
 
@@ -177,7 +205,7 @@ uint64_t g_client = 0, g_key = 0;
 int g_region_fd = -1;
 std::vector<int> g_idle, g_busy;  // its connections
 uint32_t g_generation = 0;        // bumped at the client's end: a connection of before is stale
-std::unordered_map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
+std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
 int g_opens = 0;  // the 'RGFX' connections this process holds
 
 int dial() {
@@ -209,32 +237,36 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
   while (n < 0 && errno == EINTR);
   if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
-
-  thread_local std::vector<uint8_t> scratch;
-  if (scratch.size() < gpulink::kStructMax) scratch.resize(gpulink::kStructMax);
-  iovec in[2] = {{&rp, sizeof rp}, {scratch.data(), gpulink::kStructMax}};
+  const bool small_reply = rq.op != gpulink::kHello && rq.struct_out_max <= 256;
+  alignas(gpulink::Reply) uint8_t small_buf[sizeof rp + 256];
+  std::vector<uint8_t> large_buf;
+  uint8_t* recv_buf = small_buf;
+  size_t recv_cap = sizeof small_buf;
+  if (!small_reply) {
+    large_buf.resize(sizeof rp + gpulink::kStructMax);
+    recv_buf = large_buf.data();
+    recv_cap = large_buf.size();
+  }
+  iovec in = {recv_buf, recv_cap};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))];
   msghdr reply{};
-  reply.msg_iov = in;
-  reply.msg_iovlen = 2;
+  reply.msg_iov = &in;
+  reply.msg_iovlen = 1;
   reply.msg_control = control;
   reply.msg_controllen = sizeof control;
   do n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC);
   while (n < 0 && errno == EINTR);
-
   int got = -1;
   for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
-    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS)
-      memcpy(&got, CMSG_DATA(cm), sizeof got);
-
-  bool ok = !(reply.msg_flags & MSG_TRUNC) && n >= static_cast<ssize_t>(sizeof rp) &&
-            sizeof rp + rp.struct_out_size == static_cast<size_t>(n) &&
-            rp.scalars_out <= gpulink::kScalars;
+    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
+  bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & MSG_TRUNC) == 0;
   if (ok) {
-    if (rp.struct_out_size)
-      bytes.assign(scratch.begin(), scratch.begin() + rp.struct_out_size);
-    else
-      bytes.clear();
+    memcpy(&rp, recv_buf, sizeof rp);
+    ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
+  }
+  if (ok) {
+    if (rp.struct_out_size) bytes.assign(recv_buf + sizeof rp, recv_buf + n);
+    else bytes.clear();
   }
   if (ok && passed) *passed = got;
   else if (got >= 0) ::close(got);
@@ -243,7 +275,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
 
 // A connection of this process's client for one call, the client opened at the first.
 int take_connection(uint32_t* generation) {
-  std::unique_lock<std::mutex> hold(g_lock);
+  std::lock_guard<std::mutex> hold(g_lock);
   *generation = g_generation;
   if (!g_idle.empty()) {
     int fd = g_idle.back();
@@ -251,12 +283,6 @@ int take_connection(uint32_t* generation) {
     g_busy.push_back(fd);
     return fd;
   }
-  uint64_t client = g_client;
-  uint64_t key = g_key;
-  uint32_t gen = g_generation;
-  // Hold g_lock only across the first kOpen; subsequent kAttach handshakes run unlocked.
-  if (client) hold.unlock();
-
   int fd = dial();
   if (fd < 0) {
     logf("ikernel: the GPU's host at %s is gone (errno %d)", g_host.c_str(), errno);
@@ -264,51 +290,36 @@ int take_connection(uint32_t* generation) {
   }
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
-  rq.op = client ? gpulink::kAttach : gpulink::kOpen;
-  rq.client = client;
-  rq.key = key;
+  rq.op = g_client ? gpulink::kAttach : gpulink::kOpen;
+  rq.client = g_client;
+  rq.key = g_key;
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
   int region = -1;
-  if (!exchange(fd, rq, nullptr, rp, bytes, &region) || rp.result != 0 || (!client && region < 0)) {
+  if (!exchange(fd, rq, nullptr, rp, bytes, &region) || rp.result != 0 || (!g_client && region < 0)) {
     if (region >= 0) ::close(region);
     ::close(fd);
     return -1;
   }
-  if (client && region >= 0) ::close(region);
-
-  if (client) {
-    hold.lock();
-    if (g_generation != gen) {
-      hold.unlock();
-      ::close(fd);
-      return -1;
-    }
-  } else {
+  if (!g_client) {
     g_client = rp.client;
-    ILOG(kLoad, "GPU connected host %d %s", getpid(), g_exe_path);
     g_key = rp.key;
     g_region_fd = region;
+  } else if (region >= 0) {
+    ::close(region);
   }
   g_busy.push_back(fd);
   return fd;
 }
 
 void give_connection(int fd, uint32_t generation, bool good) {
-  bool close_fd = false;
-  {
-    std::lock_guard<std::mutex> hold(g_lock);
-    auto it = std::find(g_busy.begin(), g_busy.end(), fd);
-    if (it != g_busy.end()) {
-      *it = g_busy.back();
-      g_busy.pop_back();
-    }
-    // One of a client that has ended since, or that failed, is not used again. A failed one
-    // ends the client at the host, as any of its connections' ends does.
-    if (good && generation == g_generation) g_idle.push_back(fd);
-    else close_fd = true;
-  }
-  if (close_fd) ::close(fd);
+  std::lock_guard<std::mutex> hold(g_lock);
+  auto it = std::find(g_busy.begin(), g_busy.end(), fd);
+  if (it != g_busy.end()) g_busy.erase(it);
+  // One of a client that has ended since, or that failed, is not used again. A failed one
+  // ends the client at the host, as any of its connections' ends does.
+  if (good && generation == g_generation) g_idle.push_back(fd);
+  else ::close(fd);
 }
 
 // The client's end here (g_lock held): its connections closed, which is its close at the
@@ -348,62 +359,20 @@ int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, u
   return rp.result;
 }
 
-int take_plain_connection() {
-  const int pid = getpid();
-  {
-    std::lock_guard<std::mutex> hold(g_plain_lock);
-    if (g_plain_pid != pid) {
-      for (int fd : g_plain) ::close(fd);
-      g_plain.clear();
-      g_plain_pid = pid;
-    }
-    if (!g_plain.empty()) {
-      int fd = g_plain.back();
-      g_plain.pop_back();
-      return fd;
-    }
-  }
-  return dial();
-}
-
-void give_plain_connection(int fd, bool good) {
-  if (!good) {
-    ::close(fd);
-    return;
-  }
-  const int pid = getpid();
-  std::lock_guard<std::mutex> hold(g_plain_lock);
-  if (g_plain_pid != pid) {
-    for (int old : g_plain) ::close(old);
-    g_plain.clear();
-    g_plain_pid = pid;
-  }
-  g_plain.push_back(fd);
-}
-
+// Tells the host of the ports that went since the last call.
 void tell_gone_ports() {
   if (!g_gone || !g_gone->count) return;
-  uint64_t names[512];
-  uint32_t count = 0;
+  std::vector<uint64_t> names;
   {
     shm::Hold hold(g_gone->lock);
-    count = std::min<uint32_t>(g_gone->count, 512);
-    if (count) {
-      memcpy(names, g_gone->names, count * sizeof(uint64_t));
-      g_gone->count = 0;
-    }
+    names.assign(g_gone->names, g_gone->names + g_gone->count);
+    g_gone->count = 0;
   }
-  if (!count) return;
-  int fd = take_plain_connection();
+  if (names.empty()) return;
+  int fd = dial();
   if (fd < 0) return;
-  bool ok = true;
-  for (uint32_t i = 0; i < count; ++i) {
-    if (plain_call(fd, gpulink::kEventUnname, {names[i]}) == kIOReturnNotReady) {
-      ok = false;
-      break;
-    }
-  }
-  give_plain_connection(fd, ok);
+  for (uint64_t name : names) plain_call(fd, gpulink::kEventUnname, {name});
+  ::close(fd);
 }
 
 int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
@@ -418,9 +387,7 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
     uint64_t at = 0, length = 0;
     if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
       return kIOReturnUnsupported;
-    std::vector<uint64_t> more;
-    more.reserve(in.size() + 2);
-    more.insert(more.end(), in.begin(), in.end());
+    std::vector<uint64_t> more(in);
     more.push_back(at);
     more.push_back(length);
     return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op);
@@ -532,16 +499,21 @@ bool use_host(const char* socket_path) {
 
 bool present() { return g_present; }
 
+uint32_t surface_row_alignment() { return g_surface_rows; }
+
 void keep_from(const char* program) {
   if (g_nkept < kMaxKept) snprintf(g_kept[g_nkept++], sizeof g_kept[0], "%s", program);
 }
 
+bool kept_from(const char* program) {
+  for (int i = 0; i < g_nkept; ++i)
+    if (strcmp(g_kept[i], program) == 0) return true;
+  return false;
+}
+
 bool kept_from_here() {
   const char* base = strrchr(g_exe_path, '/');
-  base = base ? base + 1 : g_exe_path;
-  for (int i = 0; i < g_nkept; ++i)
-    if (strcmp(g_kept[i], base) == 0) return true;
-  return false;
+  return kept_from(base ? base + 1 : g_exe_path);
 }
 
 int32_t open(uint32_t type) {
@@ -551,7 +523,7 @@ int32_t open(uint32_t type) {
     g_opens++;
     return 0;
   }
-  if ((type & 0xffff) == kIOGPUDeviceClient) return 0;
+  if ((type & 0xffff) == kIOGPUDeviceClient || (type & 0xffff) == 5) return 0;
   return kIOReturnUnsupported;
 }
 
@@ -801,9 +773,9 @@ bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
 
 void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventSignal, {name, value}); }
 
-bool present_surface(uint32_t surface, bool* copied) {
+bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
   uint64_t out = 0;
-  const bool shown = display_call(gpulink::kPresent, {surface}, &out) == 0;
+  const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
   if (copied) *copied = shown && out == 1;
   return shown;
 }
