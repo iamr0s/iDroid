@@ -30,6 +30,7 @@ import java.util.zip.ZipOutputStream;
 final class CarPlayTrace {
     private static final String TAG = "iDroid";
     static final String FLAG_FILE = "carplay-trace.enabled";
+    static final String DISABLED_FLAG_FILE = "carplay-trace.disabled";
     static final String HOST_LOG = "carplay-trace-host.jsonl";
     static final String KERNEL_LOG = "carplay-trace-kernel.jsonl";
     private static final long MAX_FILE_BYTES = 64L << 20;
@@ -46,7 +47,24 @@ final class CarPlayTrace {
         if (c == null) return;
         File h = Kernel.home(c.getApplicationContext());
         homeDir = h;
-        enabled = new File(h, FLAG_FILE).isFile();
+        synchronized (LOCK) {
+            File flag = new File(h, FLAG_FILE);
+            File disabledFlag = new File(h, DISABLED_FLAG_FILE);
+            if (disabledFlag.isFile()) {
+                if (flag.isFile()) flag.delete();
+                enabled = false;
+                return;
+            }
+            if (!flag.isFile()) {
+                if (!h.isDirectory()) h.mkdirs();
+                try {
+                    flag.createNewFile();
+                } catch (IOException e) {
+                    Log.w(TAG, "CarPlayTrace: failed to create default flag", e);
+                }
+            }
+            enabled = flag.isFile();
+        }
     }
 
     static boolean isEnabled() {
@@ -59,8 +77,10 @@ final class CarPlayTrace {
         if (h == null) return false;
         synchronized (LOCK) {
             File flag = new File(h, FLAG_FILE);
+            File disabledFlag = new File(h, DISABLED_FLAG_FILE);
             if (on) {
                 if (!h.isDirectory()) h.mkdirs();
+                if (disabledFlag.isFile()) disabledFlag.delete();
                 try {
                     if (!flag.isFile()) flag.createNewFile();
                 } catch (IOException e) {
@@ -76,6 +96,12 @@ final class CarPlayTrace {
                 }
                 enabled = false;
                 if (flag.isFile()) flag.delete();
+                if (!h.isDirectory()) h.mkdirs();
+                try {
+                    if (!disabledFlag.isFile()) disabledFlag.createNewFile();
+                } catch (IOException e) {
+                    Log.w(TAG, "CarPlayTrace: failed to create disabled flag", e);
+                }
                 closeOutLocked();
             }
             return enabled;

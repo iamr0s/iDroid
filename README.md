@@ -18,8 +18,8 @@
 
 ### 3. CarPlay 协议与原生调用日志追踪（CarPlay Protocol Trace）
 为便于排查无线 CarPlay 握手问题及开展协议逆向/开源实现（如 CarVeX）研究，内置了零轮询、低开销的双层结构化 JSONL 追踪器：
-- **开关方式**：
-  - 在 App **设置（Settings）→ CarPlay Protocol Trace** 中一键开启/关闭，并可实时查看日志大小；
+- **开关方式**（**默认开启**）：
+  - 安装启动后默认自动记录，可在 App **设置（Settings）→ CarPlay Protocol Trace** 中随时关闭或重新开启，并实时查看日志大小；
   - 或通过 ADB 广播控制（支持开启前清空旧日志）：
     ```sh
     adb shell am broadcast -a dev.idroid.panel.ACTION_SET_CARPLAY_TRACE --ez enabled true --ez clear true
