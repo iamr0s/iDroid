@@ -20,6 +20,10 @@
 #include "iosurface.h"
 #include "lock.h"
 #include "log.h"
+
+namespace idroid {
+extern char g_exe_path[1024];
+}
 #include "memobj.h"
 #include "proc.h"
 #include "shm.h"
@@ -2439,6 +2443,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     mig::Kobj kind = mig::Kobj::kNone;
     uint64_t kdata = 0;
     uint64_t send_err = MACH_MSG_SUCCESS;
+    int32_t trace_dest_pid = -1;
     DeallocList deallocs;
     {
       IpcHold h;
@@ -2457,6 +2462,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                de ? de->was_port : 0);
           send_err = MACH_SEND_INVALID_DEST;
         } else {
+          int32_t rt = g->ports[dest_id].recv_task;
+          if (rt >= 0 && rt < kMaxTasks) trace_dest_pid = g->tasks[rt].pid;
           Msg* m;
           send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &m, &deallocs);
           if (!send_err) {
@@ -2468,6 +2475,10 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     }
     deallocs.run();
     if (send_err) return send_err;
+    if (kind == mig::Kobj::kNone && a.send_size > 24 &&
+        carplay_trace_enabled() && is_carplay_proc(g_exe_path)) {
+      carplay_trace_xpc(g_exe_path, a.id, trace_dest_pid, buf + 24, a.send_size - 24);
+    }
     if (kind != mig::Kobj::kNone) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;

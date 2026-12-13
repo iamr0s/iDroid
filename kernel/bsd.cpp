@@ -1582,6 +1582,28 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
+      if (policy && strcmp(policy, "iDroidCPTrace") == 0) {
+        if (call == 2) {
+          return Sys::ok(carplay_trace_enabled() ? 1 : 0);
+        }
+        if (call == 1) {
+          struct CpTraceEvent {
+            char layer[16];
+            char fn[48];
+            char detail[1024];
+          };
+          CpTraceEvent ev{};
+          if (!a[2] || !vm::range_in_guest(a[2], sizeof ev)) return Sys::fail(d::EFAULT_);
+          memcpy(&ev, gp<uint8_t>(a[2]), sizeof ev);
+          ev.layer[sizeof(ev.layer) - 1] = 0;
+          ev.fn[sizeof(ev.fn) - 1] = 0;
+          ev.detail[sizeof(ev.detail) - 1] = 0;
+          carplay_tracef(ev.layer[0] ? ev.layer : "GUEST", ev.fn[0] ? ev.fn : "event",
+                         g_exe_path, "%s", ev.detail);
+          return Sys::ok();
+        }
+        return Sys::fail(d::ENOSYS_);
+      }
       if (policy && strcmp(policy, "iDroidVT") == 0) {
         if (call == 2) {
           if (a[2] && vm::range_in_guest(a[2], 1)) {

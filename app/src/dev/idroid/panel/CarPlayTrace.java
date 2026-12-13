@@ -41,6 +41,78 @@ final class CarPlayTrace {
     private static volatile File homeDir;
     private static FileOutputStream hostOut;
 
+    static final int STAGE_IDLE = 0;
+    static final int STAGE_BT_RFCOMM = 1;
+    static final int STAGE_IAP2_SYNC = 2;
+    static final int STAGE_IAP2_IDENT = 3;
+    static final int STAGE_IAP2_WIFI_CRED = 4;
+    static final int STAGE_WIFI_ASSOC = 5;
+    static final int STAGE_MDNS_DISCOVER = 6;
+    static final int STAGE_AIRPLAY_PAIR = 7;
+    static final int STAGE_RTSP_SETUP = 8;
+    static final int STAGE_STREAMING = 9;
+    static final int STAGE_TEARDOWN = 10;
+
+    private static volatile int fsmStage = STAGE_IDLE;
+    private static long fsmStageTsMs = 0L;
+
+    static String stageName(int s) {
+        switch (s) {
+            case STAGE_IDLE: return "S0_IDLE";
+            case STAGE_BT_RFCOMM: return "S1_BT_RFCOMM";
+            case STAGE_IAP2_SYNC: return "S2_IAP2_SYNC";
+            case STAGE_IAP2_IDENT: return "S3_IAP2_IDENT";
+            case STAGE_IAP2_WIFI_CRED: return "S4_IAP2_WIFI_CRED";
+            case STAGE_WIFI_ASSOC: return "S5_WIFI_ASSOC";
+            case STAGE_MDNS_DISCOVER: return "S6_MDNS_DISCOVER";
+            case STAGE_AIRPLAY_PAIR: return "S7_AIRPLAY_PAIR";
+            case STAGE_RTSP_SETUP: return "S8_RTSP_SETUP";
+            case STAGE_STREAMING: return "S9_STREAMING";
+            case STAGE_TEARDOWN: return "S10_TEARDOWN";
+            default: return "S0_IDLE";
+        }
+    }
+
+    private static void advanceStageLocked(int newStage, String trigger) {
+        int prev = fsmStage;
+        if (prev == newStage) return;
+        if (newStage != STAGE_TEARDOWN && newStage != STAGE_IDLE && prev != STAGE_TEARDOWN && newStage < prev) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long delta = (fsmStageTsMs > 0L && now >= fsmStageTsMs) ? (now - fsmStageTsMs) : 0L;
+        fsmStage = newStage;
+        fsmStageTsMs = now;
+        writeLineLocked("FSM", "SYS", "TRANSITION",
+                stageName(prev) + " -> " + stageName(newStage) + " (+" + delta + "ms) trigger=" + trigger);
+    }
+
+    private static void inferFsmLocked(String layer, String event, String detail, String iap2) {
+        if ("BT_SDP".equals(layer) && event != null && event.contains("ACCEPT")) {
+            advanceStageLocked(STAGE_BT_RFCOMM, "BT_SDP:" + event);
+        } else if ("BT_IAP2".equals(layer)) {
+            if ("RFCOMM_CLOSED".equals(event)) {
+                advanceStageLocked(STAGE_TEARDOWN, "BT_IAP2:RFCOMM_CLOSED");
+            } else if ("RFCOMM_BOUND".equals(event)) {
+                advanceStageLocked(STAGE_BT_RFCOMM, "BT_IAP2:RFCOMM_BOUND");
+            } else if (iap2 != null && !iap2.isEmpty()) {
+                if (iap2.contains("WiFiInformation")) {
+                    advanceStageLocked(STAGE_IAP2_WIFI_CRED, "BT_IAP2:WiFiInformation");
+                } else if (iap2.contains("Identification") || iap2.contains("Auth")) {
+                    advanceStageLocked(STAGE_IAP2_IDENT, "BT_IAP2:IdentOrAuth");
+                } else if (iap2.contains("iAP2_DETECT_SYNC") || iap2.contains("SYN")) {
+                    advanceStageLocked(STAGE_IAP2_SYNC, "BT_IAP2:LinkSync");
+                }
+            }
+        } else if ("WIFI_CTRL".equals(layer) && event != null &&
+                (event.contains("CONNECT") || event.contains("ASSOCIATE"))) {
+            advanceStageLocked(STAGE_WIFI_ASSOC, "WIFI_CTRL:" + event);
+        } else if ("VENC_H264".equals(layer) && event != null &&
+                (event.contains("FIRST_FRAME") || event.contains("IDR"))) {
+            advanceStageLocked(STAGE_STREAMING, "VENC_H264:" + event);
+        }
+    }
+
     private CarPlayTrace() {}
 
     static void init(Context c) {
@@ -142,6 +214,7 @@ final class CarPlayTrace {
         if (!enabled) return;
         synchronized (LOCK) {
             if (!enabled) return;
+            inferFsmLocked(layer, event, detail, "");
             writeLineLocked(layer, dir, event, detail);
         }
     }
@@ -160,6 +233,7 @@ final class CarPlayTrace {
         if (len > cap) sb.append("...(trunc)");
         synchronized (LOCK) {
             if (!enabled) return;
+            inferFsmLocked(layer, event, sb.toString(), iap2);
             writeLineLocked(layer, dir, event, sb.toString());
         }
     }
@@ -181,7 +255,8 @@ final class CarPlayTrace {
             }
             StringBuilder j = new StringBuilder(256);
             j.append("{\"ts_ms\":").append(System.currentTimeMillis())
-             .append(",\"layer\":\"").append(esc(layer))
+             .append(",\"stage\":\"").append(stageName(fsmStage))
+             .append("\",\"layer\":\"").append(esc(layer))
              .append("\",\"dir\":\"").append(esc(dir))
              .append("\",\"event\":\"").append(esc(event))
              .append("\",\"detail\":\"").append(esc(detail))

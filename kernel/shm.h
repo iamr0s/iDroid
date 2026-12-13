@@ -246,6 +246,10 @@ struct HostState {
   HidMatchSub hid_match_subs[kMaxHidMatchSubs]{};
   uint32_t carplay_interest_count{0};
   CarPlayInterestSub carplay_interest[kMaxCarPlayInterestSubs]{};
+
+  // Shared Wireless CarPlay FSM stage across all iOS daemons (0=S0_IDLE .. 10=S10_TEARDOWN).
+  std::atomic<uint32_t> carplay_fsm_stage{0};
+  std::atomic<int64_t> carplay_fsm_ts_ms{0};
 };
 
 HostState* host_state();

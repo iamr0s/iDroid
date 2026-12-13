@@ -38,13 +38,30 @@ void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void vlogf(const char* fmt, va_list ap);
 [[noreturn]] void fatal(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
-// CarPlay protocol & native-call JSONL tracer (controlled by <home>/carplay-trace.enabled).
+// CarPlay protocol, state-machine & native-call JSONL tracer (controlled by <home>/carplay-trace.enabled).
+enum CarPlayStage : uint32_t {
+  kCpIdle = 0,
+  kCpBtRfcomm = 1,
+  kCpIap2Sync = 2,
+  kCpIap2Ident = 3,
+  kCpIap2WifiCred = 4,
+  kCpWifiAssoc = 5,
+  kCpMdnsDiscover = 6,
+  kCpAirPlayPair = 7,
+  kCpRtspSetup = 8,
+  kCpStreaming = 9,
+  kCpTeardown = 10,
+};
+
 bool carplay_trace_enabled();
 bool is_carplay_proc(const char* exe);
+const char* carplay_stage_name(uint32_t stage);
+void carplay_fsm_advance(uint32_t new_stage, const char* proc, const char* trigger);
 void carplay_tracef(const char* layer, const char* fn, const char* proc, const char* fmt, ...)
     __attribute__((format(printf, 4, 5)));
 void carplay_trace_payload(const char* layer, const char* fn, const char* proc, const char* peer,
                            const void* buf, size_t len);
+void carplay_trace_xpc(const char* proc, uint32_t msg_id, int32_t dest_pid, const void* buf, size_t len);
 
 }  // namespace idroid
 

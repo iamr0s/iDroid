@@ -2430,6 +2430,7 @@ void carplay_handle_report_locked(int slot_idx, shm::HostState::CarPlayHidSlot& 
   if (carplay_trace_enabled()) {
     char peer[32];
     snprintf(peer, sizeof(peer), "hid_slot_%d", slot_idx);
+    carplay_fsm_advance(kCpStreaming, g_exe_path, "CARPLAY_HID:handleReport");
     carplay_trace_payload("CARPLAY_HID", "IOHIDUserDevice.handleReport", g_exe_path, peer, report, len);
   }
   int node_idx = g_carplay_hid_nodes[slot_idx];

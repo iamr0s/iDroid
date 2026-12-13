@@ -146,13 +146,36 @@ int guest_env(const char* gpath, const char** out) {
         out[n++] = g_guest_env[i];
       }
     }
-  if (!has_dyld_insert && gpath &&
-      (strcmp(gpath, "/usr/libexec/airplayd") == 0 ||
-       strcmp(gpath, "/usr/libexec/videocodecd") == 0 ||
-       strcmp(gpath, "/usr/libexec/idroid-vt-selftest") == 0)) {
+  if (gpath && is_carplay_proc(gpath) && carplay_trace_enabled()) {
+    carplay_tracef("PROC", "exec", gpath, "spawned CarPlay-related daemon");
+  }
+  if (!has_dyld_insert && gpath) {
+    bool need_vt = (strcmp(gpath, "/usr/libexec/airplayd") == 0 ||
+                    strcmp(gpath, "/usr/libexec/videocodecd") == 0 ||
+                    strcmp(gpath, "/usr/libexec/idroid-vt-selftest") == 0);
+    const char* base = strrchr(gpath, '/');
+    base = base ? base + 1 : gpath;
+    bool need_cptrace = carplay_trace_enabled() &&
+                        (strcmp(base, "airplayd") == 0 ||
+                         strcmp(base, "AirPlayXPCHelper") == 0 ||
+                         strcmp(base, "carkitd") == 0 ||
+                         strcmp(base, "iap2d") == 0 ||
+                         strcmp(base, "IAPTransportd") == 0 ||
+                         strcmp(base, "CarPlay") == 0);
     char vt_host[path::kMax];
-    if (path::resolve("/usr/libexec/idroid-vt.dylib", true, vt_host) == 0 && access(vt_host, R_OK) == 0) {
+    char cp_host[path::kMax];
+    bool has_vt = need_vt &&
+                  path::resolve("/usr/libexec/idroid-vt.dylib", true, vt_host) == 0 &&
+                  access(vt_host, R_OK) == 0;
+    bool has_cp = need_cptrace &&
+                  path::resolve("/usr/libexec/idroid-cptrace.dylib", true, cp_host) == 0 &&
+                  access(cp_host, R_OK) == 0;
+    if (has_vt && has_cp) {
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-vt.dylib:/usr/libexec/idroid-cptrace.dylib";
+    } else if (has_vt) {
       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-vt.dylib";
+    } else if (has_cp) {
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-cptrace.dylib";
     }
   }
   if (g_panel_env) out[n++] = g_panel_env;

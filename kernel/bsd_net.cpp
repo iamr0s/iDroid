@@ -2676,6 +2676,7 @@ bool wifi_ioctl(int fd, uint32_t req, uint64_t arg, Sys* out) {
                 ssid.assign(reinterpret_cast<const char*>(p + 0x14), slen);
                 while (!ssid.empty() && ssid.back() == '\0') ssid.pop_back();
                 if (carplay_trace_enabled()) {
+                  carplay_fsm_advance(kCpWifiAssoc, idroid::g_exe_path, "IO80211:ASSOCIATE");
                   carplay_tracef("WIFI_80211", "APPLE80211_IOC_ASSOCIATE", idroid::g_exe_path,
                                  "ssid=%s auth_upper=0x%x slen=%u", ssid.c_str(), auth_upper, slen);
                 }

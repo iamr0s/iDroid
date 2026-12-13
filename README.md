@@ -24,15 +24,17 @@
     ```sh
     adb shell am broadcast -a dev.idroid.panel.ACTION_SET_CARPLAY_TRACE --ez enabled true --ez clear true
     ```
-- **记录内容**：
+- **记录内容**（每条日志均带有统一的 CarPlay 状态机阶段 `"stage"`：`S0_IDLE` → `S1_BT_RFCOMM` → `S2_IAP2_SYNC` → `S3_IAP2_IDENT` → `S4_IAP2_WIFI_CRED` → `S5_WIFI_ASSOC` → `S6_MDNS_DISCOVER` → `S7_AIRPLAY_PAIR` → `S8_RTSP_SETUP` → `S9_STREAMING` → `S10_TEARDOWN`，每次阶段跃迁自动输出带耗时与触发条件的 `FSM / TRANSITION` 记录）：
   - **宿主层（`carplay-trace-host.jsonl`）**：
     - `BT_SDP` / `BT_CTRL` / `BT_GATT`：RFCOMM 入站监听、蓝牙控制指令与 BLE GATT 读写/通知；
     - `BT_IAP2`：RFCOMM 原始收发帧，内置 **iAP2 Link (`FF 5A`) + Control Session (`40 40`) 解析器**，自动标注 CarPlay/iAP2 消息 ID（如 `StartIdentification`、`BluetoothComponentInfo`、`RequestAppLaunch`、`StartWiFiInformationSharing` 等）并附带原始 Hex；
     - `WIFI_STATE` / `WIFI_CTRL`：Wi-Fi 状态流转与控制 RPC（自动对 PSK 密码字段脱敏）；
     - `VENC_H264`：硬件编码器首帧 SPS/PPS、IDR 关键帧及周期帧率统计。
-  - **内核/原生层（`carplay-trace-kernel.jsonl`）**：
+  - **内核与用户态控制面（`carplay-trace-kernel.jsonl`）**：
+    - `PROC` / `XPC_IPC`：CarPlay 守护进程拉起记录，以及 `ikernel` 内核态 `mach_msg` 跨进程 XPC/Mach 消息键提取；
+    - `XPC` / `NOTIFY` / `OS_LOG`（由轻量级 `guest/cptrace/idroid-cptrace.dylib` 注入 `airplayd`、`AirPlayXPCHelper`、`carkitd`、`iap2d`、`IAPTransportd`、`CarPlay` 捕获）：明文 XPC 字典（`xpc_connection_send_message` / `xpc_connection_send_message_with_reply_sync`，敏感凭据自动脱敏）、`notify_post` Darwin 通知以及苹果原生 `_os_log_impl` / `_os_log_error_impl` 状态机诊断日志；
     - `WIFI_80211`：`SIOCSA80211` / `APPLE80211_IOC_ASSOCIATE` 等 802.11 原生 ioctl 调用；
-    - `WIFI_NET`：CarPlay 相关守护进程（`CarPlay`、`AirPlayXPCHelper`、`IAPTransportd`、`accessoryd`、`BTServer`、`wifid`、`mDNSResponder` 等）的 `connectx`/`bind`/`connect`/`sendto`/`recvfrom` 控制面报文（自动识别 RTSP/HTTP/AirPlay 文本头与二进制控制包，跳过高频 RTP 视频媒体流）；
+    - `WIFI_NET`：CarPlay 守护进程的 `connectx`/`bind`/`connect`/`sendto`/`recvfrom` 控制面报文（自动解析 RTSP/HTTP/AirPlay 文本头、**Binary Plist (`bplist00`) 控制体键名** 与 mDNS `_airplay._tcp` / `_carplay` 发现包，跳过高频 RTP 视频媒体流）；
     - `IOKIT` / `CARPLAY_HID`：CarPlay 进程触发的 `IOServiceOpen`、`IOConnectCallMethod`、`IOConnectCallAsyncMethod` 与 `IOHIDUserDevice.handleReport` 原生调用。
 - **导出方式**：在设置页点击 **Export CarPlay Trace** 一键打包导出 ZIP 分享（常规日志分享也会自动附带这两份 JSONL 文件）。
 
