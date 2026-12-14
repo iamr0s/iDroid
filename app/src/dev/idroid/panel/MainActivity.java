@@ -128,6 +128,7 @@ public final class MainActivity extends Activity {
         if (!Device.current(this).ios()) {
             WifiLink.stop();
             HostBluetooth.stop();
+            HostVideoEncoder.getInstance().stop();
         }
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             startActivity(new android.content.Intent(this, SetupActivity.class));
@@ -139,6 +140,8 @@ public final class MainActivity extends Activity {
         if (Device.current(this).ios()) {
             WifiLink.start(this);
             HostBluetooth.start(this);
+            HostVideoEncoder.getInstance().start();
+            AudioLink.ensureNativeStarted(this);
         }
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
@@ -673,6 +676,7 @@ public final class MainActivity extends Activity {
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
         final AudioLink startSound = new AudioLink();
         sound = startSound;
+        if (!mac && !watch) AudioLink.onForeground(this);
         syncMacDisplay();
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells

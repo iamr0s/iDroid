@@ -483,6 +483,17 @@ std::atomic<bool> g_loaded{false};
 Lock g_load_lock;
 bool g_has_bt_mac = false;
 uint8_t g_bt_mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x02};
+int g_carplay_hid_nodes[shm::CarPlayHidState::kMaxCarPlayHidSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
+
+inline int carplay_hid_slot(int n) {
+  if (n < 0) return -1;
+  for (uint32_t k = 0; k < shm::CarPlayHidState::kMaxCarPlayHidSlots; ++k) {
+    if (g_carplay_hid_nodes[k] == n) return static_cast<int>(k);
+  }
+  return -1;
+}
+
+inline bool is_carplay_hid_node(int n) { return carplay_hid_slot(n) >= 0; }
 
 int add_node(const Value& v, int parent) {
   int idx = static_cast<int>(g_nodes.size());
@@ -532,10 +543,96 @@ void add_virtual_services() {
     g_nodes.push_back(std::move(n));
   };
 
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  auto flag = [](bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    return v;
+  };
+  auto num = [](uint64_t x) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = x;
+    v.bits = 64;
+    return v;
+  };
+
   Node hid;
   hid.name = hid.cls = "IOHIDResource";
   hid.chain = {"IOHIDResource", "IOService", "IORegistryEntry", "OSObject"};
+  hid.props.dict = {{"IOClass", str("IOHIDResource")},
+                    {"IOProviderClass", str("IOResources")},
+                    {"IOMatchCategory", str("IOHIDResource")},
+                    {"IOUserClientClass", str("IOHIDResourceDeviceUserClient")}};
   publish(std::move(hid));
+
+  if (!identity::mac()) {
+    auto add_carplay_hid = [&](const char* name, const char* product, uint32_t page, uint32_t usage, bool display_int) {
+      Node n;
+      n.name = name;
+      n.cls = "IOHIDEventDriver";
+      n.chain = {"IOHIDEventDriver", "IOHIDEventService", "IOService", "IORegistryEntry", "OSObject"};
+      n.id = ++top;
+      n.planes = 1;
+      Value pair;
+      pair.t = Value::kDict;
+      pair.dict = {{"DeviceUsagePage", num(page)}, {"DeviceUsage", num(usage)}};
+      Value pairs;
+      pairs.t = Value::kArray;
+      pairs.arr.push_back(std::move(pair));
+      n.props.t = Value::kDict;
+      n.props.dict = {
+          {"IOClass", str("IOHIDEventDriver")},
+          {"IOProviderClass", str("IOHIDInterface")},
+          {"IOUserClientClass", str("IOHIDEventServiceUserClient")},
+          {"HIDServiceSupport", flag(true)},
+          {"Built-In", flag(false)},
+          {"DisplayIntegrated", flag(display_int)},
+          {"Transport", str("AirPlay")},
+          {"Product", str(product)},
+          {"Manufacturer", str("Apple Inc.")},
+          {"VendorID", num(0x05AC)},
+          {"ProductID", num(0)},
+          {"LocationID", num(0)},
+          {"PrimaryUsagePage", num(page)},
+          {"PrimaryUsage", num(usage)},
+          {"DeviceUsagePairs", std::move(pairs)},
+          {"ReportInterval", num(16666)},
+      };
+      n.parent = platform;
+      int idx = static_cast<int>(g_nodes.size());
+      g_nodes[platform].children.push_back(idx);
+      g_nodes.push_back(std::move(n));
+      return idx;
+    };
+    static constexpr struct {
+      const char* name;
+      const char* prod;
+      uint32_t page;
+      uint32_t usage;
+      bool disp_int;
+    } kCarPlaySlots[shm::CarPlayHidState::kMaxCarPlayHidSlots] = {
+        {"carplay-hid-0", "CarPlay Touchscreen", 0x0D, 0x04, true},
+        {"carplay-hid-1", "CarPlay Media", 0x0C, 0x01, false},
+        {"carplay-hid-2", "CarPlay Knob", 0x01, 0x08, false},
+        {"carplay-hid-3", "CarPlay Telephony", 0x0B, 0x01, false},
+        {"carplay-hid-4", "CarPlay Keypad", 0x01, 0x06, false},
+        {"carplay-hid-5", "CarPlay Touchpad", 0x0D, 0x22, true},
+        {"carplay-hid-6", "CarPlay Controls", 0x0C, 0x01, false},
+        {"carplay-hid-7", "CarPlay DPad", 0x01, 0x05, false},
+    };
+    for (uint32_t k = 0; k < shm::CarPlayHidState::kMaxCarPlayHidSlots; ++k) {
+      g_carplay_hid_nodes[k] = add_carplay_hid(kCarPlaySlots[k].name, kCarPlaySlots[k].prod,
+                                               kCarPlaySlots[k].page, kCarPlaySlots[k].usage,
+                                               kCarPlaySlots[k].disp_int);
+    }
+  }
 
   if (identity::mac()) {
     Node disk;
@@ -546,12 +643,6 @@ void add_virtual_services() {
 
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
   if (!gpu::present()) return;
-  auto str = [](const char* s) {
-    Value v;
-    v.t = Value::kString;
-    v.s = s;
-    return v;
-  };
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -1066,7 +1157,113 @@ void read_battery(Value& props) {
   if (r.cycles >= 0) set(data, "CycleCount", r.cycles);
 }
 
+bool parse_matching(const std::string& s, Value* m);
+
+Value carplay_hid_props(int node) {
+  Value d = g_nodes[node].props;
+  int slot = carplay_hid_slot(node);
+  auto* hs = shm::carplay_hid_state();
+  if (slot < 0 || !hs) return d;
+
+  char uuid[64]{}, prod[64]{};
+  uint16_t ppage = 0, pusage = 0;
+  bool disp_int = false;
+  uint8_t npairs = 0;
+  shm::CarPlayHidState::HidUsagePair pairs_snap[shm::CarPlayHidState::kMaxHidUsagePairs]{};
+  std::string raw_ser;
+  {
+    shm::Hold h(hs->carplay_hid_lock);
+    const auto& s = hs->carplay_hid[slot];
+    memcpy(uuid, s.display_uuid, sizeof uuid);
+    if (!uuid[0]) {
+      for (uint32_t k = 0; k < shm::CarPlayHidState::kMaxCarPlayHidSlots; ++k) {
+        if (hs->carplay_hid[k].active.load(std::memory_order_relaxed) != 0 &&
+            hs->carplay_hid[k].display_uuid[0]) {
+          memcpy(uuid, hs->carplay_hid[k].display_uuid, sizeof uuid);
+          break;
+        }
+      }
+    }
+    memcpy(prod, s.product, sizeof prod);
+    ppage = s.primary_page;
+    pusage = s.primary_usage;
+    disp_int = s.display_integrated;
+    npairs = s.usage_pair_count;
+    if (npairs > shm::CarPlayHidState::kMaxHidUsagePairs) npairs = shm::CarPlayHidState::kMaxHidUsagePairs;
+    memcpy(pairs_snap, s.usage_pairs, npairs * sizeof(pairs_snap[0]));
+    if (s.raw_props_len > 0 && s.raw_props_len <= shm::CarPlayHidState::kMaxHidRawProps) {
+      raw_ser.assign(reinterpret_cast<const char*>(s.raw_props), s.raw_props_len);
+    }
+  }
+
+  auto make_str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  auto make_bool = [](bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    return v;
+  };
+
+  set_prop(d, "DisplayIntegrated", make_bool(disp_int));
+  if (prod[0]) set_prop(d, "Product", make_str(prod));
+
+  if (!raw_ser.empty()) {
+    Value user_props;
+    if (parse_matching(raw_ser, &user_props) && user_props.t == Value::kDict) {
+      for (auto& kv : user_props.dict) {
+        if (kv.first == "IOClass" || kv.first == "IOProviderClass" || kv.first == "IOUserClientClass")
+          continue;
+        set_prop(d, kv.first.c_str(), std::move(kv.second));
+      }
+    }
+  }
+
+  set_prop(d, "HIDServiceSupport", make_bool(true));
+  set_prop(d, "Built-In", make_bool(false));
+
+  if (ppage) {
+    set_prop(d, "PrimaryUsagePage", make_num(ppage));
+    set_prop(d, "PrimaryUsage", make_num(pusage));
+  }
+  if (npairs > 0) {
+    Value pairs;
+    pairs.t = Value::kArray;
+    for (uint8_t i = 0; i < npairs; ++i) {
+      Value pair;
+      pair.t = Value::kDict;
+      pair.dict = {
+          {"DeviceUsagePage", make_num(pairs_snap[i].page)},
+          {"DeviceUsage", make_num(pairs_snap[i].usage)},
+      };
+      pairs.arr.push_back(std::move(pair));
+    }
+    set_prop(d, "DeviceUsagePairs", std::move(pairs));
+  } else if (ppage) {
+    Value pair;
+    pair.t = Value::kDict;
+    pair.dict = {{"DeviceUsagePage", make_num(ppage)}, {"DeviceUsage", make_num(pusage)}};
+    Value pairs;
+    pairs.t = Value::kArray;
+    pairs.arr.push_back(std::move(pair));
+    set_prop(d, "DeviceUsagePairs", std::move(pairs));
+  }
+  if (uuid[0]) {
+    set_prop(d, "DisplayUUID", make_str(uuid));
+    set_prop(d, "displayUUID", make_str(uuid));
+  }
+  return d;
+}
+
 const Value& node_properties(int node, Value& snapshot) {
+  if (is_carplay_hid_node(node)) {
+    snapshot = carplay_hid_props(node);
+    return snapshot;
+  }
   const Value& props = g_nodes[node].props;
   if (g_nodes[node].cls == "IOBlockStorageDriver") {
     auto& io = proc::transfers();
@@ -1180,7 +1377,7 @@ std::string path_of(int i, const std::string& plane) {
   return r;
 }
 
-bool matches(int i, const Value& m);
+bool matches(int i, const Value& m, bool ignore_carplay_active = false);
 
 bool prop_match(const Value& props, const Value& want) {
   for (const auto& kv : want.dict) {
@@ -1190,8 +1387,14 @@ bool prop_match(const Value& props, const Value& want) {
   return true;
 }
 
-bool matches(int i, const Value& m) {
+bool matches(int i, const Value& m, bool ignore_carplay_active) {
+  if (i < 0 || static_cast<size_t>(i) >= g_nodes.size()) return false;
   const Node& n = g_nodes[i];
+  if (!ignore_carplay_active && is_carplay_hid_node(i)) {
+    int slot = carplay_hid_slot(i);
+    auto* hs = shm::carplay_hid_state();
+    if (!hs || hs->carplay_hid[slot].active.load(std::memory_order_acquire) == 0) return false;
+  }
   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
   if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
   if (const Value* v = m.get("IOProviderClass"))
@@ -1261,12 +1464,14 @@ std::vector<int> match_all(const Value& m) {
 struct Iterator {
   std::vector<int> items;
   std::atomic<size_t> pos{0};
+  int hid_sub_idx = -1;
 };
 ObjectList<Iterator> g_iters;
 struct Connection {
   int node;
   uint32_t type;
   bool home_button = false;
+  int user_hid_slot = -1;
   uint64_t report_queue = 0;
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
 };
@@ -1320,6 +1525,8 @@ class Reader {
     p_ += n * 8ull;
     return v;
   }
+
+  size_t remaining() const { return static_cast<size_t>(end_ - p_); }
 
   bool interest(std::string& type, uint64_t (&refs)[8], bool wide) {
     if (end_ - p_ < 8) return false;
@@ -1727,7 +1934,7 @@ HidService* hid_service(int node) {
 
 HidService* hid_service_for(uint32_t page, uint32_t usage) {
   for (auto& h : g_hid)
-    if (h.usage_page == page && h.usage == usage) return &h;
+    if (!is_carplay_hid_node(h.node) && h.usage_page == page && h.usage == usage) return &h;
   return nullptr;
 }
 
@@ -2462,29 +2669,1179 @@ void* deliver_buttons(void*) {
   }
 }
 
+// ---- Cross-process CarPlay IOHIDResource / IOHIDUserDevice bridge ----------------------------
+
+int open_carplay_hid_shm_fd(int slot) {
+  mkdir(path::shm_dir(), 0777);
+  char f[path::kMax + 64];
+  snprintf(f, sizeof f, "%s/hid-cp-%d", path::shm_dir(), slot);
+  int fd = open(f, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0) return -1;
+  struct stat st{};
+  if (fstat(fd, &st) != 0 || static_cast<uint64_t>(st.st_size) < kHidQueueBytes) {
+    if (ftruncate(fd, kHidQueueBytes) != 0) {
+      close(fd);
+      return -1;
+    }
+  }
+  return fd;
+}
+
+uint32_t* carplay_hid_writer_queue(int slot) {
+  if (slot < 0 || slot >= static_cast<int>(shm::CarPlayHidState::kMaxCarPlayHidSlots)) return nullptr;
+  static std::mutex map_lock;
+  static uint32_t* mapped[shm::CarPlayHidState::kMaxCarPlayHidSlots] = {};
+  static int32_t mapped_pid = 0;
+  std::lock_guard<std::mutex> hold(map_lock);
+  int32_t pid = getpid();
+  if (mapped_pid != pid) {
+    memset(mapped, 0, sizeof mapped);
+    mapped_pid = pid;
+  }
+  if (mapped[slot]) return mapped[slot];
+  int fd = open_carplay_hid_shm_fd(slot);
+  if (fd < 0) return nullptr;
+  void* p = mmap(nullptr, kHidQueueBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if (p == MAP_FAILED) return nullptr;
+  mapped[slot] = static_cast<uint32_t*>(p);
+  if (__atomic_load_n(&mapped[slot][0], __ATOMIC_ACQUIRE) == 0)
+    __atomic_store_n(&mapped[slot][0], kHidQueueSize, __ATOMIC_RELEASE);
+  return mapped[slot];
+}
+
+// Enqueues into the shared IODataQueue mapped by backboardd. Caller holds hs->carplay_hid_lock.
+void carplay_hid_enqueue_locked(int slot, uint64_t notify_port_key, const void* data, uint32_t size) {
+  uint32_t* q = carplay_hid_writer_queue(slot);
+  if (!q) return;
+  if (__atomic_load_n(&q[0], __ATOMIC_ACQUIRE) != kHidQueueSize)
+    __atomic_store_n(&q[0], kHidQueueSize, __ATOMIC_RELEASE);
+  uint32_t head = __atomic_load_n(&q[1], __ATOMIC_ACQUIRE);
+  uint32_t tail = __atomic_load_n(&q[2], __ATOMIC_ACQUIRE);
+  if (head >= kHidQueueSize) head = 0;
+  if (tail >= kHidQueueSize) tail = 0;
+  uint8_t* entries = reinterpret_cast<uint8_t*>(q + 3);
+  uint32_t entry = size + 4, new_tail;
+  if (tail >= head) {
+    if (tail + entry <= kHidQueueSize) {
+      memcpy(entries + tail, &size, 4);
+      memcpy(entries + tail + 4, data, size);
+      new_tail = tail + entry;
+    } else if (head > entry) {
+      memcpy(entries, &size, 4);
+      if (kHidQueueSize - tail >= 4) memcpy(entries + tail, &size, 4);
+      memcpy(entries + 4, data, size);
+      new_tail = entry;
+    } else {
+      return;
+    }
+  } else if (head - tail > entry) {
+    memcpy(entries + tail, &size, 4);
+    memcpy(entries + tail + 4, data, size);
+    new_tail = tail + entry;
+  } else {
+    return;
+  }
+  __atomic_store_n(&q[2], new_tail, __ATOMIC_RELEASE);
+  if (notify_port_key) {
+    uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, 0, 0, 0, 0};
+    ipc::kernel_send_port_key(notify_port_key, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+  }
+}
+
+uint32_t extract_bits_u32(const uint8_t* buf, size_t len, uint32_t bit_off, uint32_t bit_size) {
+  if (!bit_size || bit_size > 32) return 0;
+  uint32_t val = 0;
+  for (uint32_t b = 0; b < bit_size; ++b) {
+    uint32_t pos = bit_off + b;
+    size_t byte_idx = pos >> 3;
+    if (byte_idx >= len) break;
+    if ((buf[byte_idx] >> (pos & 7)) & 1u) val |= (1u << b);
+  }
+  return val;
+}
+
+int32_t extract_bits_s32(const uint8_t* buf, size_t len, uint32_t bit_off, uint32_t bit_size, bool is_signed) {
+  uint32_t u = extract_bits_u32(buf, len, bit_off, bit_size);
+  if (!is_signed || bit_size == 0 || bit_size >= 32) return static_cast<int32_t>(u);
+  uint32_t sign_bit = 1u << (bit_size - 1);
+  if (u & sign_bit) u |= (~0u << bit_size);
+  return static_cast<int32_t>(u);
+}
+
+inline bool read_hid_bit_field_u32(const uint8_t* report, size_t len,
+                                   const shm::CarPlayHidState::HidBitField& f, uint32_t* out) {
+  if (!f.valid || !f.bit_size || (static_cast<size_t>(f.bit_off + f.bit_size + 7) >> 3) > len)
+    return false;
+  *out = extract_bits_u32(report, len, f.bit_off, f.bit_size);
+  return true;
+}
+
+inline bool read_hid_bit_field_norm(const uint8_t* report, size_t len,
+                                    const shm::CarPlayHidState::HidBitField& f, float* out) {
+  if (!f.valid || !f.bit_size || (static_cast<size_t>(f.bit_off + f.bit_size + 7) >> 3) > len)
+    return false;
+  int32_t raw = extract_bits_s32(report, len, f.bit_off, f.bit_size, f.is_signed);
+  int64_t span = static_cast<int64_t>(f.logical_max) - static_cast<int64_t>(f.logical_min);
+  if (span <= 0) span = (f.bit_size < 31) ? ((1LL << f.bit_size) - 1) : 1;
+  float v = static_cast<float>(static_cast<int64_t>(raw) - static_cast<int64_t>(f.logical_min)) /
+            static_cast<float>(span);
+  if (v < 0.0f) v = 0.0f;
+  if (v > 1.0f) v = 1.0f;
+  *out = v;
+  return true;
+}
+
+bool parse_iohid_report_descriptor(const uint8_t* desc, size_t len,
+                                   shm::CarPlayHidState::CarPlayHidSlot* cfg) {
+  struct GlobalState {
+    uint16_t usage_page = 0;
+    int32_t logical_min = 0;
+    int32_t logical_max = 0;
+    uint32_t report_size = 0;
+    uint32_t report_count = 0;
+    uint8_t report_id = 0;
+  };
+  struct CollEntry {
+    uint8_t type = 0;
+    uint16_t page = 0;
+    uint16_t usage = 0;
+    bool is_transducer = false;
+  };
+
+  cfg->primary_page = 0;
+  cfg->primary_usage = 0;
+  cfg->uses_report_ids = false;
+  cfg->has_digitizer = false;
+  cfg->display_integrated = false;
+  cfg->usage_pair_count = 0;
+  memset(cfg->usage_pairs, 0, sizeof cfg->usage_pairs);
+  cfg->transducer_count = 0;
+  cfg->contact_count = {};
+  for (auto& tr : cfg->transducers) tr = {};
+  for (auto& ts : cfg->transducer_state) ts = {};
+  cfg->element_count = 0;
+  for (auto& el : cfg->elements) el = {};
+  cfg->button_mask = 0;
+
+  GlobalState gs{};
+  std::vector<GlobalState> gstack;
+  std::vector<uint32_t> usages;
+  bool has_usage_min = false, has_usage_max = false;
+  uint32_t usage_min = 0, usage_max = 0;
+  auto clear_local = [&]() {
+    usages.clear();
+    has_usage_min = has_usage_max = false;
+    usage_min = usage_max = 0;
+  };
+
+  std::vector<CollEntry> coll_stack;
+  uint32_t bit_off_by_id[256]{};
+  for (uint32_t rid = 1; rid < 256; ++rid) bit_off_by_id[rid] = 8;
+
+  uint32_t cur_tr = 0;
+  int transducer_depth = 0;
+
+  auto in_digitizer_app = [&]() -> bool {
+    for (const auto& c : coll_stack) {
+      if (c.page == 0x0D &&
+          (c.usage == 0x01 || c.usage == 0x02 || c.usage == 0x03 ||
+           c.usage == 0x04 || c.usage == 0x05 || c.usage == 0x20 || c.usage == 0x22)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto cur_transducer_type = [&]() -> uint8_t {
+    for (auto it = coll_stack.rbegin(); it != coll_stack.rend(); ++it) {
+      if (it->page == 0x0D) {
+        if (it->usage == 0x20 || it->usage == 0x02) return 1;
+        if (it->usage == 0x22) return 2;
+      }
+    }
+    return 2;
+  };
+
+  auto transducer_has_fields = [&](uint32_t idx) -> bool {
+    if (idx >= shm::CarPlayHidState::kMaxHidTransducers) return false;
+    const auto& tr = cfg->transducers[idx];
+    return tr.touch.valid || tr.in_range.valid || tr.x.valid || tr.y.valid;
+  };
+
+  for (size_t p = 0; p < len;) {
+    uint8_t b = desc[p++];
+    if (b == 0xFE) {
+      if (p + 2 > len) break;
+      uint8_t dsz = desc[p];
+      p += 2 + dsz;
+      continue;
+    }
+    uint32_t sz = (b & 3u) == 3u ? 4u : (b & 3u);
+    if (p + sz > len) break;
+    uint32_t uval = 0;
+    for (uint32_t k = 0; k < sz; ++k) uval |= static_cast<uint32_t>(desc[p + k]) << (8 * k);
+    int32_t sval = static_cast<int32_t>(uval);
+    if (sz == 1 && (uval & 0x80u)) sval = static_cast<int32_t>(uval | 0xFFFFFF00u);
+    else if (sz == 2 && (uval & 0x8000u)) sval = static_cast<int32_t>(uval | 0xFFFF0000u);
+    p += sz;
+
+    uint8_t btype = (b >> 2) & 3u, btag = (b >> 4) & 0xFu;
+    if (btype == 1) {
+      switch (btag) {
+        case 0: gs.usage_page = static_cast<uint16_t>(uval); break;
+        case 1: gs.logical_min = sval; break;
+        case 2:
+          gs.logical_max = (gs.logical_min < 0) ? sval : (sval >= gs.logical_min ? sval : static_cast<int32_t>(uval));
+          break;
+        case 7: gs.report_size = uval; break;
+        case 8:
+          gs.report_id = static_cast<uint8_t>(uval);
+          if (gs.report_id != 0) cfg->uses_report_ids = true;
+          break;
+        case 9: gs.report_count = uval; break;
+        case 10: gstack.push_back(gs); break;
+        case 11:
+          if (!gstack.empty()) {
+            gs = gstack.back();
+            gstack.pop_back();
+          }
+          break;
+        default: break;
+      }
+    } else if (btype == 2) {
+      uint32_t full_u = (sz == 4) ? uval : ((static_cast<uint32_t>(gs.usage_page) << 16) | uval);
+      if (btag == 0) usages.push_back(full_u);
+      else if (btag == 1) { has_usage_min = true; usage_min = full_u; }
+      else if (btag == 2) { has_usage_max = true; usage_max = full_u; }
+    } else if (btype == 0) {
+      if (btag == 10) {
+        uint32_t cu = !usages.empty() ? usages[0]
+                                      : (has_usage_min ? usage_min : (static_cast<uint32_t>(gs.usage_page) << 16));
+        uint16_t cpage = static_cast<uint16_t>(cu >> 16);
+        uint16_t cusage = static_cast<uint16_t>(cu & 0xFFFF);
+        uint8_t ctype = static_cast<uint8_t>(uval & 0xFF);
+        const bool is_top_app = (coll_stack.empty() || ctype == 0x01);
+        if (is_top_app && cpage != 0) {
+          if (!cfg->primary_page) {
+            cfg->primary_page = cpage;
+            cfg->primary_usage = cusage;
+          }
+          bool dup = false;
+          for (uint8_t i = 0; i < cfg->usage_pair_count; ++i) {
+            if (cfg->usage_pairs[i].page == cpage && cfg->usage_pairs[i].usage == cusage) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup && cfg->usage_pair_count < shm::CarPlayHidState::kMaxHidUsagePairs) {
+            cfg->usage_pairs[cfg->usage_pair_count++] = {cpage, cusage};
+          }
+          if (cpage == 0x0D && cusage == 0x04) {
+            cfg->display_integrated = true;
+          }
+        }
+        const bool is_tr = (cpage == 0x0D && (cusage == 0x22 || cusage == 0x20 || cusage == 0x21 ||
+                                              (!coll_stack.empty() && cusage == 0x33)));
+        if (is_tr) ++transducer_depth;
+        coll_stack.push_back({ctype, cpage, cusage, is_tr});
+      } else if (btag == 12) {
+        if (!coll_stack.empty()) {
+          CollEntry ce = coll_stack.back();
+          coll_stack.pop_back();
+          if (ce.is_transducer && transducer_depth > 0) {
+            --transducer_depth;
+            if (transducer_depth == 0 && cur_tr < shm::CarPlayHidState::kMaxHidTransducers &&
+                transducer_has_fields(cur_tr)) {
+              ++cur_tr;
+              if (cur_tr > cfg->transducer_count) {
+                cfg->transducer_count = static_cast<uint8_t>(cur_tr);
+              }
+            }
+          }
+        }
+      } else if (btag == 8) {
+        const bool is_const = (uval & 0x01u) != 0;
+        const bool is_var = (uval & 0x02u) != 0;
+        const bool is_rel = (uval & 0x04u) != 0;
+        const bool has_null = (uval & 0x40u) != 0;
+        uint32_t& bit_off = bit_off_by_id[gs.report_id];
+
+        if (!is_const && gs.report_size > 0 && gs.report_count > 0) {
+          const bool dig_ctx = in_digitizer_app();
+          if (!is_var) {
+            uint32_t base_u = has_usage_min ? usage_min
+                                            : (!usages.empty() ? usages[0]
+                                                               : (static_cast<uint32_t>(gs.usage_page) << 16));
+            uint16_t umax = has_usage_max ? static_cast<uint16_t>(usage_max & 0xFFFF)
+                                          : static_cast<uint16_t>((base_u & 0xFFFF) +
+                                                                  (gs.logical_max > gs.logical_min
+                                                                       ? (gs.logical_max - gs.logical_min)
+                                                                       : 255));
+            for (uint32_t i = 0; i < gs.report_count && cfg->element_count < shm::CarPlayHidState::kMaxHidElements; ++i) {
+              auto& el = cfg->elements[cfg->element_count++];
+              el.report_id = gs.report_id;
+              el.flags = shm::CarPlayHidState::kHidElemArray |
+                         (is_rel ? shm::CarPlayHidState::kHidElemRelative : 0) |
+                         (gs.logical_min < 0 ? shm::CarPlayHidState::kHidElemSigned : 0) |
+                         (has_null ? shm::CarPlayHidState::kHidElemNullState : 0);
+              el.bit_off = static_cast<uint16_t>(bit_off + i * gs.report_size);
+              el.bit_size = static_cast<uint16_t>(gs.report_size);
+              el.usage_page = static_cast<uint16_t>(base_u >> 16);
+              el.usage = static_cast<uint16_t>(base_u & 0xFFFF);
+              el.usage_max = umax;
+              el.logical_min = gs.logical_min;
+              el.logical_max = gs.logical_max;
+            }
+          } else {
+            for (uint32_t i = 0; i < gs.report_count; ++i) {
+              uint32_t u = 0;
+              if (!usages.empty()) {
+                u = (i < usages.size()) ? usages[i] : usages.back();
+              } else if (has_usage_min) {
+                u = usage_min + i;
+                if (has_usage_max && u > usage_max) u = usage_max;
+              }
+              uint16_t up = static_cast<uint16_t>(u >> 16);
+              uint16_t uid = static_cast<uint16_t>(u & 0xFFFF);
+              if (!up && !uid) continue;
+
+              uint16_t fbit = static_cast<uint16_t>(bit_off + i * gs.report_size);
+              uint16_t fsz = static_cast<uint16_t>(gs.report_size);
+
+              auto make_bf = [&]() -> shm::CarPlayHidState::HidBitField {
+                shm::CarPlayHidState::HidBitField bf{};
+                bf.report_id = gs.report_id;
+                bf.valid = true;
+                bf.is_signed = (gs.logical_min < 0);
+                bf.is_relative = is_rel;
+                bf.bit_off = fbit;
+                bf.bit_size = fsz;
+                bf.logical_min = gs.logical_min;
+                bf.logical_max = gs.logical_max;
+                return bf;
+              };
+
+              const bool is_dig_contact_cnt = (up == 0x0D && uid == 0x54);
+              const bool is_dig_tr_usage =
+                  dig_ctx &&
+                  ((up == 0x0D && (uid == 0x42 || uid == 0x33 || uid == 0x32 || uid == 0x47 ||
+                                   uid == 0x37 || uid == 0x51 || uid == 0x38 || uid == 0x30 ||
+                                   uid == 0x48 || uid == 0x49)) ||
+                   (up == 0x09 && uid == 0x01 && transducer_depth > 0) ||
+                   (up == 0x01 && (uid == 0x30 || uid == 0x31 || uid == 0x32) && !is_rel));
+
+              if (is_dig_contact_cnt) {
+                cfg->contact_count = make_bf();
+                cfg->has_digitizer = true;
+                continue;
+              }
+              if (is_dig_tr_usage) {
+                cfg->has_digitizer = true;
+                if (transducer_depth == 0 && cur_tr < shm::CarPlayHidState::kMaxHidTransducers) {
+                  const auto& tr0 = cfg->transducers[cur_tr];
+                  const bool collision =
+                      ((up == 0x0D && (uid == 0x42 || uid == 0x33)) && tr0.touch.valid) ||
+                      ((up == 0x0D && uid == 0x32) && tr0.in_range.valid) ||
+                      ((up == 0x0D && (uid == 0x51 || uid == 0x38)) && tr0.id.valid) ||
+                      ((up == 0x01 && uid == 0x30) && tr0.x.valid) ||
+                      ((up == 0x01 && uid == 0x31) && tr0.y.valid);
+                  if (collision) ++cur_tr;
+                }
+                if (cur_tr < shm::CarPlayHidState::kMaxHidTransducers) {
+                  auto& tr = cfg->transducers[cur_tr];
+                  tr.report_id = gs.report_id;
+                  tr.transducer_type = cur_transducer_type();
+                  if ((up == 0x0D && (uid == 0x42 || uid == 0x33)) || (up == 0x09 && uid == 0x01)) {
+                    if (!tr.touch.valid || (up == 0x0D && (uid == 0x42 || uid == 0x33)))
+                      tr.touch = make_bf();
+                  } else if (up == 0x0D && uid == 0x32) {
+                    tr.in_range = make_bf();
+                  } else if (up == 0x0D && (uid == 0x47 || uid == 0x37)) {
+                    tr.valid = make_bf();
+                  } else if (up == 0x0D && (uid == 0x51 || uid == 0x38)) {
+                    if (!tr.id.valid || uid == 0x51) tr.id = make_bf();
+                  } else if (up == 0x01 && uid == 0x30) {
+                    tr.x = make_bf();
+                  } else if (up == 0x01 && uid == 0x31) {
+                    tr.y = make_bf();
+                  } else if (up == 0x01 && uid == 0x32) {
+                    tr.z = make_bf();
+                  } else if (up == 0x0D && uid == 0x30) {
+                    tr.pressure = make_bf();
+                  } else if (up == 0x0D && uid == 0x48) {
+                    tr.width = make_bf();
+                  } else if (up == 0x0D && uid == 0x49) {
+                    tr.height = make_bf();
+                  }
+                  if (cur_tr + 1 > cfg->transducer_count) {
+                    cfg->transducer_count = static_cast<uint8_t>(cur_tr + 1);
+                  }
+                }
+                continue;
+              }
+
+              if (up >= 0xFF00 || (up == 0x0D && uid == 0x55)) continue;
+
+              if (cfg->element_count < shm::CarPlayHidState::kMaxHidElements) {
+                auto& el = cfg->elements[cfg->element_count++];
+                el.report_id = gs.report_id;
+                el.flags = (is_rel ? shm::CarPlayHidState::kHidElemRelative : 0) |
+                           (gs.logical_min < 0 ? shm::CarPlayHidState::kHidElemSigned : 0) |
+                           (has_null ? shm::CarPlayHidState::kHidElemNullState : 0);
+                el.bit_off = fbit;
+                el.bit_size = fsz;
+                el.usage_page = up;
+                el.usage = uid;
+                el.usage_max = uid;
+                el.logical_min = gs.logical_min;
+                el.logical_max = gs.logical_max;
+              }
+            }
+          }
+        }
+        bit_off += gs.report_size * gs.report_count;
+      }
+      clear_local();
+    }
+  }
+
+  if (!cfg->primary_page) {
+    if (cfg->has_digitizer) {
+      cfg->primary_page = 0x0D;
+      cfg->primary_usage = 0x04;
+      cfg->display_integrated = true;
+    } else if (cfg->element_count > 0) {
+      cfg->primary_page = cfg->elements[0].usage_page;
+      cfg->primary_usage = 0x01;
+    }
+  }
+  return (cfg->transducer_count > 0) || (cfg->element_count > 0);
+}
+
+void carplay_emit_key_locked(int slot_idx, shm::CarPlayHidState::CarPlayHidSlot& slot,
+                             uint16_t usage_page, uint16_t usage, bool down, uint64_t ts) {
+  if (slot_idx < 0 || slot_idx >= static_cast<int>(shm::CarPlayHidState::kMaxCarPlayHidSlots) || !usage) return;
+  int node_idx = g_carplay_hid_nodes[slot_idx];
+  if (node_idx < 0) return;
+  struct {
+    HidEventHeader h;
+    HidKeyboardEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = ts ? ts : commpage::absolute_time();
+  uint64_t reg_id = slot.registry_id.load(std::memory_order_relaxed);
+  q.h.sender = reg_id ? reg_id : g_nodes[node_idx].id;
+  q.h.options = kHidOptAbsolute;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 3;  // kIOHIDEventTypeKeyboard
+  q.e.options = kHidOptAbsolute;
+  q.e.usage_page = usage_page;
+  q.e.usage = usage;
+  q.e.down = down ? 1u : 0u;
+  q.e.press_count = 1;
+  carplay_hid_enqueue_locked(slot_idx, slot.notify_port_key, &q, sizeof q);
+}
+
+void carplay_emit_button_locked(int slot_idx, shm::CarPlayHidState::CarPlayHidSlot& slot,
+                                uint16_t btn_num, bool down, uint64_t ts) {
+  if (slot_idx < 0 || slot_idx >= static_cast<int>(shm::CarPlayHidState::kMaxCarPlayHidSlots) || !btn_num) return;
+  int node_idx = g_carplay_hid_nodes[slot_idx];
+  if (node_idx < 0) return;
+  uint32_t bit = (btn_num <= 32) ? (1u << (btn_num - 1)) : 1u;
+  if (down) slot.button_mask |= bit;
+  else slot.button_mask &= ~bit;
+  struct {
+    HidEventHeader h;
+    HidButtonEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = ts ? ts : commpage::absolute_time();
+  uint64_t reg_id = slot.registry_id.load(std::memory_order_relaxed);
+  q.h.sender = reg_id ? reg_id : g_nodes[node_idx].id;
+  q.h.options = kHidOptAbsolute;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 2;  // kIOHIDEventTypeButton
+  q.e.options = kHidOptAbsolute;
+  q.e.mask = slot.button_mask;
+  q.e.pressure = down ? 0x10000 : 0;
+  q.e.number = static_cast<uint8_t>(btn_num & 0xFF);
+  q.e.clicks = 1;
+  q.e.state = down ? 1u : 0u;
+  carplay_hid_enqueue_locked(slot_idx, slot.notify_port_key, &q, sizeof q);
+}
+
+void carplay_emit_scroll_locked(int slot_idx, shm::CarPlayHidState::CarPlayHidSlot& slot,
+                                int32_t dx, int32_t dy, int32_t dz, uint64_t ts) {
+  if (slot_idx < 0 || slot_idx >= static_cast<int>(shm::CarPlayHidState::kMaxCarPlayHidSlots)) return;
+  if (dx == 0 && dy == 0 && dz == 0) return;
+  int node_idx = g_carplay_hid_nodes[slot_idx];
+  if (node_idx < 0) return;
+  struct {
+    HidEventHeader h;
+    HidScrollEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = ts ? ts : commpage::absolute_time();
+  uint64_t reg_id = slot.registry_id.load(std::memory_order_relaxed);
+  q.h.sender = reg_id ? reg_id : g_nodes[node_idx].id;
+  q.h.options = 0;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 6;  // kIOHIDEventTypeScroll
+  q.e.options = 0;
+  q.e.x = dx * 65536;
+  q.e.y = dy * 65536;
+  q.e.z = dz * 65536;
+  carplay_hid_enqueue_locked(slot_idx, slot.notify_port_key, &q, sizeof q);
+}
+
+uint32_t hatswitch_to_dpad_mask(int32_t val, int32_t lmin, int32_t lmax) {
+  if (val < lmin || val > lmax) return 0;
+  int32_t span = lmax - lmin + 1;
+  int32_t dir = val - lmin;
+  if (span == 4) dir *= 2;
+  else if (span != 8) return 0;
+  switch (dir) {
+    case 0: return 0x1u;
+    case 1: return 0x1u | 0x4u;
+    case 2: return 0x4u;
+    case 3: return 0x2u | 0x4u;
+    case 4: return 0x2u;
+    case 5: return 0x2u | 0x8u;
+    case 6: return 0x8u;
+    case 7: return 0x1u | 0x8u;
+    default: return 0;
+  }
+}
+
+void carplay_handle_report_locked(int slot_idx, shm::CarPlayHidState::CarPlayHidSlot& slot,
+                                  const uint8_t* report, size_t len, uint64_t ts) {
+  if (slot_idx < 0 || slot_idx >= static_cast<int>(shm::CarPlayHidState::kMaxCarPlayHidSlots) || !len) return;
+  int node_idx = g_carplay_hid_nodes[slot_idx];
+  if (node_idx < 0) return;
+
+  const uint8_t pkt_rid = slot.uses_report_ids ? report[0] : 0;
+  const uint64_t now = commpage::absolute_time();
+  constexpr uint64_t rate = commpage::kFrequency;
+  const uint64_t ts_diff = (ts > now) ? (ts - now) : (now - ts);
+  const uint64_t stamp = (ts != 0 && ts_diff <= rate * 2) ? ts : now;
+
+  if (slot.has_digitizer && slot.transducer_count > 0) {
+    enum : uint32_t { kRange = 1u, kTouch = 2u, kPosition = 4u };
+    constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptDisplayIntegrated = 1u << 19;
+    constexpr uint32_t kDigitizer = 11u, kHand = 3u;
+
+    uint32_t max_tr = slot.transducer_count;
+    if (max_tr > shm::CarPlayHidState::kMaxHidTransducers) max_tr = shm::CarPlayHidState::kMaxHidTransducers;
+
+    uint32_t active_limit = max_tr;
+    if (slot.contact_count.valid && (!slot.uses_report_ids || slot.contact_count.report_id == pkt_rid)) {
+      uint32_t cc = 0;
+      if (read_hid_bit_field_u32(report, len, slot.contact_count, &cc) && cc > 0 && cc < max_tr) {
+        active_limit = cc;
+      }
+    }
+
+    uint32_t tr_change[shm::CarPlayHidState::kMaxHidTransducers]{};
+    bool tr_emit[shm::CarPlayHidState::kMaxHidTransducers]{};
+    uint32_t hand_change = 0;
+    float lead_x = 0.0f, lead_y = 0.0f;
+    bool have_lead = false;
+    bool any_down = false;
+    bool any_in_range = false;
+    bool any_event = false;
+
+    for (uint32_t k = 0; k < max_tr; ++k) {
+      const auto& lay = slot.transducers[k];
+      auto& st = slot.transducer_state[k];
+
+      if (slot.uses_report_ids && lay.report_id != pkt_rid) {
+        if (st.down || st.in_range) {
+          tr_emit[k] = true;
+          any_down |= st.down;
+          any_in_range |= st.in_range;
+          if (!have_lead) { lead_x = st.x; lead_y = st.y; have_lead = true; }
+        }
+        continue;
+      }
+
+      bool valid_sample = true;
+      if (lay.valid.valid) {
+        uint32_t vbit = 1;
+        if (read_hid_bit_field_u32(report, len, lay.valid, &vbit)) valid_sample = (vbit != 0);
+      }
+
+      bool down = false;
+      bool in_rng = false;
+      if (k < active_limit && valid_sample) {
+        uint32_t tbit = 0;
+        if (lay.touch.valid && read_hid_bit_field_u32(report, len, lay.touch, &tbit)) {
+          down = (tbit != 0);
+        }
+        uint32_t rbit = 0;
+        if (lay.in_range.valid && read_hid_bit_field_u32(report, len, lay.in_range, &rbit)) {
+          in_rng = (rbit != 0);
+          if (!lay.touch.valid) down = in_rng;
+        } else {
+          in_rng = down;
+        }
+      }
+
+      uint32_t cid = st.identity ? st.identity : (k + 2);
+      if (lay.id.valid) {
+        uint32_t raw_id = 0;
+        if (read_hid_bit_field_u32(report, len, lay.id, &raw_id)) {
+          cid = (raw_id < 64) ? (raw_id + 2) : raw_id;
+        }
+      }
+
+      float nx = st.x, ny = st.y, nz = st.z, np = down ? 1.0f : 0.0f;
+      if (down || in_rng) {
+        (void)read_hid_bit_field_norm(report, len, lay.x, &nx);
+        (void)read_hid_bit_field_norm(report, len, lay.y, &ny);
+        (void)read_hid_bit_field_norm(report, len, lay.z, &nz);
+        if (lay.pressure.valid) (void)read_hid_bit_field_norm(report, len, lay.pressure, &np);
+      }
+
+      if (!down && !in_rng && !st.down && !st.in_range) continue;
+
+      uint32_t chg = 0;
+      if (in_rng != st.in_range) chg |= kRange;
+      if (down != st.down) chg |= kTouch;
+      if ((down || in_rng) && !chg && (nx != st.x || ny != st.y || nz != st.z)) chg |= kPosition;
+
+      st.down = down;
+      st.in_range = in_rng;
+      st.identity = cid;
+      st.pressure = np;
+      if (down || in_rng) {
+        st.x = nx;
+        st.y = ny;
+        st.z = nz;
+      }
+      any_down |= down;
+      any_in_range |= in_rng;
+      tr_emit[k] = true;
+      tr_change[k] = chg;
+      hand_change |= chg;
+      if (chg) any_event = true;
+      if (!have_lead) {
+        lead_x = st.x;
+        lead_y = st.y;
+        have_lead = true;
+      }
+    }
+
+    if (any_event) {
+      struct Element {
+        HidEventHeader h;
+        HidDigitizerEventData e;
+      } __attribute__((packed));
+      Element q[1 + shm::CarPlayHidState::kMaxHidTransducers]{};
+      HidEventHeader head{};
+      head.timestamp = stamp;
+      uint64_t reg_id = slot.registry_id.load(std::memory_order_relaxed);
+      head.sender = reg_id ? reg_id : g_nodes[node_idx].id;
+      head.options = kHidOptAbsolute |
+                     (any_in_range ? kOptRange : 0) |
+                     (any_down ? kOptTouch : 0);
+
+      HidDigitizerEventData hand{};
+      hand.size = sizeof hand;
+      hand.type = kDigitizer;
+      hand.options = head.options | (slot.display_integrated ? kOptDisplayIntegrated : 0);
+      hand.x = lead_x;
+      hand.y = lead_y;
+      hand.transducer_type = kHand;
+      hand.event_mask = hand_change;
+
+      uint32_t n = 1;
+      for (uint32_t k = 0; k < max_tr; ++k) {
+        if (!tr_emit[k]) continue;
+        const auto& lay = slot.transducers[k];
+        const auto& st = slot.transducer_state[k];
+        HidDigitizerEventData e{};
+        e.size = sizeof e;
+        e.type = kDigitizer;
+        e.options = kHidOptAbsolute |
+                    (st.in_range ? kOptRange : 0) |
+                    (st.down ? kOptTouch : 0);
+        e.depth = 1;
+        e.x = st.x;
+        e.y = st.y;
+        e.z = st.z;
+        e.tip_pressure = st.pressure;
+        e.transducer_index = (st.identity >= 2) ? (st.identity - 1) : (k + 1);
+        e.transducer_type = lay.transducer_type ? lay.transducer_type : 2u;
+        e.identity = st.identity ? st.identity : (k + 2);
+        e.event_mask = tr_change[k];
+        e.orientation_type = 2;
+        e.quality = e.density = e.irregularity = 1.0;
+        e.major_radius = e.minor_radius = 5.0;
+        hand.child_event_mask |= e.event_mask;
+        q[n].h = head;
+        q[n].h.options = e.options;
+        q[n++].e = e;
+      }
+      q[0].h = head;
+      q[0].e = hand;
+      for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
+      carplay_hid_enqueue_locked(slot_idx, slot.notify_port_key, q,
+                                 n * static_cast<uint32_t>(sizeof(Element)));
+    }
+  }
+
+  int32_t scroll_dx = 0, scroll_dy = 0, scroll_dz = 0;
+  for (uint32_t i = 0; i < slot.element_count; ++i) {
+    auto& el = slot.elements[i];
+    if (slot.uses_report_ids && el.report_id != pkt_rid) continue;
+    if (!el.bit_size || (static_cast<size_t>(el.bit_off + el.bit_size + 7) >> 3) > len) continue;
+
+    const bool is_array = (el.flags & shm::CarPlayHidState::kHidElemArray) != 0;
+    const bool is_rel = (el.flags & shm::CarPlayHidState::kHidElemRelative) != 0;
+    const bool is_signed = (el.flags & shm::CarPlayHidState::kHidElemSigned) != 0;
+
+    if (is_rel) {
+      int32_t delta = extract_bits_s32(report, len, el.bit_off, el.bit_size, is_signed);
+      if (delta == 0) continue;
+      if (el.usage_page == 0x01 && (el.usage == 0x38 || el.usage == 0x37)) {
+        scroll_dy += delta;
+      } else if (el.usage_page == 0x0C && el.usage == 0x0238) {
+        scroll_dx += delta;
+      } else if (el.usage_page == 0x01 && (el.usage == 0x30 || el.usage == 0x31) &&
+                 slot.primary_page == 0x01 && slot.primary_usage == 0x08) {
+        uint16_t dpad_u = (el.usage == 0x30) ? (delta > 0 ? 0x0092 : 0x0093)
+                                             : (delta > 0 ? 0x0091 : 0x0090);
+        carplay_emit_key_locked(slot_idx, slot, 0x01, dpad_u, true, stamp);
+        carplay_emit_key_locked(slot_idx, slot, 0x01, dpad_u, false, stamp);
+      }
+      continue;
+    }
+
+    if (!is_array && el.usage_page == 0x01 && el.usage == 0x0039) {
+      int32_t raw = extract_bits_s32(report, len, el.bit_off, el.bit_size, is_signed);
+      uint32_t mask = hatswitch_to_dpad_mask(raw, el.logical_min, el.logical_max);
+      uint32_t prev = el.has_prev ? el.last_val : 0u;
+      if (mask != prev) {
+        static constexpr uint16_t kDpadUsages[4] = {0x0090, 0x0091, 0x0092, 0x0093};
+        for (int b = 0; b < 4; ++b) {
+          bool was_on = ((prev >> b) & 1u) != 0;
+          bool now_on = ((mask >> b) & 1u) != 0;
+          if (was_on != now_on) {
+            carplay_emit_key_locked(slot_idx, slot, 0x01, kDpadUsages[b], now_on, stamp);
+          }
+        }
+        el.last_val = mask;
+        el.has_prev = true;
+      }
+      continue;
+    }
+
+    uint32_t val = extract_bits_u32(report, len, el.bit_off, el.bit_size);
+    if (el.has_prev && val == el.last_val) continue;
+
+    if (!is_array) {
+      bool was_down = el.has_prev && (el.last_val != 0);
+      bool now_down = (val != 0);
+      el.last_val = val;
+      el.has_prev = true;
+      if (was_down == now_down) continue;
+      if (el.usage_page == 0x09) {
+        carplay_emit_button_locked(slot_idx, slot, el.usage, now_down, stamp);
+        if (slot.primary_page == 0x01 && slot.primary_usage == 0x08 && el.usage == 1) {
+          carplay_emit_key_locked(slot_idx, slot, 0x0C, 0x0041, now_down, stamp);
+        }
+      } else {
+        carplay_emit_key_locked(slot_idx, slot, el.usage_page, el.usage, now_down, stamp);
+      }
+    } else {
+      auto resolve_array_usage = [&](uint32_t raw_v) -> uint16_t {
+        int32_t sv = (is_signed && el.bit_size > 0 && el.bit_size < 32 &&
+                      (raw_v & (1u << (el.bit_size - 1))))
+                         ? static_cast<int32_t>(raw_v | (~0u << el.bit_size))
+                         : static_cast<int32_t>(raw_v);
+        if (el.logical_max >= el.logical_min && (sv < el.logical_min || sv > el.logical_max))
+          return 0;
+        uint32_t idx = static_cast<uint32_t>(sv - el.logical_min);
+        uint32_t u = static_cast<uint32_t>(el.usage) + idx;
+        if (u == 0 || (el.usage_max >= el.usage && u > el.usage_max)) return 0;
+        return static_cast<uint16_t>(u);
+      };
+      uint16_t old_u = el.has_prev ? resolve_array_usage(el.last_val) : 0;
+      uint16_t new_u = resolve_array_usage(val);
+      el.last_val = val;
+      el.has_prev = true;
+      if (old_u != new_u) {
+        if (old_u) {
+          if (el.usage_page == 0x09) carplay_emit_button_locked(slot_idx, slot, old_u, false, stamp);
+          else carplay_emit_key_locked(slot_idx, slot, el.usage_page, old_u, false, stamp);
+        }
+        if (new_u) {
+          if (el.usage_page == 0x09) carplay_emit_button_locked(slot_idx, slot, new_u, true, stamp);
+          else carplay_emit_key_locked(slot_idx, slot, el.usage_page, new_u, true, stamp);
+        }
+      }
+    }
+  }
+
+  if (scroll_dx != 0 || scroll_dy != 0 || scroll_dz != 0) {
+    carplay_emit_scroll_locked(slot_idx, slot, scroll_dx, scroll_dy, scroll_dz, stamp);
+  }
+}
+
+void carplay_release_slot_inputs_locked(int slot_idx, shm::CarPlayHidState::CarPlayHidSlot& slot) {
+  int node_idx = (slot_idx >= 0 && slot_idx < static_cast<int>(shm::CarPlayHidState::kMaxCarPlayHidSlots))
+                     ? g_carplay_hid_nodes[slot_idx]
+                     : -1;
+  uint64_t stamp = commpage::absolute_time();
+
+  if (node_idx >= 0 && slot.has_digitizer) {
+    enum : uint32_t { kRange = 1u, kTouch = 2u };
+    constexpr uint32_t kOptDisplayIntegrated = 1u << 19;
+    constexpr uint32_t kDigitizer = 11u, kHand = 3u;
+    struct Element {
+      HidEventHeader h;
+      HidDigitizerEventData e;
+    } __attribute__((packed));
+    Element q[1 + shm::CarPlayHidState::kMaxHidTransducers]{};
+    uint32_t n = 1;
+    uint32_t hand_mask = 0;
+    float lx = 0.0f, ly = 0.0f;
+    bool have_lead = false;
+    HidEventHeader head{};
+    head.timestamp = stamp;
+    uint64_t reg_id = slot.registry_id.load(std::memory_order_relaxed);
+    head.sender = reg_id ? reg_id : g_nodes[node_idx].id;
+    head.options = kHidOptAbsolute;
+
+    for (uint32_t k = 0; k < slot.transducer_count && k < shm::CarPlayHidState::kMaxHidTransducers; ++k) {
+      auto& st = slot.transducer_state[k];
+      if (!st.down && !st.in_range) continue;
+      uint32_t chg = (st.in_range ? kRange : 0u) | (st.down ? kTouch : 0u);
+      hand_mask |= chg;
+      if (!have_lead) { lx = st.x; ly = st.y; have_lead = true; }
+      HidDigitizerEventData e{};
+      e.size = sizeof e;
+      e.type = kDigitizer;
+      e.options = kHidOptAbsolute;
+      e.depth = 1;
+      e.x = st.x;
+      e.y = st.y;
+      e.z = st.z;
+      e.transducer_index = (st.identity >= 2) ? (st.identity - 1) : (k + 1);
+      e.transducer_type = slot.transducers[k].transducer_type ? slot.transducers[k].transducer_type : 2u;
+      e.identity = st.identity ? st.identity : (k + 2);
+      e.event_mask = chg;
+      e.orientation_type = 2;
+      e.quality = e.density = e.irregularity = 1.0;
+      e.major_radius = e.minor_radius = 5.0;
+      q[n].h = head;
+      q[n++].e = e;
+      st = {};
+    }
+    if (n > 1) {
+      HidDigitizerEventData hand{};
+      hand.size = sizeof hand;
+      hand.type = kDigitizer;
+      hand.options = kHidOptAbsolute | (slot.display_integrated ? kOptDisplayIntegrated : 0);
+      hand.x = lx;
+      hand.y = ly;
+      hand.transducer_type = kHand;
+      hand.event_mask = hand_mask;
+      hand.child_event_mask = hand_mask;
+      q[0].h = head;
+      q[0].e = hand;
+      for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
+      carplay_hid_enqueue_locked(slot_idx, slot.notify_port_key, q,
+                                 n * static_cast<uint32_t>(sizeof(Element)));
+    }
+  }
+
+  for (uint32_t i = 0; i < slot.element_count && i < shm::CarPlayHidState::kMaxHidElements; ++i) {
+    auto& el = slot.elements[i];
+    if (!el.has_prev) continue;
+    const bool is_array = (el.flags & shm::CarPlayHidState::kHidElemArray) != 0;
+    const bool is_rel = (el.flags & shm::CarPlayHidState::kHidElemRelative) != 0;
+    if (!is_rel) {
+      if (!is_array && el.usage_page == 0x01 && el.usage == 0x0039) {
+        static constexpr uint16_t kDpadUsages[4] = {0x0090, 0x0091, 0x0092, 0x0093};
+        for (int b = 0; b < 4; ++b) {
+          if ((el.last_val >> b) & 1u) {
+            carplay_emit_key_locked(slot_idx, slot, 0x01, kDpadUsages[b], false, stamp);
+          }
+        }
+      } else if (!is_array && el.last_val != 0) {
+        if (el.usage_page == 0x09) {
+          carplay_emit_button_locked(slot_idx, slot, el.usage, false, stamp);
+          if (slot.primary_page == 0x01 && slot.primary_usage == 0x08 && el.usage == 1) {
+            carplay_emit_key_locked(slot_idx, slot, 0x0C, 0x0041, false, stamp);
+          }
+        } else {
+          carplay_emit_key_locked(slot_idx, slot, el.usage_page, el.usage, false, stamp);
+        }
+      } else if (is_array) {
+        const bool is_signed = (el.flags & shm::CarPlayHidState::kHidElemSigned) != 0;
+        int32_t sv = (is_signed && el.bit_size > 0 && el.bit_size < 32 &&
+                      (el.last_val & (1u << (el.bit_size - 1))))
+                         ? static_cast<int32_t>(el.last_val | (~0u << el.bit_size))
+                         : static_cast<int32_t>(el.last_val);
+        if (sv >= el.logical_min && (el.logical_max < el.logical_min || sv <= el.logical_max)) {
+          uint32_t u = static_cast<uint32_t>(el.usage) + static_cast<uint32_t>(sv - el.logical_min);
+          if (u != 0 && (el.usage_max < el.usage || u <= el.usage_max)) {
+            if (el.usage_page == 0x09) carplay_emit_button_locked(slot_idx, slot, static_cast<uint16_t>(u), false, stamp);
+            else carplay_emit_key_locked(slot_idx, slot, el.usage_page, static_cast<uint16_t>(u), false, stamp);
+          }
+        }
+      }
+    }
+    el.last_val = 0;
+    el.has_prev = false;
+  }
+  slot.button_mask = 0;
+}
+
+void carplay_notify_hid_match_subs(shm::CarPlayHidState* hs, int slot_idx) {
+  struct PendingWake {
+    uint64_t wake_port_key;
+    uint64_t iter_port_key;
+    uint64_t ref[8];
+  };
+  PendingWake wakes[shm::CarPlayHidState::kMaxHidMatchSubs]{};
+  uint32_t nw = 0;
+  {
+    shm::Hold h(hs->carplay_hid_lock);
+    for (uint32_t i = 0; i < hs->hid_match_sub_count && i < shm::CarPlayHidState::kMaxHidMatchSubs; ++i) {
+      auto& sub = hs->hid_match_subs[i];
+      if (!sub.wake_port_key || !sub.iter_port_key) continue;
+      sub.pending_mask.fetch_or(1u << slot_idx, std::memory_order_release);
+      wakes[nw].wake_port_key = sub.wake_port_key;
+      wakes[nw].iter_port_key = sub.iter_port_key;
+      memcpy(wakes[nw].ref, sub.ref, sizeof sub.ref);
+      ++nw;
+    }
+  }
+  for (uint32_t i = 0; i < nw; ++i) {
+    uint8_t msg[96]{};
+    uint32_t bits = 19, msize = 96, msgid = 53, csize = 0, ntype = 0x64;
+    memcpy(msg + 0, &bits, 4);
+    memcpy(msg + 4, &msize, 4);
+    memcpy(msg + 20, &msgid, 4);
+    memcpy(msg + 24, &csize, 4);
+    memcpy(msg + 28, &ntype, 4);
+    memcpy(msg + 32, wakes[i].ref, 64);
+    ipc::kernel_send_port_key(wakes[i].wake_port_key, msg, sizeof msg, wakes[i].iter_port_key);
+  }
+}
+
+void carplay_notify_interest(shm::CarPlayHidState* hs, int slot_idx, uint32_t mtype) {
+  if (!hs || slot_idx < 0) return;
+  shm::CarPlayHidState::CarPlayInterestSub list[shm::CarPlayHidState::kMaxCarPlayInterestSubs]{};
+  uint32_t n = 0;
+  {
+    shm::Hold h(hs->carplay_hid_lock);
+    uint32_t cnt = hs->carplay_interest_count;
+    if (cnt > shm::CarPlayHidState::kMaxCarPlayInterestSubs) cnt = shm::CarPlayHidState::kMaxCarPlayInterestSubs;
+    for (uint32_t i = 0; i < cnt; ++i) {
+      if (hs->carplay_interest[i].port_key && hs->carplay_interest[i].slot_idx == slot_idx) {
+        list[n++] = hs->carplay_interest[i];
+      }
+    }
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    uint8_t msg[108]{};
+    uint32_t bits = 19, msize = 108, msgid = 53, csize = 12, ntype = 160;
+    memcpy(msg + 0, &bits, 4);
+    memcpy(msg + 4, &msize, 4);
+    memcpy(msg + 20, &msgid, 4);
+    memcpy(msg + 24, &csize, 4);
+    memcpy(msg + 28, &ntype, 4);
+    memcpy(msg + 32, list[i].ref, 64);
+    memcpy(msg + 96, &mtype, 4);
+    ipc::kernel_send_port_key(list[i].port_key, msg, sizeof msg);
+  }
+}
+
+void store_carplay_raw_props_locked(shm::CarPlayHidState::CarPlayHidSlot& dst, const Value& merged) {
+  std::vector<uint8_t> bin = serialize(merged);
+  if (bin.size() > shm::CarPlayHidState::kMaxHidRawProps) {
+    Value trimmed;
+    trimmed.t = Value::kDict;
+    for (const auto& kv : merged.dict) {
+      if (kv.first == "ReportDescriptor") continue;
+      trimmed.dict.push_back(kv);
+    }
+    bin = serialize(trimmed);
+  }
+  if (!bin.empty() && bin.size() <= shm::CarPlayHidState::kMaxHidRawProps) {
+    dst.raw_props_len = static_cast<uint32_t>(bin.size());
+    memcpy(dst.raw_props, bin.data(), bin.size());
+  }
+}
+
+void carplay_apply_props_dict(shm::CarPlayHidState* hs, int slot_idx, const Value& props) {
+  if (!hs || slot_idx < 0 || slot_idx >= static_cast<int>(shm::CarPlayHidState::kMaxCarPlayHidSlots) ||
+      props.t != Value::kDict) return;
+  {
+    shm::Hold sh(hs->carplay_hid_lock);
+    auto& dst = hs->carplay_hid[slot_idx];
+    Value merged;
+    merged.t = Value::kDict;
+    if (dst.raw_props_len > 0 && dst.raw_props_len <= shm::CarPlayHidState::kMaxHidRawProps) {
+      Value prev;
+      if (parse_matching(std::string(reinterpret_cast<const char*>(dst.raw_props), dst.raw_props_len), &prev) &&
+          prev.t == Value::kDict) {
+        merged = std::move(prev);
+      }
+    }
+    for (const auto& kv : props.dict) {
+      set_prop(merged, kv.first.c_str(), kv.second);
+    }
+    store_carplay_raw_props_locked(dst, merged);
+
+    const Value* du = props.get("DisplayUUID");
+    if (!du) du = props.get("displayUUID");
+    if (du && du->t == Value::kString && !du->s.empty())
+      snprintf(dst.display_uuid, sizeof dst.display_uuid, "%s", du->s.c_str());
+    if (const Value* pr = props.get("Product"); pr && pr->t == Value::kString && !pr->s.empty())
+      snprintf(dst.product, sizeof dst.product, "%s", pr->s.c_str());
+    if (const Value* di = props.get("DisplayIntegrated"); di && di->t == Value::kBool)
+      dst.display_integrated = di->b;
+  }
+  carplay_notify_interest(hs, slot_idx, 0xe0000130u /* kIOMessageServicePropertyChange */);
+}
+
 int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint64_t>& scalars,
                       const std::string& input) {
+  auto* hs = shm::carplay_hid_state();
   switch (selector) {
-    case 0: {  // Create: consumer control, one Menu bit followed by seven padding bits.
+    case 0: {  // Create: AssistiveTouch consumer control OR arbitrary CarPlay IOHIDUserDevice.
       constexpr uint8_t descriptor[] = {
         0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x40, 0x15, 0x00, 0x25, 0x01, 0x75,
         0x01, 0x95, 0x01, 0x81, 0x02, 0x75, 0x07, 0x95, 0x01, 0x81, 0x01, 0xc0,
       };
       Value props;
-      if (!parse_matching(input, &props)) return kIOReturnBadArgument;
+      if (!parse_matching(input, &props) || props.t != Value::kDict) return kIOReturnBadArgument;
       const Value* d = props.get("ReportDescriptor");
-      if (!d || d->t != Value::kData || d->s.size() != sizeof descriptor ||
-          memcmp(d->s.data(), descriptor, sizeof descriptor)) return kIOReturnUnsupported;
-      cn.home_button = true;
+      if (!d || d->t != Value::kData || d->s.empty()) return kIOReturnBadArgument;
+      const bool has_carplay_meta =
+          props.get("DisplayUUID") != nullptr || props.get("displayUUID") != nullptr ||
+          props.get("isCarPlayDevice") != nullptr;
+      if (!has_carplay_meta && d->s.size() == sizeof descriptor &&
+          memcmp(d->s.data(), descriptor, sizeof descriptor) == 0) {
+        cn.home_button = true;
+        cn.user_hid_slot = -1;
+        return 0;
+      }
+      if (identity::mac() || !hs) return kIOReturnUnsupported;
+
+      shm::CarPlayHidState::CarPlayHidSlot parsed{};
+      if (!parse_iohid_report_descriptor(reinterpret_cast<const uint8_t*>(d->s.data()),
+                                         d->s.size(), &parsed)) {
+        return kIOReturnUnsupported;
+      }
+      const bool is_touch = parsed.has_digitizer;
+      const Value* du = props.get("DisplayUUID");
+      if (!du) du = props.get("displayUUID");
+      const Value* pr = props.get("Product");
+      const Value* di = props.get("DisplayIntegrated");
+      if (di && di->t == Value::kBool) parsed.display_integrated = di->b;
+
+      int slot_idx = -1;
+      bool need_publish_notify = false;
+      {
+        shm::Hold sh(hs->carplay_hid_lock);
+        if (is_touch && hs->carplay_hid[0].active.load(std::memory_order_relaxed) == 0) {
+          slot_idx = 0;
+        } else {
+          for (uint32_t k = is_touch ? 0u : 1u; k < shm::CarPlayHidState::kMaxCarPlayHidSlots; ++k) {
+            if (hs->carplay_hid[k].active.load(std::memory_order_relaxed) == 0) {
+              slot_idx = static_cast<int>(k);
+              break;
+            }
+          }
+        }
+        if (slot_idx < 0) {
+          static uint32_t rr = 0;
+          slot_idx = static_cast<int>((rr++) % shm::CarPlayHidState::kMaxCarPlayHidSlots);
+        }
+        auto& dst = hs->carplay_hid[slot_idx];
+        uint64_t kept_notify = dst.notify_port_key;
+        uint64_t next_rid = hs->carplay_next_reg_id.fetch_add(1, std::memory_order_acq_rel);
+        dst.registry_id.store(0x100001000ULL + next_rid, std::memory_order_release);
+
+        dst.primary_page = parsed.primary_page;
+        dst.primary_usage = parsed.primary_usage;
+        dst.uses_report_ids = parsed.uses_report_ids;
+        dst.has_digitizer = parsed.has_digitizer;
+        dst.display_integrated = parsed.display_integrated;
+        dst.usage_pair_count = parsed.usage_pair_count;
+        memcpy(dst.usage_pairs, parsed.usage_pairs, sizeof dst.usage_pairs);
+        dst.transducer_count = parsed.transducer_count;
+        dst.contact_count = parsed.contact_count;
+        memcpy(dst.transducers, parsed.transducers, sizeof dst.transducers);
+        memset(dst.transducer_state, 0, sizeof dst.transducer_state);
+        dst.element_count = parsed.element_count;
+        memcpy(dst.elements, parsed.elements, sizeof dst.elements);
+        dst.button_mask = 0;
+
+        memset(dst.product, 0, sizeof dst.product);
+        if (pr && pr->t == Value::kString && !pr->s.empty())
+          snprintf(dst.product, sizeof dst.product, "%s", pr->s.c_str());
+        else
+          snprintf(dst.product, sizeof dst.product, "%s", is_touch ? "CarPlay Touchscreen" : "CarPlay Controls");
+        memset(dst.display_uuid, 0, sizeof dst.display_uuid);
+        if (du && du->t == Value::kString && !du->s.empty())
+          snprintf(dst.display_uuid, sizeof dst.display_uuid, "%s", du->s.c_str());
+
+        dst.raw_props_len = 0;
+        store_carplay_raw_props_locked(dst, props);
+        dst.notify_port_key = kept_notify;
+        dst.active.store(1, std::memory_order_release);
+        need_publish_notify = true;
+      }
+      cn.home_button = false;
+      cn.user_hid_slot = slot_idx;
+      (void)carplay_hid_writer_queue(slot_idx);
+      if (need_publish_notify) carplay_notify_hid_match_subs(hs, slot_idx);
       return 0;
     }
-    case 1: cn.home_button = false; return 0;  // Terminate
-    case 2:  // HandleReport
-      if (!cn.home_button) return kIOReturnNoDevice;
-      if (input.size() != 1 || scalars.size() != 1) return kIOReturnBadArgument;
-      return submit_button({scalars[0], (input[0] & 1) != 0});
-    case 4: return cn.home_button ? 0 : kIOReturnNoDevice;  // RegisterService
-    default: return kIOReturnUnsupported;
+    case 1: {  // Terminate
+      cn.home_button = false;
+      int slot_idx = cn.user_hid_slot;
+      if (hs && slot_idx >= 0 && slot_idx < static_cast<int>(shm::CarPlayHidState::kMaxCarPlayHidSlots)) {
+        {
+          shm::Hold sh(hs->carplay_hid_lock);
+          carplay_release_slot_inputs_locked(slot_idx, hs->carplay_hid[slot_idx]);
+          hs->carplay_hid[slot_idx].active.store(0, std::memory_order_release);
+        }
+        carplay_notify_interest(hs, slot_idx, 0xe0000010u /* kIOMessageServiceIsTerminated */);
+      }
+      cn.user_hid_slot = -1;
+      return 0;
+    }
+    case 2: {  // HandleReport
+      if (cn.home_button) {
+        if (input.size() != 1 || scalars.size() != 1) return kIOReturnBadArgument;
+        return submit_button({scalars[0], (input[0] & 1) != 0});
+      }
+      if (hs && cn.user_hid_slot >= 0 &&
+          cn.user_hid_slot < static_cast<int>(shm::CarPlayHidState::kMaxCarPlayHidSlots)) {
+        if (!input.empty()) {
+          uint64_t ts = !scalars.empty() ? scalars[0] : 0;
+          shm::Hold sh(hs->carplay_hid_lock);
+          carplay_handle_report_locked(cn.user_hid_slot, hs->carplay_hid[cn.user_hid_slot],
+                                       reinterpret_cast<const uint8_t*>(input.data()),
+                                       input.size(), ts);
+        }
+        return 0;
+      }
+      return kIOReturnNoDevice;
+    }
+    case 3:  // postReportResult
+    case 4:  // RegisterService
+      return (cn.home_button || cn.user_hid_slot >= 0) ? 0 : kIOReturnNoDevice;
+    default:
+      return kIOReturnUnsupported;
   }
 }
 
@@ -2494,7 +3851,7 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
          cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim" ||
-         cls == "IOHIDSystem";
+         cls == "IOHIDSystem" || cls == "IONetworkStack" || cls == "IONetworkStackUserClient";
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -2615,7 +3972,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       int item = -1;
       if (iter) {
         const size_t i = iter->pos.fetch_add(1, std::memory_order_relaxed);
-        if (i < iter->items.size()) item = iter->items[i];
+        if (i < iter->items.size()) {
+          item = iter->items[i];
+        } else if (iter->hid_sub_idx >= 0) {
+          if (auto* hs = shm::carplay_hid_state()) {
+            auto& sub = hs->hid_match_subs[iter->hid_sub_idx];
+            if (sub.owner_pid == getpid()) {
+              uint32_t mask = sub.pending_mask.load(std::memory_order_acquire);
+              while (mask) {
+                int slot_idx = __builtin_ctz(mask);
+                uint32_t bit = 1u << slot_idx;
+                if (sub.pending_mask.compare_exchange_weak(mask, mask & ~bit, std::memory_order_acq_rel)) {
+                  if (slot_idx >= 0 && slot_idx < static_cast<int>(shm::CarPlayHidState::kMaxCarPlayHidSlots))
+                    item = g_carplay_hid_nodes[slot_idx];
+                  break;
+                }
+              }
+            }
+          }
+        }
       }
       out.ports.push_back(object_port(item));
       return true;
@@ -2650,17 +4025,54 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::string ms = (rq.id == 2849 || rq.id == 2868) ? rd.cstr() : rd.inband();
       Value m;
       std::vector<int> found;
-      if (parse_matching(ms, &m) && (type == "IOServiceFirstPublish" || type == "IOServicePublish" ||
-                                     type == "IOServiceFirstMatch" || type == "IOServiceMatched"))
-        found = match_all(m);
+      const bool publish_match = (type == "IOServiceFirstPublish" || type == "IOServicePublish" ||
+                                  type == "IOServiceFirstMatch" || type == "IOServiceMatched");
+      const bool parsed_ok = parse_matching(ms, &m);
+      if (parsed_ok && publish_match) found = match_all(m);
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
-      out.ports.push_back(iterator_port(found));
+      uint64_t iter_idx = g_iters.add(std::move(found));
+      uint32_t ip = ipc::kobject_port(Kobj::kIoIterator, iter_idx);
+      bool any_carplay_hid_match = false;
+      if (parsed_ok && publish_match && rq.nports > 0) {
+        for (uint32_t k = 0; k < shm::CarPlayHidState::kMaxCarPlayHidSlots; ++k) {
+          if (matches(g_carplay_hid_nodes[k], m, true)) {
+            any_carplay_hid_match = true;
+            break;
+          }
+        }
+      }
+      if (any_carplay_hid_match && rd.remaining() >= 4) {
+        uint32_t ref_cnt = rd.u32();
+        if (ref_cnt > 8) ref_cnt = 8;
+        const size_t width = (rq.id == 2884 || rq.id == 2868) ? sizeof(uint64_t) : sizeof(uint32_t);
+        if (rd.remaining() >= ref_cnt * width) {
+          uint64_t ref[8]{};
+          for (uint32_t i = 0; i < ref_cnt; ++i)
+            ref[i] = (rq.id == 2884 || rq.id == 2868) ? rd.u64() : rd.u32();
+          uint64_t wake_key = ipc::resolve_port_key(rq.ports[0]);
+          uint64_t iter_key = ipc::resolve_port_key(ip);
+          if (wake_key && iter_key) {
+            if (auto* hs = shm::carplay_hid_state()) {
+              shm::Hold h(hs->carplay_hid_lock);
+              if (hs->hid_match_sub_count < shm::CarPlayHidState::kMaxHidMatchSubs) {
+                uint32_t idx = hs->hid_match_sub_count++;
+                auto& sub = hs->hid_match_subs[idx];
+                sub.wake_port_key = wake_key;
+                sub.iter_port_key = iter_key;
+                sub.iter_idx = iter_idx;
+                sub.owner_pid = getpid();
+                sub.pending_mask.store(0, std::memory_order_relaxed);
+                memcpy(sub.ref, ref, sizeof ref);
+                if (Iterator* it = g_iters.at(iter_idx)) it->hid_sub_idx = static_cast<int>(idx);
+              }
+            }
+          }
+        }
+      }
+      out.ports.push_back(ip);
       return true;
     }
     case 2850: case 2869: {  // io_service_add_interest_notification(_64)(type, wake_port, reference)
-      // The notification object. Of the services here only the battery changes: its
-      // clients hear of every new reading. A null object reads as a failure
-      // (IORegisterForSystemPower's callers give up).
       std::string type;
       uint64_t refs[8] = {};
       if (rq.nports != 1 || !rd.interest(type, refs, rq.id == 2869)) {
@@ -2679,6 +4091,26 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ports.push_back(0);  // IPC transfers the kernel-owned right into this descriptor.
           out.reply_notifier = notifier;
           return true;
+        }
+      }
+      if (node >= 0 && is_carplay_hid_node(node)) {
+        uint64_t pkey = ipc::resolve_port_key(rq.ports[0]);
+        if (pkey) {
+          if (auto* hs = shm::carplay_hid_state()) {
+            int slot_idx = carplay_hid_slot(node);
+            shm::Hold h(hs->carplay_hid_lock);
+            uint32_t idx = hs->carplay_interest_count;
+            if (idx < shm::CarPlayHidState::kMaxCarPlayInterestSubs) {
+              hs->carplay_interest_count = idx + 1;
+            } else {
+              static uint32_t rr = 0;
+              idx = (rr++) % shm::CarPlayHidState::kMaxCarPlayInterestSubs;
+            }
+            auto& sub = hs->carplay_interest[idx];
+            sub.port_key = pkey;
+            sub.slot_idx = slot_idx;
+            memcpy(sub.ref, refs, sizeof refs);
+          }
         }
       }
       out.ports.push_back(iterator_port({}));
@@ -2732,9 +4164,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       out.u32(node >= 0 && (g_nodes[node].planes & plane_bit(plane)) ? 1 : 0);
       return true;
     }
-    case 2871:  // io_registry_entry_get_registry_entry_id
-      out.u64(node >= 0 ? g_nodes[node].id : 0);
+    case 2871: {  // io_registry_entry_get_registry_entry_id
+      uint64_t rid = node >= 0 ? g_nodes[node].id : 0;
+      if (is_carplay_hid_node(node)) {
+        if (auto* hs = shm::carplay_hid_state()) {
+          uint64_t dyn = hs->carplay_hid[carplay_hid_slot(node)].registry_id.load(std::memory_order_acquire);
+          if (dyn) rid = dyn;
+        }
+      }
+      out.u64(rid);
       return true;
+    }
     case 2813: case 2814: case 2833: case 2806: {
       // child / parent iterator (plane), create_iterator(plane, options), registry_create_iterator
       std::string plane = rd.cstr();
@@ -2895,7 +4335,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      if (c.home_button) {
+      if (c.home_button || c.user_hid_slot >= 0) {
         // An input-only user device never receives get/set-report requests.
         if (!c.report_queue) {
           if (vm::map_anon(&c.report_queue, kHidQueueBytes, 0, 1, PROT_READ | PROT_WRITE) != 0) {
@@ -2916,13 +4356,37 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::lock_guard<std::mutex> hold(g_hid_lock);
       HidService* h = hid_service(c.node);
       if (!h->queue) {
-        uint64_t addr = 0;
-        if (vm::map_anon(&addr, kHidQueueBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
-          out.ret = kIOReturnNoMemory;
-          return true;
+        if (is_carplay_hid_node(c.node)) {
+          int slot = carplay_hid_slot(c.node);
+          int fd = open_carplay_hid_shm_fd(slot);
+          uint64_t addr = fd >= 0 ? vm::allocate(kHidQueueBytes) : 0;
+          void* r = (fd >= 0 && addr)
+                        ? mmap(reinterpret_cast<void*>(addr), kHidQueueBytes, PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_FIXED, fd, 0)
+                        : MAP_FAILED;
+          if (fd >= 0) close(fd);
+          if (r == MAP_FAILED) {
+            if (addr) vm::release(addr, kHidQueueBytes);
+            out.ret = kIOReturnNoMemory;
+            return true;
+          }
+          h->queue = reinterpret_cast<uint32_t*>(addr);
+          if (auto* hs = shm::carplay_hid_state()) {
+            shm::Hold sh(hs->carplay_hid_lock);
+            if (__atomic_load_n(&h->queue[0], __ATOMIC_ACQUIRE) != kHidQueueSize)
+              __atomic_store_n(&h->queue[0], kHidQueueSize, __ATOMIC_RELEASE);
+          } else {
+            h->queue[0] = kHidQueueSize;
+          }
+        } else {
+          uint64_t addr = 0;
+          if (vm::map_anon(&addr, kHidQueueBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
+            out.ret = kIOReturnNoMemory;
+            return true;
+          }
+          h->queue = reinterpret_cast<uint32_t*>(addr);
+          h->queue[0] = kHidQueueSize;
         }
-        h->queue = reinterpret_cast<uint32_t*>(addr);
-        h->queue[0] = kHidQueueSize;
       }
       out.u64(reinterpret_cast<uint64_t>(h->queue));
       out.u64(kHidQueueBytes);
@@ -2933,8 +4397,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
       if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
-        std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(conn->node)->notify_port = rq.nports ? rq.ports[0] : 0;
+        uint32_t port = rq.nports ? rq.ports[0] : 0;
+        {
+          std::lock_guard<std::mutex> hold(g_hid_lock);
+          hid_service(conn->node)->notify_port = port;
+        }
+        if (is_carplay_hid_node(conn->node)) {
+          uint64_t pkey = port ? ipc::resolve_port_key(port) : 0;
+          if (auto* hs = shm::carplay_hid_state()) {
+            shm::Hold sh(hs->carplay_hid_lock);
+            hs->carplay_hid[carplay_hid_slot(conn->node)].notify_port_key = pkey;
+          }
+        }
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
@@ -2944,12 +4418,71 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (conn->report_queue) vm::deallocate(conn->report_queue, kHidQueueBytes);
         conn->report_queue = 0;
         conn->home_button = false;
+        if (conn->user_hid_slot >= 0) {
+          int term_slot = conn->user_hid_slot;
+          if (auto* hs = shm::carplay_hid_state()) {
+            if (term_slot < static_cast<int>(shm::CarPlayHidState::kMaxCarPlayHidSlots)) {
+              {
+                shm::Hold sh(hs->carplay_hid_lock);
+                carplay_release_slot_inputs_locked(term_slot, hs->carplay_hid[term_slot]);
+                hs->carplay_hid[term_slot].active.store(0, std::memory_order_release);
+              }
+              carplay_notify_interest(hs, term_slot, 0xe0000010u /* kIOMessageServiceIsTerminated */);
+            }
+          }
+          conn->user_hid_slot = -1;
+        }
       }
       if (rq.id == 2816 && conn) {
         if (conforms(g_nodes[conn->node], gpu::kServiceClass)) gpu::close(conn->type);
         release_fast_path(*conn);
       }
       if (rq.id == 2828 || rq.id == 2821) {
+        int slot_idx = -1;
+        if (rq.id == 2828 && is_carplay_hid_node(node)) {
+          slot_idx = carplay_hid_slot(node);
+        } else if (rq.id == 2821 && conn) {
+          if (g_nodes[conn->node].cls == "IOHIDResource" && conn->user_hid_slot >= 0) {
+            slot_idx = conn->user_hid_slot;
+          } else if (is_carplay_hid_node(conn->node)) {
+            slot_idx = carplay_hid_slot(conn->node);
+          }
+        }
+        if (slot_idx >= 0) {
+          std::string prop_bytes;
+          if ((rq.bits & 0x80000000u) && rq.size >= 44) {
+            uint32_t dcnt = 0;
+            memcpy(&dcnt, rq.body, 4);
+            const uint8_t* dp = rq.body + 4;
+            const uint8_t* end = rq.body + (rq.size - 24);
+            for (uint32_t i = 0; i < dcnt && dp + 12 <= end; ++i) {
+              uint8_t dtype = dp[11];
+              if (dtype == 1 && dp + 16 <= end) {
+                uint64_t addr = 0;
+                uint32_t sz = 0;
+                memcpy(&addr, dp, 8);
+                memcpy(&sz, dp + 12, 4);
+                if (addr && sz && sz <= (1u << 20) && vm::range_in_guest(addr, sz)) {
+                  prop_bytes.assign(reinterpret_cast<const char*>(static_cast<uintptr_t>(addr)), sz);
+                  break;
+                }
+                dp += 16;
+              } else {
+                dp += 12;
+              }
+            }
+          } else if (rd.remaining() >= 4) {
+            prop_bytes = rd.inband();
+          }
+          if (!prop_bytes.empty()) {
+            Value props;
+            if (parse_matching(prop_bytes, &props) && props.t == Value::kDict) {
+              if (auto* hs = shm::carplay_hid_state()) {
+                carplay_apply_props_dict(hs, slot_idx, props);
+              }
+            }
+          }
+        }
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
         if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) motion_properties(n, rq);
         out.u32(0);  // result
@@ -3017,8 +4550,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2817: {  // io_connect_get_service
-      if (conn) out.ports.push_back(object_port(conn->node));
-      else out.ret = kIOReturnBadArgument;
+      if (conn) {
+        int snode = conn->node;
+        if (conn->user_hid_slot >= 0 &&
+            conn->user_hid_slot < static_cast<int>(shm::CarPlayHidState::kMaxCarPlayHidSlots) &&
+            g_carplay_hid_nodes[conn->user_hid_slot] >= 0) {
+          snode = g_carplay_hid_nodes[conn->user_hid_slot];
+        }
+        out.ports.push_back(object_port(snode));
+      } else {
+        out.ret = kIOReturnBadArgument;
+      }
       return true;
     }
     case 2865: case 2866: {  // io_connect_method, io_connect_async_method
@@ -3072,7 +4614,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // fifty megabytes of log an hour at 120 frames a second.
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
-                               (cls == "IOSurfaceRoot" && selector == 58));
+                               (cls == "IOSurfaceRoot" && selector == 58) ||
+                               (cls == "IOHIDResource" && selector == 2));
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         char hex[400] = {};
         uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;

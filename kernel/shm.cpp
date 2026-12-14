@@ -43,6 +43,8 @@ struct Header {
   uint64_t bump;  // offset of the first unused byte
   SizeClass classes[kClasses];
   Block* free_large;
+  std::atomic<CarPlayHidState*> carplay_hid{nullptr};
+  Lock carplay_hid_init_lock;
 };
 
 Header* g_hdr;
@@ -171,6 +173,18 @@ void init() {
   g_hdr = reinterpret_cast<Header*>(g_base);
   new (g_hdr) Header();
   g_hdr->bump = (sizeof(Header) + 63) & ~63ull;
+}
+
+CarPlayHidState* carplay_hid_state() {
+  CarPlayHidState* p = g_hdr->carplay_hid.load(std::memory_order_acquire);
+  if (p) return p;
+  Hold h(g_hdr->carplay_hid_init_lock);
+  p = g_hdr->carplay_hid.load(std::memory_order_relaxed);
+  if (!p) {
+    p = new (alloc(sizeof(CarPlayHidState))) CarPlayHidState();
+    g_hdr->carplay_hid.store(p, std::memory_order_release);
+  }
+  return p;
 }
 
 void* alloc(size_t n) {

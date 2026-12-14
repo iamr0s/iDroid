@@ -168,6 +168,10 @@ void changed(bool shown_by_host = false);
 inline constexpr char kAudioDevice[] = "/dev/idroid-audio";
 int audio_open(bool cloexec);
 
+inline constexpr char kMicDevice[] = "/dev/idroid-mic";
+int mic_open(bool cloexec);
+void audio_shm_after_fork(bool child);
+
 // The speaker's volume, from the driver in the guest to the app that plays its sound:
 // /dev/idroid-volume, 8-byte records, u32 'IDVL' and f32 (0..1), one when iOS's volume
 // changes. The app reads them from a socket beside the root (g_volume_socket).

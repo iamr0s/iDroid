@@ -153,6 +153,10 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
                      uint64_t reply_notifier = 0);
 
+// Generation-safe 64-bit port handle for cross-process kernel notifications (0 if invalid/dead).
+uint64_t resolve_port_key(uint32_t name);
+uint64_t kernel_send_port_key(uint64_t dest_key, const uint8_t* msg, uint32_t size, uint64_t reply_key = 0);
+
 // Create the initial notifier right in the kernel. kernel_send transfers it with
 // the registration reply. The watcher holds a weak key.
 uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node);

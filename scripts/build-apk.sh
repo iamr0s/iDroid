@@ -47,8 +47,14 @@ cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 # runs as the app's (tools/display-relay.c), a program named as a library so that it is unpacked.
 NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
 CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
-"$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c \
-  -landroid -lnativewindow -llog -ldl
+CXX="${CC}++"
+mkdir -p "$O/jni-obj"
+"$CC" -O2 -Wall -Wextra -fPIC -c app/jni/display.c -o "$O/jni-obj/display.o"
+"$CXX" -std=c++17 -O2 -Wall -Wextra -fPIC -c app/jni/audio_jni.cpp -o "$O/jni-obj/audio_jni.o"
+"$CXX" -std=c++17 -O2 -Wall -Wextra -fPIC -c app/jni/venc_jni.cpp -o "$O/jni-obj/venc_jni.o"
+"$CXX" -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" \
+  "$O/jni-obj/display.o" "$O/jni-obj/audio_jni.o" "$O/jni-obj/venc_jni.o" \
+  -laaudio -lmediandk -landroid -lnativewindow -llog -ldl -static-libstdc++
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
@@ -158,7 +164,8 @@ else
 fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
-for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns build/guest-bt/idroid-bt; do
+for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns build/guest-bt/idroid-bt \
+              build/guest-vt/idroid-vt.dylib build/guest-gfx/idroid-gfx.dylib; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else
@@ -166,6 +173,11 @@ for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns b
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+if [ -d assets/metallib ]; then
+  mkdir -p "$O/assets/metallib"
+  cp assets/metallib/*.metallib "$O/assets/metallib/" 2>/dev/null || true
+  (cd "$O" && zip -q -r base.apk assets/metallib)
+fi
 if [ -f build/guest-dns/idroid-dns-mac ]; then
   mkdir -p "$O/assets/daemons-mac"
   cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"

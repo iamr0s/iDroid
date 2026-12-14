@@ -992,9 +992,49 @@ final class WifiLink {
         }
     }
 
+    @SuppressWarnings("deprecation")
     private void associateInternal(int cmdSeq, String ssid, String bssid, String psk,
                                    boolean isWpa3, boolean forCarPlay) {
         if (ssid == null || ssid.isEmpty()) return;
+        String resolvedBssid = (bssid != null && !bssid.isEmpty() && !"00:00:00:00:00:00".equals(bssid))
+                ? bssid : null;
+        boolean resolvedWpa3 = isWpa3;
+        WifiManager wm = app.getSystemService(WifiManager.class);
+        if (wm != null) {
+            try {
+                List<ScanResult> scans = wm.getScanResults();
+                if (scans != null) {
+                    ScanResult best = null;
+                    for (ScanResult sr : scans) {
+                        if (sr == null || !ssid.equals(cleanSsidString(sr.SSID))) continue;
+                        if (resolvedBssid != null && sr.BSSID != null
+                                && resolvedBssid.equalsIgnoreCase(sr.BSSID)) {
+                            best = sr;
+                            break;
+                        }
+                        if (best == null) {
+                            best = sr;
+                        } else {
+                            boolean sr5g = sr.frequency >= 4900;
+                            boolean best5g = best.frequency >= 4900;
+                            if ((sr5g && !best5g) || (sr5g == best5g && sr.level > best.level)) {
+                                best = sr;
+                            }
+                        }
+                    }
+                    if (best != null) {
+                        if (resolvedBssid == null && best.BSSID != null && !best.BSSID.isEmpty()
+                                && !"00:00:00:00:00:00".equals(best.BSSID)) {
+                            resolvedBssid = best.BSSID;
+                        }
+                        if (!resolvedWpa3 && mapScanSecurity(best.capabilities) == SEC_WPA3_SAE) {
+                            resolvedWpa3 = true;
+                        }
+                    }
+                }
+            } catch (SecurityException ignored) {
+            }
+        }
         clearSpecifierRequest();
         synchronized (lock) {
             targetSsid = ssid;
@@ -1008,7 +1048,7 @@ final class WifiLink {
         if (HostPrivilege.isAvailable()) {
             HostPrivilege.setWifiEnabled(true);
             boolean dispatched = HostPrivilege.connectWifiPrimaryAsync(
-                    ssid, psk, isWpa3, forCarPlay,
+                    ssid, psk, resolvedWpa3, forCarPlay,
                     new HostPrivilege.ConnectCallback() {
                         @Override
                         public void onAccepted() {
@@ -1036,11 +1076,11 @@ final class WifiLink {
             if (cm != null) {
                 try {
                     WifiNetworkSpecifier.Builder sb = new WifiNetworkSpecifier.Builder().setSsid(ssid);
-                    if (bssid != null && !bssid.isEmpty()) {
-                        sb.setBssid(MacAddress.fromString(bssid));
+                    if (resolvedBssid != null && !resolvedBssid.isEmpty()) {
+                        sb.setBssid(MacAddress.fromString(resolvedBssid));
                     }
                     if (psk != null && !psk.isEmpty()) {
-                        if (isWpa3 && Build.VERSION.SDK_INT >= 29) sb.setWpa3Passphrase(psk);
+                        if (resolvedWpa3 && Build.VERSION.SDK_INT >= 29) sb.setWpa3Passphrase(psk);
                         else sb.setWpa2Passphrase(psk);
                     }
                     NetworkRequest nr = new NetworkRequest.Builder()

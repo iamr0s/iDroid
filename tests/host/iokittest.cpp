@@ -48,6 +48,8 @@ int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
   return 0;
 }
 int deallocate(uint64_t, uint64_t) { return 0; }
+uint64_t allocate(uint64_t, uint64_t, uint64_t) { return 0; }
+void release(uint64_t, uint64_t) {}
 }  // namespace vm
 
 namespace identity {
@@ -127,6 +129,8 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
 uint32_t kobject_port(mig::Kobj, uint64_t data) { return 0x4000 + static_cast<uint32_t>(data); }
 uint32_t io_object_port(uint32_t node) { return 0x4000 + node; }
 uint64_t kernel_send(uint32_t, uint32_t, const uint8_t*, uint32_t, uint64_t) { return 0; }
+uint64_t resolve_port_key(uint32_t name) { return name; }
+uint64_t kernel_send_port_key(uint64_t, const uint8_t*, uint32_t, uint64_t) { return 0; }
 }  // namespace ipc
 
 }  // namespace idroid

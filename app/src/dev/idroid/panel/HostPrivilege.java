@@ -564,6 +564,7 @@ final class HostPrivilege {
                 "android.permission.BLUETOOTH_CONNECT",
                 "android.permission.BLUETOOTH_SCAN",
                 "android.permission.BLUETOOTH_ADVERTISE",
+                "android.permission.RECORD_AUDIO",
                 "android.permission.POST_NOTIFICATIONS",
         };
         Object permMgr = null;

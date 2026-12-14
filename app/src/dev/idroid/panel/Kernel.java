@@ -60,6 +60,8 @@ final class Kernel {
             if (cur.ios()) {
                 WifiLink.start(c);
                 HostBluetooth.start(c);
+                HostVideoEncoder.getInstance().start();
+                AudioLink.ensureNativeStarted(c);
             }
             if (cur == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             return State.RUNNING;
@@ -89,6 +91,8 @@ final class Kernel {
         if (device.ios()) {
             WifiLink.start(c);
             HostBluetooth.start(c);
+            HostVideoEncoder.getInstance().start();
+            AudioLink.ensureNativeStarted(c);
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
             String btMac = HostPrivilege.resolveBluetoothMac(c, null);
