@@ -337,4 +337,15 @@
     <string name="safemode_body_culprit">Tweak 有効時に SpringBoard が繰り返しクラッシュしたため、Tweak を一時的に無効化しました。\n\n原因とみられる Tweak: %1$s\n\nSileo を開いてこの Tweak を削除してください。</string>
     <string name="safemode_body_loaded">Tweak 有効時に SpringBoard が繰り返しクラッシュしたため、Tweak を一時的に無効化しました。\n\n読み込まれていた Tweak: %1$s\n\nSileo を開いて非互換の Tweak を削除してください。</string>
     <string name="safemode_body_unknown">Tweak 有効時に SpringBoard が繰り返しクラッシュしたため、Tweak を一時的に無効化しました。\n\nSileo を開いて最近インストールした Tweak を削除してください。</string>
+    <string name="settings_privilege">特権ブリッジ（Shizuku / Root）</string>
+    <string name="settings_privilege_help">Shizuku または Direct Root を使用して、スロットリングなしの Wi-Fi スキャンと特権 Wi-Fi 状態取得を行うオプション機能です。オフ時や未許可時は標準の Android SDK にフォールバックします。</string>
+    <string name="settings_priv_mode_off">オフ（標準 Android SDK）</string>
+    <string name="settings_priv_mode_auto">自動（Shizuku または直接 Root）</string>
+    <string name="settings_priv_mode_shizuku">Shizuku のみ</string>
+    <string name="settings_priv_mode_root">直接 Root のみ</string>
+    <string name="settings_priv_status_off">オフ · 標準 Android SDK</string>
+    <string name="settings_priv_status_root">有効（直接 Root）</string>
+    <string name="settings_priv_status_shizuku_root">有効（Shizuku Root）</string>
+    <string name="settings_priv_status_shizuku_adb">有効（Shizuku ADB）</string>
+    <string name="settings_priv_status_waiting">%1$s · タップして接続またはモード変更</string>
 </resources>

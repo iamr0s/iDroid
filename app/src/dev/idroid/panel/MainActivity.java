@@ -175,6 +175,7 @@ public final class MainActivity extends Activity {
         visible = self;
         if (!Device.current(this).ios()) WifiLink.stop();
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
+            WifiLink.stop();
             startActivity(new android.content.Intent(this, SetupActivity.class));
             finish();
             return;
@@ -182,7 +183,6 @@ public final class MainActivity extends Activity {
         displayManager = getSystemService(DisplayManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
-        if (Device.current(this).ios()) WifiLink.start(this);
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
         end = restart -> {
@@ -929,7 +929,10 @@ public final class MainActivity extends Activity {
                 android.os.SystemClock.sleep(2000);
                 if (boot != Kernel.generation()) return;
                 if (!Kernel.ended()) continue;
-                Kernel.report(boot, BackgroundService::stop);  // this boot's system is gone
+                Kernel.report(boot, () -> {  // this boot's system is gone
+                    BackgroundService.stop();
+                    WifiLink.stop();
+                });
                 if (owner.get() == null) return;
                 String why = Kernel.why(app);
                 Kernel.report(boot, () -> {  // the boot or the activity may have changed during the read

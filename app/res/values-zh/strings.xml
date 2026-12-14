@@ -379,4 +379,15 @@
     <string name="safemode_body_culprit">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n疑似插件：%1$s\n\n请打开 Sileo 卸载该插件，然后注销桌面。</string>
     <string name="safemode_body_loaded">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n已加载插件：%1$s\n\n请打开 Sileo 卸载不兼容的插件，然后注销桌面。</string>
     <string name="safemode_body_unknown">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n请打开 Sileo 卸载最近安装的插件，然后注销桌面。</string>
+    <string name="settings_privilege">特权桥接底座（Shizuku / Root）</string>
+    <string name="settings_privilege_help">可选的增强后端，通过 Shizuku 或 Direct Root 提供免限频 Wi-Fi 扫描与特权 Wi-Fi 状态读取；关闭或未授权时始终回落到标准 Android SDK。</string>
+    <string name="settings_priv_mode_off">关闭（标准 Android SDK）</string>
+    <string name="settings_priv_mode_auto">自动（优先已授权 Shizuku 或直连 Root）</string>
+    <string name="settings_priv_mode_shizuku">仅 Shizuku</string>
+    <string name="settings_priv_mode_root">仅直连 Root</string>
+    <string name="settings_priv_status_off">已关闭 · 标准 Android SDK</string>
+    <string name="settings_priv_status_root">已就绪（直连 Root）</string>
+    <string name="settings_priv_status_shizuku_root">已就绪（Shizuku Root）</string>
+    <string name="settings_priv_status_shizuku_adb">已就绪（Shizuku ADB）</string>
+    <string name="settings_priv_status_waiting">%1$s · 点击连接或切换模式</string>
 </resources>

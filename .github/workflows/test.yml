@@ -207,6 +207,18 @@ jobs:
                      UpdateSiteTest UpdateFeedTest NetworkSummaryTest MacKeyMapCharTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done
+          ANDROID_JAR="$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"
+          mkdir -p build/host/hidden-classes
+          javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$ANDROID_JAR" -d build/host/hidden-classes \
+            $(find app/hidden-api -name '*.java')
+          PRIV_CP="$ANDROID_JAR:build/host/hidden-classes:build/host/java-classes"
+          for rj in app/libs/runtime/*.jar; do PRIV_CP="$PRIV_CP:$rj"; done
+          javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$PRIV_CP" -d build/host/java-classes \
+            app/src/dev/idroid/panel/PrivilegeBinderProvider.java \
+            app/src/dev/idroid/panel/PrivilegeRootServer.java \
+            app/src/dev/idroid/panel/HostPrivilege.java \
+            tests/android/HostPrivilegeTest.java
+          java -cp "$PRIV_CP" dev.idroid.panel.HostPrivilegeTest
 
   build-ikernel:
     needs: plan
