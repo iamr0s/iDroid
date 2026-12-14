@@ -29,6 +29,7 @@ import android.os.Bundle;
 import android.os.IBinder;
 import android.os.IInterface;
 import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.os.RemoteException;
 import android.util.Log;
@@ -1797,5 +1798,79 @@ final class HostPrivilege {
         if (r instanceof Boolean) return (Boolean) r;
         if (r instanceof Integer) return ((Integer) r) == 0 || ((Integer) r) == 1;
         return true;
+    }
+
+    // ---- USB Gadget Passthrough (UID-0 ConfigFS + FunctionFS via PrivilegeRootServer) ----
+
+    interface UsbGadgetEnableCallback {
+        void onResult(ParcelFileDescriptor[] endpoints, String error);
+    }
+
+    private static final Binder USB_CLIENT_WATCHER = new Binder();
+
+    static void enableUsbMuxGadgetAsync(Context ctx, String udid, boolean keepAdb, UsbGadgetEnableCallback callback) {
+        if (ctx != null) init(ctx);
+        obtainRootServerBinder(new RootBinderCallback() {
+            @Override
+            public void onReady(IBinder rootServer) {
+                Parcel data = Parcel.obtain();
+                Parcel reply = Parcel.obtain();
+                try {
+                    data.writeInterfaceToken(PrivilegeRootServer.DESCRIPTOR);
+                    data.writeString(udid != null ? udid : UsbGadgetController.DEFAULT_GUEST_UDID);
+                    data.writeInt(keepAdb ? 1 : 0);
+                    data.writeStrongBinder(USB_CLIENT_WATCHER);
+                    if (!rootServer.transact(PrivilegeRootServer.CODE_USB_ENABLE, data, reply, 0)) {
+                        if (callback != null) callback.onResult(null, "transact_failed");
+                        return;
+                    }
+                    reply.readException();
+                    int ok = reply.readInt();
+                    if (ok == 1) {
+                        ParcelFileDescriptor ep1 = ParcelFileDescriptor.CREATOR.createFromParcel(reply);
+                        ParcelFileDescriptor ep2 = ParcelFileDescriptor.CREATOR.createFromParcel(reply);
+                        if (callback != null) callback.onResult(new ParcelFileDescriptor[]{ep1, ep2}, null);
+                    } else {
+                        String err = reply.readString();
+                        if (callback != null) callback.onResult(null, err != null ? err : "gadget_error");
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "enableUsbMuxGadgetAsync failed", t);
+                    if (callback != null) callback.onResult(null, t.getMessage());
+                } finally {
+                    reply.recycle();
+                    data.recycle();
+                }
+            }
+
+            @Override
+            public void onError(String reason) {
+                if (callback != null) callback.onResult(null, reason != null ? reason : "root_unavailable");
+            }
+        });
+    }
+
+    static void disableUsbMuxGadgetAsync(Context ctx, Runnable onDone) {
+        if (ctx != null) init(ctx);
+        IBinder rootServer = isDirectRootAlive() ? directRootBinder : shizukuRootUserBinder;
+        if (rootServer == null || !rootServer.isBinderAlive()) {
+            if (onDone != null) onDone.run();
+            return;
+        }
+        new Thread(() -> {
+            Parcel data = Parcel.obtain();
+            Parcel reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(PrivilegeRootServer.DESCRIPTOR);
+                rootServer.transact(PrivilegeRootServer.CODE_USB_DISABLE, data, reply, 0);
+                reply.readException();
+            } catch (Throwable t) {
+                Log.w(TAG, "disableUsbMuxGadgetAsync failed", t);
+            } finally {
+                reply.recycle();
+                data.recycle();
+                if (onDone != null) onDone.run();
+            }
+        }, "idroid-usb-disable").start();
     }
 }

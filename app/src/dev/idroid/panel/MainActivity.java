@@ -128,6 +128,7 @@ public final class MainActivity extends Activity {
         if (!Device.current(this).ios()) {
             WifiLink.stop();
             HostBluetooth.stop();
+            UsbMuxLink.stop();
             HostVideoEncoder.getInstance().stop();
         }
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
@@ -140,6 +141,7 @@ public final class MainActivity extends Activity {
         if (Device.current(this).ios()) {
             WifiLink.start(this);
             HostBluetooth.start(this);
+            UsbMuxLink.start(this);
             HostVideoEncoder.getInstance().start();
             AudioLink.ensureNativeStarted(this);
         }

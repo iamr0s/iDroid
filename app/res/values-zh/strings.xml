@@ -299,4 +299,8 @@
     <string name="settings_bt_mac_hint">AA:BB:CC:DD:EE:FF（留空恢复自动读取）</string>
     <string name="settings_bt_mac_reset">恢复自动</string>
     <string name="settings_bt_mac_invalid">请输入有效的 6 字节蓝牙硬件 MAC（AA:BB:CC:DD:EE:FF）</string>
+    <string name="settings_usb_passthrough">USB 设备直通</string>
+    <string name="settings_usb_passthrough_detail">将 iOS 模拟为 Apple USB 设备（支持爱思助手、Finder 与有线 CarPlay），关闭后无损恢复本机 USB 模式</string>
+    <string name="settings_usb_passthrough_need_root">USB 设备直通需要直连 Root 或 Shizuku（Root 权限）</string>
+    <string name="settings_usb_passthrough_failed">无法启用 USB 设备直通（%1$s）</string>
 </resources>

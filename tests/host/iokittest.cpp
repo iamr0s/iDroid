@@ -109,6 +109,10 @@ namespace wifi {
 bool enabled() { return false; }
 }  // namespace wifi
 
+namespace usbmux {
+bool enabled() { return false; }
+}  // namespace usbmux
+
 namespace iosurface {
 bool hold(uint32_t, Props*, void**) { return false; }
 void unhold(uint32_t) {}

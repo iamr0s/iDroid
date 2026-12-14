@@ -302,4 +302,8 @@
     <string name="settings_bt_mac_hint">AA:BB:CC:DD:EE:FF (leave empty for Auto)</string>
     <string name="settings_bt_mac_reset">Auto</string>
     <string name="settings_bt_mac_invalid">Enter a valid 6-byte hardware MAC (AA:BB:CC:DD:EE:FF)</string>
+    <string name="settings_usb_passthrough">USB device passthrough</string>
+    <string name="settings_usb_passthrough_detail">Present iOS as an Apple USB device (3uTools, Finder, wired CarPlay); restores Android USB when turned off</string>
+    <string name="settings_usb_passthrough_need_root">USB passthrough requires Direct Root or Shizuku (Root)</string>
+    <string name="settings_usb_passthrough_failed">Could not enable USB passthrough (%1$s)</string>
 </resources>

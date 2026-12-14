@@ -37,6 +37,7 @@
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
+#include "usbmux.h"
 #include "vm.h"
 #include "wifi.h"
 
@@ -714,6 +715,33 @@ void add_network_stack() {
     n.parent = resources;
     g_nodes[resources].children.push_back(static_cast<int>(g_nodes.size()));
     g_nodes.push_back(std::move(n));
+  }
+  if (usbmux::enabled() && platform >= 0) {
+    bool have_mux = false;
+    for (const auto& existing : g_nodes) {
+      if (existing.cls == "AppleUSBDeviceMux") {
+        have_mux = true;
+        break;
+      }
+    }
+    if (!have_mux) {
+      int mux_idx = static_cast<int>(g_nodes.size());
+      Node mux;
+      mux.name = "AppleUSBDeviceMux";
+      mux.cls = "AppleUSBDeviceMux";
+      mux.chain = {"AppleUSBDeviceMux", "IOService", "IORegistryEntry", "OSObject"};
+      mux.id = ++top;
+      mux.planes = 1;
+      mux.props.t = Value::kDict;
+      mux.props.dict = {{"IOClass", str("AppleUSBDeviceMux")},
+                        {"IOProviderClass", str("IOPlatformExpert")},
+                        {"IOMatchCategory", str("AppleUSBDeviceMux")},
+                        {"idVendor", num(0x05ac, 16)},
+                        {"idProduct", num(0x12a8, 16)}};
+      mux.parent = platform;
+      g_nodes[platform].children.push_back(mux_idx);
+      g_nodes.push_back(std::move(mux));
+    }
   }
   if (!have_iface && platform >= 0) {
     if (wifi::enabled()) {
