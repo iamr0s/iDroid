@@ -204,18 +204,34 @@ final class GuestFiles {
         try {
             File parent = runResolv.getParentFile();
             if (parent != null && !parent.isDirectory()) parent.mkdirs();
-            if (runResolv.isFile()
-                    && content.equals(new String(readAll(runResolv), java.nio.charset.StandardCharsets.UTF_8))) {
-                return;
+            if (!runResolv.isFile()
+                    || !content.equals(new String(readAll(runResolv), java.nio.charset.StandardCharsets.UTF_8))) {
+                File tmp = new File(runResolv.getPath() + ".new");
+                try (OutputStream out = new FileOutputStream(tmp)) {
+                    out.write(content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+                tmp.setReadable(true, false);
+                tmp.renameTo(runResolv);
             }
-            File tmp = new File(runResolv.getPath() + ".new");
-            try (OutputStream out = new FileOutputStream(tmp)) {
-                out.write(content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            }
-            tmp.setReadable(true, false);
-            tmp.renameTo(runResolv);
         } catch (IOException e) {
             Log.w(TAG, "cannot write resolv.conf", e);
+        }
+        File etcResolv = new File(root, "private/etc/resolv.conf");
+        try {
+            File etcDir = etcResolv.getParentFile();
+            if (etcDir != null && !etcDir.isDirectory()) etcDir.mkdirs();
+            if (!etcResolv.exists()) {
+                try {
+                    android.system.Os.symlink("../var/run/resolv.conf", etcResolv.getPath());
+                } catch (Throwable t) {
+                    try (OutputStream out = new FileOutputStream(etcResolv)) {
+                        out.write(content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    etcResolv.setReadable(true, false);
+                }
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "cannot ensure etc/resolv.conf", e);
         }
     }
 
@@ -274,7 +290,7 @@ final class GuestFiles {
         }
     }
 
-    private static final String CARPLAY_BT_STAMP = "carplay-bt-v28\n";
+    private static final String CARPLAY_BT_STAMP = "carplay-bt-v29\n";
     private static final String[] PRUNED_NOISY_DAEMON_KEYS = {
             "/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist",
             "/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
@@ -451,7 +467,6 @@ final class GuestFiles {
                 dnsJob.put("Label", "dev.idroid.dns");
                 dnsJob.put("ProgramArguments", new java.util.ArrayList<Object>(
                         Arrays.asList("/usr/libexec/idroid-dns", "--no-dnssd")));
-                dnsJob.put("UserName", "mobile");
                 dnsJob.put("RunAtLoad", Boolean.TRUE);
                 dnsJob.put("KeepAlive", Boolean.TRUE);
                 lds.put("/System/Library/LaunchDaemons/dev.idroid.dns.plist", dnsJob);

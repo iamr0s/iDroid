@@ -714,7 +714,13 @@ void read_proc_thread_comm(int32_t host_tid, char out[64]) {
   while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = 0;
 }
 
+uint64_t g_dispatchqueue_offset = 0;
+
 }  // namespace
+
+void set_dispatchqueue_offset(uint64_t off) {
+  __atomic_store_n(&g_dispatchqueue_offset, off, __ATOMIC_RELAXED);
+}
 
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count) {
   if (!out || !count) return 4;
@@ -733,7 +739,9 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     constexpr uint32_t kWords = 6;
     if (*count < kWords) return 4;
     if (!self && thread_gone(host_tid)) return 4;
-    uint64_t v[3] = {static_cast<uint64_t>(host_tid), tsd, 0};
+    const uint64_t dq_off = __atomic_load_n(&g_dispatchqueue_offset, __ATOMIC_RELAXED);
+    const uint64_t dq = (tsd && dq_off && tsd <= UINT64_MAX - dq_off) ? (tsd + dq_off) : 0;
+    uint64_t v[3] = {static_cast<uint64_t>(host_tid), tsd, dq};
     memcpy(out, v, sizeof v);
     // XNU's THREAD_IDENTIFIER_INFO does not overwrite *thread_info_outCnt on return.
     return 0;
@@ -1646,6 +1654,7 @@ void guest_signals_on_fork(ThreadHost* th) {
 }
 
 void guest_signals_on_exec(ThreadHost* th) {
+  __atomic_store_n(&g_dispatchqueue_offset, 0, __ATOMIC_RELAXED);
   {
     SigActHold h;
     for (int dsig = 1; dsig <= 31; ++dsig) {

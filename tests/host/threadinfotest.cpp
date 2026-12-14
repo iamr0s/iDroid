@@ -421,6 +421,27 @@ int main() {
           "TASK_DYLD_INFO returns registered dyld_all_image_infos");
   }
 
+  // 7. THREAD_IDENTIFIER_INFO reports tsd + dispatchqueue_offset once bsdthread_register sets it.
+  {
+    const uint64_t saved_tsd = self->tsd;
+    self->tsd = 0x16fe00000ull;
+    set_dispatchqueue_offset(0xa0ull);
+    ReplyView rdq{};
+    check(call_thread_info(kSelfPort, mig::Kobj::kThread, 4, 6, 8, &rdq) && rdq.ret == kKernSuccess,
+          "THREAD_IDENTIFIER_INFO with dispatchqueue_offset succeeds");
+    uint64_t id_words[3] = {};
+    memcpy(id_words, rdq.words, sizeof id_words);
+    check(id_words[1] == 0x16fe00000ull && id_words[2] == 0x16fe000a0ull,
+          "THREAD_IDENTIFIER_INFO populates dispatch_qaddr = tsd + dispatchqueue_offset");
+    set_dispatchqueue_offset(0);
+    ReplyView rdq0{};
+    check(call_thread_info(kSelfPort, mig::Kobj::kThread, 4, 6, 8, &rdq0) && rdq0.ret == kKernSuccess,
+          "THREAD_IDENTIFIER_INFO after clearing dispatchqueue_offset succeeds");
+    memcpy(id_words, rdq0.words, sizeof id_words);
+    check(id_words[2] == 0, "THREAD_IDENTIFIER_INFO clears dispatch_qaddr when offset is 0");
+    self->tsd = saved_tsd;
+  }
+
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
 }

@@ -583,7 +583,74 @@ static int service_still_published(void) {
   void* ipv4 = g_sc.sc_copy(g_sc.store, g_sc.svc_ipv4_key);
   if (!ipv4) return 0;
   g_sc.cfrel(ipv4);
+  void* gdns = g_sc.sc_copy(g_sc.store, g_sc.global_dns_key);
+  if (!gdns) return 0;
+  g_sc.cfrel(gdns);
+  void* gipv4 = g_sc.sc_copy(g_sc.store, g_sc.global_ipv4_key);
+  if (!gipv4) return 0;
+  g_sc.cfrel(gipv4);
   return 1;
+}
+
+static void ensure_resolv_files(void) {
+  typedef int (*fn_open_t)(const char*, int, ...);
+  typedef ssize_t (*fn_read_t)(int, void*, size_t);
+  typedef ssize_t (*fn_write_t)(int, const void*, size_t);
+  typedef int (*fn_rename_t)(const char*, const char*);
+  typedef int (*fn_symlink_t)(const char*, const char*);
+  typedef int (*fn_mkdir_t)(const char*, unsigned int);
+  typedef int (*fn_chmod_t)(const char*, unsigned int);
+  static int s_init = 0;
+  static fn_open_t s_open;
+  static fn_read_t s_read;
+  static fn_write_t s_write;
+  static fn_rename_t s_rename;
+  static fn_symlink_t s_symlink;
+  static fn_mkdir_t s_mkdir;
+  static fn_chmod_t s_chmod;
+  if (!s_init) {
+    void* h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
+    if (h) {
+      s_open = (fn_open_t)dlsym(h, "open");
+      s_read = (fn_read_t)dlsym(h, "read");
+      s_write = (fn_write_t)dlsym(h, "write");
+      s_rename = (fn_rename_t)dlsym(h, "rename");
+      s_symlink = (fn_symlink_t)dlsym(h, "symlink");
+      s_mkdir = (fn_mkdir_t)dlsym(h, "mkdir");
+      s_chmod = (fn_chmod_t)dlsym(h, "chmod");
+    }
+    s_init = 1;
+  }
+  if (!s_open || !s_read || !s_write) return;
+  static const char kContent[] = "nameserver 127.0.0.1\n";
+  const size_t kLen = sizeof(kContent) - 1;
+  if (s_mkdir) {
+    (void)s_mkdir("/private/var/run", 0755);
+    (void)s_mkdir("/private/etc", 0755);
+  }
+  int need_write = 1;
+  int rfd = s_open("/private/var/run/resolv.conf", 0 /* O_RDONLY */);
+  if (rfd >= 0) {
+    char buf[64];
+    ssize_t got = s_read(rfd, buf, sizeof buf);
+    close(rfd);
+    if (got == (ssize_t)kLen && memcmp(buf, kContent, kLen) == 0) need_write = 0;
+  }
+  if (need_write) {
+    int wfd = s_open("/private/var/run/resolv.conf.new", 0x0601 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
+    if (wfd >= 0) {
+      (void)s_write(wfd, kContent, kLen);
+      close(wfd);
+      if (s_chmod) (void)s_chmod("/private/var/run/resolv.conf.new", 0644);
+      if (s_rename) (void)s_rename("/private/var/run/resolv.conf.new", "/private/var/run/resolv.conf");
+    }
+  }
+  int efd = s_open("/private/etc/resolv.conf", 0 /* O_RDONLY */);
+  if (efd >= 0) {
+    close(efd);
+  } else if (s_symlink) {
+    (void)s_symlink("../var/run/resolv.conf", "/private/etc/resolv.conf");
+  }
 }
 
 static void ensure_en1_setup_and_link(void) {
@@ -658,8 +725,11 @@ static void sync_wan_service(void) {
 
   if (up == 0) {
     if (g_sc.have_state == 0) return;
-    const void* gone_keys[2] = {g_sc.svc_ipv4_key, g_sc.svc_dns_key};
-    void* gone = g_sc.cfarr(NULL, gone_keys, 2, g_sc.arr_cbs);
+    const void* gone_keys[4] = {
+        g_sc.svc_ipv4_key, g_sc.svc_dns_key,
+        g_sc.global_ipv4_key, g_sc.global_dns_key,
+    };
+    void* gone = g_sc.cfarr(NULL, gone_keys, 4, g_sc.arr_cbs);
     if (gone) {
       int ok = g_sc.sc_set_mult(g_sc.store, NULL, gone, NULL) ? 1 : 0;
       g_sc.cfrel(gone);
@@ -673,6 +743,7 @@ static void sync_wan_service(void) {
     return;
   }
 
+  ensure_resolv_files();
   ensure_en1_setup_and_link();
 
   if (g_sc.have_state == 1 &&
@@ -746,10 +817,37 @@ static void sync_wan_service(void) {
   if (k_if) g_sc.cfrel(k_if);
   if (k_gw) g_sc.cfrel(k_gw);
 
+  void* global_ipv4_dict = NULL;
+  void* k_pif = g_sc.cfstr(NULL, "PrimaryInterface", kUtf8);
+  void* k_psvc = g_sc.cfstr(NULL, "PrimaryService", kUtf8);
+  void* k_ggw = g_sc.cfstr(NULL, "Router", kUtf8);
+  void* v_pif = g_sc.cfstr(NULL, g_sc.if_name, kUtf8);
+  void* v_psvc = g_sc.cfstr(NULL, g_sc.use_en1 ? "dev.idroid.en1" : "dev.idroid.en0", kUtf8);
+  void* v_ggw = g_sc.cfstr(NULL, gw_str, kUtf8);
+  if (k_pif && k_psvc && k_ggw && v_pif && v_psvc && v_ggw) {
+    const void* gk[3] = {k_pif, k_psvc, k_ggw};
+    const void* gv[3] = {v_pif, v_psvc, v_ggw};
+    global_ipv4_dict = g_sc.cfdict(NULL, gk, gv, now.router_be != 0 ? 3 : 2,
+                                   g_sc.dict_kcbs, g_sc.dict_vcbs);
+  }
+  if (k_pif) g_sc.cfrel(k_pif);
+  if (k_psvc) g_sc.cfrel(k_psvc);
+  if (k_ggw) g_sc.cfrel(k_ggw);
+  if (v_pif) g_sc.cfrel(v_pif);
+  if (v_psvc) g_sc.cfrel(v_psvc);
+  if (v_ggw) g_sc.cfrel(v_ggw);
+
   if (ipv4_dict && dns_dict) {
-    const void* m_keys[2] = {g_sc.svc_ipv4_key, g_sc.svc_dns_key};
-    const void* m_vals[2] = {ipv4_dict, dns_dict};
-    void* both = g_sc.cfdict(NULL, m_keys, m_vals, 2, g_sc.dict_kcbs, g_sc.dict_vcbs);
+    const void* m_keys[4] = {
+        g_sc.svc_ipv4_key, g_sc.svc_dns_key,
+        g_sc.global_ipv4_key, g_sc.global_dns_key,
+    };
+    const void* m_vals[4] = {
+        ipv4_dict, dns_dict,
+        global_ipv4_dict ? global_ipv4_dict : ipv4_dict, dns_dict,
+    };
+    void* both = g_sc.cfdict(NULL, m_keys, m_vals, global_ipv4_dict ? 4 : 2,
+                             g_sc.dict_kcbs, g_sc.dict_vcbs);
     if (both) {
       int ok = g_sc.sc_set_mult(g_sc.store, both, NULL, NULL) ? 1 : 0;
       g_sc.cfrel(both);
@@ -761,6 +859,8 @@ static void sync_wan_service(void) {
       }
     }
   }
+
+  if (global_ipv4_dict) g_sc.cfrel(global_ipv4_dict);
 
   if (ipv4_dict) g_sc.cfrel(ipv4_dict);
   if (dns_dict) g_sc.cfrel(dns_dict);

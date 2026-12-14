@@ -311,6 +311,15 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
   } else {
     r = search(h, pref_hi);
   }
+  // For default-range requests (hint == kAllocHint), search [kGuestLo, kAllocHint) before
+  // spilling above kDefaultRangeEnd: [kGuestLo, kAllocHint) lies inside [kGuestLo, kDefaultRangeEnd)
+  // and keeps map_anon() from failing with KERN_NO_SPACE (or do_mmap() from invading
+  // vm.malloc_ranges / memobj remote slots at 0x400000000..0x500000000) once [kAllocHint,
+  // kDefaultRangeEnd) fragments in large apps.
+  if (r == UINT64_MAX && hint == kAllocHint && h) {
+    uint64_t lo_hi = h + n < pref_hi ? h + n : pref_hi;
+    r = search(0, lo_hi);
+  }
   if (r == UINT64_MAX && pref_hi < top) r = search(pref_hi, top);
   if (r == UINT64_MAX && h) r = search(0, h + n < top ? h + n : top);
   if (r == UINT64_MAX) return 0;
@@ -334,8 +343,9 @@ void release(uint64_t addr, uint64_t len) {
 
 bool is_heap_tag(uint32_t tag) {
   switch (tag) {
-    case 2: case 3: case 4: case 7: case 9: case 12: case 13: case 42: case 43: case 45:
-    case 51: case 53: case 70: case 88: case 89: case 100:
+    case 1: case 2: case 3: case 4: case 7: case 8: case 9: case 11: case 12: case 13:
+    case 42: case 43: case 45: case 51: case 52: case 53: case 54: case 63: case 65:
+    case 70: case 88: case 89: case 100:
       return true;
     default:
       return false;

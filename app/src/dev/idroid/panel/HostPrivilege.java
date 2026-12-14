@@ -1382,6 +1382,18 @@ final class HostPrivilege {
                 try {
                     cfg.setSecurityParams(WifiConfiguration.SECURITY_TYPE_PSK);
                     applied = true;
+                    // On Android 13+ (including HyperOS), WifiConfigurationUtil.addPskUpgradableSecurityTypeIfNecessary
+                    // checks !cfg.isSecurityType(SAE) (which ignores SecurityParams.isEnabled()) and auto-adds an
+                    // enabled SAE auto-upgrade entry (wpa3-sae^), breaking WPA2/WPA3 transition routers that fail SAE H2E/PMF.
+                    // Pre-populating a disabled SAE SecurityParams makes isSecurityType(SAE) true while keeping SAE disabled.
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        Method addSp = findMethod(WifiConfiguration.class, "addSecurityParams", int.class);
+                        Method setEn = findMethod(WifiConfiguration.class, "setSecurityParamsEnabled", int.class, boolean.class);
+                        if (addSp != null && setEn != null) {
+                            addSp.invoke(cfg, WifiConfiguration.SECURITY_TYPE_SAE);
+                            setEn.invoke(cfg, WifiConfiguration.SECURITY_TYPE_SAE, false);
+                        }
+                    }
                 } catch (Throwable ignored) {
                 }
             }
@@ -1406,12 +1418,124 @@ final class HostPrivilege {
             IBinder pb = wrapService("package");
             List<String> pkgs = candidateCallingPackages(callerUid, pb);
             List<AttributionSource> attrs = buildAttributionSources(callerUid, pb);
+            purgeStaleConfiguredWifiNetworks(svc, ssid, psk, pkgs, attrs);
             WifiConfiguration cfg = buildWifiConfiguration(ssid, psk, pureSae, hidden, allowAutojoin);
             return dispatchConnectWithPkgFallback(svc, cfg, pkgs, attrs, 0, callback);
         } catch (Throwable t) {
             Log.w(TAG, "connectWifiPrimaryAsync failed for " + ssid, t);
         }
         return false;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void purgeStaleConfiguredWifiNetworks(IWifiManager svc, String ssid, String psk,
+                                                         List<String> pkgs, List<AttributionSource> attrs) {
+        if (svc == null || ssid == null || ssid.isEmpty()) return;
+        String quoted = "\"" + ssid + "\"";
+        List<?> existing = null;
+        for (String methodName : new String[]{"getPrivilegedConfiguredNetworks", "getConfiguredNetworks"}) {
+            if (existing != null && !existing.isEmpty()) break;
+            for (Method m : svc.getClass().getMethods()) {
+                if (!methodName.equals(m.getName())) continue;
+                Class<?>[] pt = m.getParameterTypes();
+                for (String pkg : pkgs) {
+                    Bundle extras = new Bundle();
+                    if (Build.VERSION.SDK_INT >= 31 && !attrs.isEmpty()) {
+                        AttributionSource matched = attrs.get(0);
+                        for (AttributionSource a : attrs) {
+                            if (pkg.equals(a.getPackageName())) {
+                                matched = a;
+                                break;
+                            }
+                        }
+                        extras.putParcelable(EXTRA_ATTRIBUTION_SOURCE, matched);
+                    }
+                    Object[] args = new Object[pt.length];
+                    boolean supported = true;
+                    for (int i = 0; i < pt.length; i++) {
+                        if (pt[i] == String.class) args[i] = (i == 0) ? pkg : null;
+                        else if (pt[i] == Bundle.class) args[i] = extras;
+                        else { supported = false; break; }
+                    }
+                    if (!supported) continue;
+                    try {
+                        Object res = m.invoke(svc, args);
+                        if (res != null) {
+                            Method getList = findMethod(res.getClass(), "getList");
+                            if (getList != null) {
+                                Object listObj = getList.invoke(res);
+                                if (listObj instanceof List) {
+                                    existing = (List<?>) listObj;
+                                    break;
+                                }
+                            } else if (res instanceof List) {
+                                existing = (List<?>) res;
+                                break;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (existing != null && !existing.isEmpty()) break;
+            }
+        }
+        if (existing == null || existing.isEmpty()) return;
+        boolean freshCredentials = psk != null && !psk.isEmpty();
+        for (Object item : existing) {
+            if (!(item instanceof WifiConfiguration)) continue;
+            WifiConfiguration c = (WifiConfiguration) item;
+            if (c.networkId < 0) continue;
+            if (!quoted.equals(c.SSID) && !ssid.equals(c.SSID)) continue;
+            boolean shouldRemove = freshCredentials;
+            if (!shouldRemove) {
+                try {
+                    Method getStatus = findMethod(WifiConfiguration.class, "getNetworkSelectionStatus");
+                    if (getStatus != null) {
+                        Object st = getStatus.invoke(c);
+                        if (st != null) {
+                            Method getState = findMethod(st.getClass(), "getNetworkSelectionState");
+                            if (getState != null) {
+                                Object stateVal = getState.invoke(st);
+                                if (stateVal instanceof Integer && ((Integer) stateVal) != 0) {
+                                    shouldRemove = true;
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!shouldRemove) continue;
+            boolean forgotten = false;
+            for (Method fm : svc.getClass().getMethods()) {
+                if (!"forget".equals(fm.getName())) continue;
+                Class<?>[] pt = fm.getParameterTypes();
+                if (pt.length == 0 || pt[0] != int.class) continue;
+                Object[] args = new Object[pt.length];
+                args[0] = c.networkId;
+                for (int i = 1; i < pt.length; i++) {
+                    if (pt[i] == IActionListener.class) args[i] = null;
+                    else if (pt[i] == String.class) args[i] = pkgs.isEmpty() ? "com.android.shell" : pkgs.get(0);
+                    else args[i] = null;
+                }
+                try {
+                    fm.invoke(svc, args);
+                    forgotten = true;
+                    Log.i(TAG, "purged stale Wi-Fi config netId=" + c.networkId + " for " + ssid);
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!forgotten) {
+                for (String pkg : pkgs) {
+                    try {
+                        Method rm = findMethod(svc.getClass(), "removeNetwork", int.class, String.class);
+                        if (rm != null && isSuccessReturn(rm.invoke(svc, c.networkId, pkg))) break;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
     }
 
     private static boolean dispatchConnectWithPkgFallback(IWifiManager svc, WifiConfiguration cfg,

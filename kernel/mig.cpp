@@ -946,6 +946,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_task_resume:
       n = r.simple(proc::task_suspend_resume(static_cast<int>(rq.kobj_data), rq.id == gen::MIG_task_suspend));
       return 0;
+    case gen::MIG_mach_make_memory_entry:
     case gen::MIG__mach_make_memory_entry:
     case gen::MIG_mach_make_memory_entry_64: {
       // [parent port] size, offset, permission -> object_handle, size
@@ -1013,10 +1014,14 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       // fixed mappings into them succeed as long as they are free.
       n = r.simple(KERN_SUCCESS);
       return 0;
+    case gen::MIG_vm_inherit:
+    case gen::MIG_vm_behavior_set:
     case gen::MIG_mach_vm_inherit:
     case gen::MIG_mach_vm_behavior_set:
       n = r.simple(KERN_SUCCESS);
       return 0;
+    case gen::MIG_vm_map:
+    case gen::MIG_vm_map_64:
     case gen::MIG_mach_vm_map: {
       // [object port] address, size, mask, flags, offset, copy, cur, max, inheritance
       uint64_t addr = arg<uint64_t>(rq, 0);
@@ -1058,6 +1063,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &addr, 8);
       return 0;
     }
+    case gen::MIG_vm_remap:
     case gen::MIG_mach_vm_remap: {
       // [src_task port] target_address, size, mask, flags, src_address, copy, inheritance
       // -> target_address, cur_protection, max_protection
@@ -1210,6 +1216,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.spec(sp);
       return 0;
     }
+    case gen::MIG_vm_copy:
     case gen::MIG_mach_vm_copy: {
       // (source_address, size, dest_address), in the caller's own address space
       uint64_t src = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8), dst = arg<uint64_t>(rq, 16);
