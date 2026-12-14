@@ -361,6 +361,8 @@ public final class SettingsActivity extends Activity {
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
             ui.row(guest, getString(R.string.settings_privilege), privilegeStatusText(),
                     R.string.settings_privilege_help, v -> choosePrivilegeMode());
+            ui.row(guest, getString(R.string.settings_bt_mac), bluetoothMacStatusText(),
+                    R.string.settings_bt_mac_help, v -> editBluetoothMacOverride());
         }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
@@ -421,6 +423,53 @@ public final class SettingsActivity extends Activity {
             HostPrivilege.setMode(this, modes[which], true);
             render();
         });
+    }
+
+    private String bluetoothMacStatusText() {
+        String manual = HostPrivilege.getBluetoothMacOverride(this);
+        if (!manual.isEmpty()) {
+            return getString(R.string.settings_bt_mac_manual, manual);
+        }
+        String resolved = HostPrivilege.resolveBluetoothMac(this, null);
+        String macText = HostPrivilege.isValidHardwareMac(resolved)
+                ? resolved
+                : getString(R.string.settings_priv_mac_unknown);
+        return getString(R.string.settings_bt_mac_auto, macText);
+    }
+
+    private void editBluetoothMacOverride() {
+        android.widget.EditText input = new android.widget.EditText(this);
+        input.setSingleLine(true);
+        input.setTypeface(android.graphics.Typeface.MONOSPACE);
+        input.setHint(R.string.settings_bt_mac_hint);
+        String currentOverride = HostPrivilege.getBluetoothMacOverride(this);
+        if (!currentOverride.isEmpty()) {
+            input.setText(currentOverride);
+            input.setSelection(currentOverride.length());
+        }
+        android.widget.FrameLayout box = new android.widget.FrameLayout(this);
+        int pad = ui.dp(20);
+        box.setPadding(pad, ui.dp(12), pad, 0);
+        box.addView(input);
+
+        new android.app.AlertDialog.Builder(this, R.style.Idroid_Dialog)
+                .setTitle(R.string.settings_bt_mac)
+                .setView(box)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setNeutralButton(R.string.settings_bt_mac_reset, (d, w) -> {
+                    HostPrivilege.setBluetoothMacOverride(this, "");
+                    render();
+                })
+                .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    String val = input.getText() != null ? input.getText().toString().trim() : "";
+                    if (!HostPrivilege.setBluetoothMacOverride(this, val)) {
+                        android.widget.Toast.makeText(this, R.string.settings_bt_mac_invalid,
+                                android.widget.Toast.LENGTH_LONG).show();
+                    } else {
+                        render();
+                    }
+                })
+                .show();
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {

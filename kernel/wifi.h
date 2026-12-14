@@ -100,6 +100,10 @@ void init();
 void enable();
 bool enabled();
 
+// Overrides en0's reported MAC address (e.g. from --bt-mac so Wireless CarPlay Bonjour deviceID matches).
+void set_mac(const uint8_t mac[6]);
+const uint8_t* mac();
+
 // Tracks whether the Android WifiLink client is currently attached to --wifi-socket.
 void set_client_connected(bool connected);
 

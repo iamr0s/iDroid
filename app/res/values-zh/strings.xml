@@ -292,4 +292,11 @@
     <string name="settings_priv_status_shizuku_adb">已就绪（Shizuku ADB）· 蓝牙 %1$s</string>
     <string name="settings_priv_status_waiting">%1$s · 点击连接或切换模式</string>
     <string name="settings_priv_mac_unknown">未读取</string>
+    <string name="settings_bt_mac">蓝牙物理 MAC 地址</string>
+    <string name="settings_bt_mac_help">同步给 iOS IOKit、Bonjour 与无线 CarPlay 握手的本机蓝牙 MAC 地址。可通过 Shizuku 或 Root 自动读取，也可从 Android 设置 → 关于本机 → 状态信息中手动填写。</string>
+    <string name="settings_bt_mac_auto">自动 · %1$s</string>
+    <string name="settings_bt_mac_manual">手动 · %1$s</string>
+    <string name="settings_bt_mac_hint">AA:BB:CC:DD:EE:FF（留空恢复自动读取）</string>
+    <string name="settings_bt_mac_reset">恢复自动</string>
+    <string name="settings_bt_mac_invalid">请输入有效的 6 字节蓝牙硬件 MAC（AA:BB:CC:DD:EE:FF）</string>
 </resources>

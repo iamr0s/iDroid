@@ -39,4 +39,10 @@ void reset_after_fork();
 // Allocate the built-in display state once, before the first guest fork.
 void init_panel_power();
 
+// Records the host's hardware Bluetooth MAC ("AA:BB:CC:DD:EE:FF") before load() so IORegistry
+// chosen ("mac-address-bluetooth0") and bluetooth ("local-mac-address") report it.
+bool set_bt_mac(const char* mac_str);
+bool has_bt_mac();
+const uint8_t* bt_mac();
+
 }  // namespace idroid::iokit

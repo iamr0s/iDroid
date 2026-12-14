@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>platform-application</key>
+	<true/>
+	<key>com.apple.private.security.no-sandbox</key>
+	<true/>
+	<key>com.apple.bluetooth.system</key>
+	<true/>
+	<key>com.apple.private.accessories.transport-client</key>
+	<true/>
+	<key>com.apple.accessories.ACCBluetoothPairingService.access</key>
+	<true/>
+	<key>com.apple.private.externalaccessory.showallaccessories</key>
+	<true/>
+	<key>com.apple.private.carkit</key>
+	<true/>
+	<key>com.apple.private.carkit.carconnectiontime</key>
+	<true/>
+	<key>com.apple.SystemConfiguration.SCDynamicStore-write-access</key>
+	<dict>
+		<key>keys</key>
+		<array>
+			<string>State:/Network/Service/dev.idroid.en0/IPv4</string>
+			<string>State:/Network/Service/dev.idroid.en0/DNS</string>
+		</array>
+	</dict>
+</dict>
+</plist>

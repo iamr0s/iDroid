@@ -481,6 +481,8 @@ int g_dt_root = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
 std::atomic<bool> g_loaded{false};
 Lock g_load_lock;
+bool g_has_bt_mac = false;
+uint8_t g_bt_mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x02};
 
 int add_node(const Value& v, int parent) {
   int idx = static_cast<int>(g_nodes.size());
@@ -630,6 +632,7 @@ void add_network_stack() {
       for (size_t i = 0; i < g_nodes.size(); ++i) {
         if ((g_nodes[i].planes & 2) && g_nodes[i].name == "wlan") have_dt_wlan = true;
       }
+      const uint8_t* en0_mac = g_has_bt_mac ? g_bt_mac : wifi::kEn0Mac;
       if (!have_dt_wlan && g_dt_root >= 0) {
         Node dt;
         dt.name = "wlan";
@@ -641,7 +644,7 @@ void add_network_stack() {
         dt.props.dict = {{"name", bytes(reinterpret_cast<const uint8_t*>("wlan"), 5)},
                          {"compatible", bytes(reinterpret_cast<const uint8_t*>("wlan"), 5)},
                          {"device_type", bytes(reinterpret_cast<const uint8_t*>("network"), 8)},
-                         {"mac-address-wifi0", bytes(wifi::kEn0Mac, sizeof wifi::kEn0Mac)}};
+                         {"mac-address-wifi0", bytes(en0_mac, 6)}};
         dt.parent = g_dt_root;
         g_nodes[g_dt_root].children.push_back(static_cast<int>(g_nodes.size()));
         g_nodes.push_back(std::move(dt));
@@ -672,7 +675,7 @@ void add_network_stack() {
       ctl.props.t = Value::kDict;
       ctl.props.dict = {{"IOClass", str("IO80211Controller")},
                         {"IOProviderClass", str("AppleARMIODevice")},
-                        {"IOMACAddress", bytes(wifi::kEn0Mac, sizeof wifi::kEn0Mac)},
+                        {"IOMACAddress", bytes(en0_mac, 6)},
                         {"IOBuiltin", flag(true)}};
       ctl.parent = bus_idx;
       g_nodes[bus_idx].children.push_back(ctl_idx);
@@ -697,7 +700,7 @@ void add_network_stack() {
                           {"IOBuiltin", flag(true)},
                           {"IOPrimaryInterface", flag(true)},
                           {"IO80211InterfaceRole", str("Infrastructure")},
-                          {"IOMACAddress", bytes(wifi::kEn0Mac, sizeof wifi::kEn0Mac)}};
+                          {"IOMACAddress", bytes(en0_mac, 6)}};
       iface.parent = ctl_idx;
       g_nodes[ctl_idx].children.push_back(if_idx);
       g_nodes.push_back(std::move(iface));
@@ -707,7 +710,8 @@ void add_network_stack() {
     // IOService parents: interface (IOEthernetInterface "en0") -> controller
     // (IOEthernetController) -> bus. Keep the bus named "ethernet" rather than "wlan"
     // so launchd does not spawn wifid (which hangs clients when no Wi-Fi hardware exists).
-    static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+    static constexpr uint8_t kDefaultEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+    const uint8_t* en0_mac = g_has_bt_mac ? g_bt_mac : kDefaultEn0Mac;
     int bus_idx = static_cast<int>(g_nodes.size());
     Node bus;
     bus.name = "idroid-net";
@@ -730,7 +734,7 @@ void add_network_stack() {
     ctl.props.t = Value::kDict;
     ctl.props.dict = {{"IOClass", str("IOEthernetController")},
                       {"IOProviderClass", str("IOService")},
-                      {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)},
+                      {"IOMACAddress", bytes(en0_mac, 6)},
                       {"IOBuiltin", flag(true)}};
     ctl.parent = bus_idx;
     g_nodes[bus_idx].children.push_back(ctl_idx);
@@ -752,7 +756,7 @@ void add_network_stack() {
                         {"IOInterfaceType", num(6)},
                         {"IOBuiltin", flag(true)},
                         {"IOPrimaryInterface", flag(true)},
-                        {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)}};
+                        {"IOMACAddress", bytes(en0_mac, 6)}};
     iface.parent = ctl_idx;
     g_nodes[ctl_idx].children.push_back(if_idx);
     g_nodes.push_back(std::move(iface));
@@ -909,6 +913,59 @@ void size_disk() {
   }
 }
 
+void sync_bt_mac() {
+  if (!g_has_bt_mac) return;
+  auto make_mac = []() {
+    Value v;
+    v.t = Value::kData;
+    v.s.assign(reinterpret_cast<const char*>(g_bt_mac), 6);
+    return v;
+  };
+  bool have_bt_node = false;
+  uint64_t top = 0;
+  for (auto& n : g_nodes) {
+    if (n.id > top) top = n.id;
+    if (n.name == "chosen") {
+      set_prop(n.props, "mac-address-bluetooth0", make_mac());
+      for (auto& kv : n.props.dict) {
+        if (kv.first == "mac-address-wifi0") kv.second = make_mac();
+      }
+    } else if (n.name == "bluetooth") {
+      have_bt_node = true;
+      set_prop(n.props, "local-mac-address", make_mac());
+    } else if (n.name == "wlan" || n.name == "en0" ||
+               n.cls == "IO80211Controller" || n.cls == "IOEthernetController") {
+      for (auto& kv : n.props.dict) {
+        if (kv.first == "IOMACAddress" || kv.first == "mac-address-wifi0" ||
+            kv.first == "local-mac-address") {
+          kv.second = make_mac();
+        }
+      }
+    }
+  }
+  if (!have_bt_node && g_dt_root >= 0) {
+    auto bytes_of = [](const char* s, size_t len) {
+      Value v;
+      v.t = Value::kData;
+      v.s.assign(s, len);
+      return v;
+    };
+    Node bt;
+    bt.name = "bluetooth";
+    bt.cls = "IOPlatformDevice";
+    bt.chain = {"IOPlatformDevice", "IOService", "IORegistryEntry", "OSObject"};
+    bt.id = ++top;
+    bt.planes = 2;
+    bt.props.t = Value::kDict;
+    bt.props.dict = {{"name", bytes_of("bluetooth", 10)},
+                     {"compatible", bytes_of("bluetooth", 10)},
+                     {"local-mac-address", make_mac()}};
+    bt.parent = g_dt_root;
+    g_nodes[g_dt_root].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(bt));
+  }
+}
+
 void load() {
   if (g_loaded.load(std::memory_order_acquire)) return;
   Hold hold(g_load_lock);
@@ -949,6 +1006,7 @@ void load() {
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
+  sync_bt_mac();
   add_smc();
   add_haptics();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
@@ -3320,5 +3378,48 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
 }
 
 void init() { g_latest_motion = shm::make<LatestMotion>(); }
+
+bool set_bt_mac(const char* s) {
+  if (!s) return false;
+  auto hex_nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  if (strlen(s) != 17) return false;
+  uint8_t parsed[6];
+  bool all_zero = true;
+  bool all_ff = true;
+  for (int i = 0; i < 6; ++i) {
+    if (i < 5) {
+      char sep = s[i * 3 + 2];
+      if (sep != ':' && sep != '-') return false;
+    }
+    int hi = hex_nibble(s[i * 3]);
+    int lo = hex_nibble(s[i * 3 + 1]);
+    if (hi < 0 || lo < 0) return false;
+    uint8_t b = static_cast<uint8_t>((hi << 4) | lo);
+    parsed[i] = b;
+    if (b != 0x00) all_zero = false;
+    if (b != 0xff) all_ff = false;
+  }
+  if (all_zero || all_ff || (parsed[0] & 0x01) != 0) return false;
+  if (parsed[0] == 0x02 && parsed[1] == 0x00 && parsed[2] == 0x00 &&
+      parsed[3] == 0x00 && parsed[4] == 0x00 && parsed[5] == 0x00) {
+    return false;
+  }
+  if (parsed[0] == 0x02 && parsed[1] == 0xd2 && parsed[2] == 0x7a &&
+      parsed[3] == 0x00 && parsed[4] == 0x00 && parsed[5] <= 0x03) {
+    return false;
+  }
+  memcpy(g_bt_mac, parsed, 6);
+  g_has_bt_mac = true;
+  return true;
+}
+
+bool has_bt_mac() { return g_has_bt_mac; }
+
+const uint8_t* bt_mac() { return g_bt_mac; }
 
 }  // namespace idroid::iokit

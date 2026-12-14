@@ -164,6 +164,8 @@ struct Shared {
   std::atomic<uint32_t> cmd_seq{0};
   bool enabled = false;
   bool client_connected = false;
+  bool has_mac = false;
+  uint8_t mac[6]{0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
   bool has_report = false;
   Report report{};
   uint32_t effective_ipv4_addr = 0;
@@ -680,8 +682,15 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       req.req_val = 2;
       memcpy(gp<void>(arg), &req, sizeof req);
       return Sys::ok();
-    case 43:  // DRIVER_VERSION
-    case 44: {  // HARDWARE_VERSION
+    case 43: {  // APPLE80211_IOC_MAC_ADDRESS (6 bytes) or legacy DRIVER_VERSION buffer
+      if (req.req_len < 64) {
+        if (!give_guest(req, mac(), 6)) return Sys::fail(d::EFAULT_);
+        return Sys::ok();
+      }
+      [[fallthrough]];
+    }
+    case 44:
+    case 45: {  // DRIVER_VERSION / HARDWARE_VERSION
       char ver[256] = "iDroid Android Wi-Fi Bridge";
       if (!give_guest(req, ver, sizeof ver)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
@@ -1047,6 +1056,17 @@ void enable() {
 
 bool enabled() {
   return g_shared && g_shared->enabled;
+}
+
+void set_mac(const uint8_t m[6]) {
+  if (!g_shared || !m) return;
+  shm::Hold hold(g_shared->lock);
+  memcpy(g_shared->mac, m, 6);
+  g_shared->has_mac = true;
+}
+
+const uint8_t* mac() {
+  return (g_shared && g_shared->has_mac) ? g_shared->mac : kEn0Mac;
 }
 
 void set_client_connected(bool connected) {

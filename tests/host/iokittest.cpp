@@ -416,6 +416,17 @@ int main() {
       {"name", Val("iDroidCamera")}, {"class", Val("AppleCamera")}, {"id", Val(5)},
       {"chain", Val::arrOf({Val("AppleCamera"), Val("IOService")})},
   });
+  Val bluetooth = Val::dictOf({
+      {"name", Val("bluetooth")},
+      {"class", Val("IOPlatformDevice")},
+      {"chain", Val::arrOf({Val("IOPlatformDevice"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(6)},
+      {"planes", Val(2)},
+      {"props", Val::dictOf({
+          {"local-mac-address", Val::data(std::string("\x02\xd2\x7a\x00\x00\x02", 6))},
+      })},
+      {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -423,7 +434,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera, bluetooth})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -453,6 +464,35 @@ int main() {
     }
     int status = 0;
     expect(excluded ? "camera excluded" : "camera accelerated",
+           child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+
+  expect("set_bt_mac rejects null", iokit::set_bt_mac(nullptr), 0);
+  expect("set_bt_mac rejects all-zero", iokit::set_bt_mac("00:00:00:00:00:00"), 0);
+  expect("set_bt_mac rejects Android dummy", iokit::set_bt_mac("02:00:00:00:00:00"), 0);
+  expect("set_bt_mac rejects broadcast", iokit::set_bt_mac("FF:FF:FF:FF:FF:FF"), 0);
+  expect("set_bt_mac rejects multicast", iokit::set_bt_mac("01:11:22:33:44:55"), 0);
+  expect("set_bt_mac rejects placeholder", iokit::set_bt_mac("02:d2:7a:00:00:02"), 0);
+  {
+    pid_t child = fork();
+    if (child == 0) {
+      if (!iokit::set_bt_mac("A4:CF:99:12:34:56") || !iokit::has_bt_mac()) _exit(1);
+      const std::string expected("\xa4\xcf\x99\x12\x34\x56", 6);
+      std::string qChosen, qBt, pChosen, pBt;
+      putCStr(qChosen, "mac-address-bluetooth0");
+      put32(qChosen, 16);
+      putCStr(qBt, "local-mac-address");
+      put32(qBt, 16);
+      if (ask(2812, 1, qChosen, &pChosen) != 0 || pChosen.size() < 10 || u32At(pChosen, 0) != 6 ||
+          pChosen.substr(4, 6) != expected)
+        _exit(2);
+      if (ask(2812, 4, qBt, &pBt) != 0 || pBt.size() < 10 || u32At(pBt, 0) != 6 ||
+          pBt.substr(4, 6) != expected)
+        _exit(3);
+      _exit(0);
+    }
+    int status = 0;
+    expect("bt_mac overrides chosen and bluetooth node",
            child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
 

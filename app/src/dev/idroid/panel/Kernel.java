@@ -56,7 +56,12 @@ final class Kernel {
         NetworkLink.start(c, home(c));
         panelPort = savedPort(c);  // of a system an earlier app process booted
         if (panelAnswers()) {
-            if (Device.current(c) == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
+            Device cur = Device.current(c);
+            if (cur.ios()) {
+                WifiLink.start(c);
+                HostBluetooth.start(c);
+            }
+            if (cur == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             return State.RUNNING;
         }
         synchronized (bootLock) {
@@ -83,13 +88,20 @@ final class Kernel {
         cmd.add(TorchLink.socketPath(c).getPath());
         if (device.ios()) {
             WifiLink.start(c);
+            HostBluetooth.start(c);
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
+            String btMac = HostPrivilege.resolveBluetoothMac(c, null);
+            if (HostPrivilege.isValidHardwareMac(btMac) && !extra.contains("--bt-mac")) {
+                cmd.add("--bt-mac");
+                cmd.add(btMac);
+            }
         }
         // Read once so a change during startup takes effect on the next boot.
         boolean camera = device != Device.PHONE || c.getSharedPreferences("panel", Context.MODE_PRIVATE)
                 .getBoolean(CameraLink.ENABLED, true);
         GuestFiles.install(c, new File(home, "root"), camera);
+        if (device.ios()) HostBluetooth.start(c);
         // Hardware rendering, where the GPU's host starts.
         PhoneDisplay display = null;
         String macPanelSpec = null;
@@ -290,7 +302,10 @@ final class Kernel {
     static synchronized void switchTo(Context c, Device d) {
         if (process == null) panelPort = savedPort(c);
         BackgroundService.stop();
-        if (!d.ios()) WifiLink.stop();
+        if (!d.ios()) {
+            WifiLink.stop();
+            HostBluetooth.stop();
+        }
         ExitReport.finish();
         killAll();
         stats = null;

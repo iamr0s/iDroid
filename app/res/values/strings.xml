@@ -295,4 +295,11 @@
     <string name="settings_priv_status_shizuku_adb">Active (Shizuku ADB) · BT %1$s</string>
     <string name="settings_priv_status_waiting">%1$s · Tap to connect or change mode</string>
     <string name="settings_priv_mac_unknown">unverified</string>
+    <string name="settings_bt_mac">Bluetooth MAC address</string>
+    <string name="settings_bt_mac_help">Hardware Bluetooth MAC reported to iOS IOKit, Bonjour, and Wireless CarPlay. Auto-detected via Shizuku or Root, or entered manually from Android Settings → About phone → Status.</string>
+    <string name="settings_bt_mac_auto">Auto · %1$s</string>
+    <string name="settings_bt_mac_manual">Manual · %1$s</string>
+    <string name="settings_bt_mac_hint">AA:BB:CC:DD:EE:FF (leave empty for Auto)</string>
+    <string name="settings_bt_mac_reset">Auto</string>
+    <string name="settings_bt_mac_invalid">Enter a valid 6-byte hardware MAC (AA:BB:CC:DD:EE:FF)</string>
 </resources>

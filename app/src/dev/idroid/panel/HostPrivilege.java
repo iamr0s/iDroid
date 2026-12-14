@@ -752,10 +752,57 @@ final class HostPrivilege {
         return cachedBtMac;
     }
 
+    static String getBluetoothMacOverride(Context ctx) {
+        Context c = ctx != null ? ctx.getApplicationContext() : appContext;
+        if (c == null) return "";
+        try {
+            String ov = c.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(KEY_BT_MAC_OVERRIDE, "");
+            return isValidHardwareMac(ov) ? ov.trim().toUpperCase(Locale.US) : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    static boolean setBluetoothMacOverride(Context ctx, String rawMac) {
+        Context c = ctx != null ? ctx.getApplicationContext() : appContext;
+        if (c == null) return false;
+        appContext = c;
+        String trimmed = rawMac != null ? rawMac.trim().toUpperCase(Locale.US) : "";
+        if (!trimmed.isEmpty() && !isValidHardwareMac(trimmed)) {
+            return false;
+        }
+        c.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_BT_MAC_OVERRIDE, trimmed)
+                .apply();
+        if (!trimmed.isEmpty()) {
+            cachedBtMac = trimmed;
+            notifyListeners();
+        } else {
+            cachedBtMac = "";
+            liveMacVerified.set(false);
+            loadPrefs(c);
+            resolveBluetoothMac(c, null);
+            notifyListeners();
+        }
+        return true;
+    }
+
     static String resolveBluetoothMac(Context ctx) {
+        return resolveBluetoothMac(ctx, null);
+    }
+
+    @SuppressLint("MissingPermission")
+    static String resolveBluetoothMac(Context ctx, BluetoothAdapter adapter) {
         Context c = ctx != null ? ctx.getApplicationContext() : appContext;
         if (c != null && appContext == null) appContext = c;
         loadPrefs(c);
+        String override = getBluetoothMacOverride(c);
+        if (!override.isEmpty()) {
+            cachedBtMac = override;
+            return override;
+        }
         if (liveMacVerified.get() && isValidHardwareMac(cachedBtMac)) {
             return cachedBtMac;
         }
@@ -777,6 +824,17 @@ final class HostPrivilege {
                 }
                 if (changed) notifyListeners();
                 return norm;
+            }
+        }
+        if (adapter != null) {
+            try {
+                String sdkAddr = adapter.getAddress();
+                if (isValidHardwareMac(sdkAddr)) {
+                    String norm = sdkAddr.trim().toUpperCase(Locale.US);
+                    cachedBtMac = norm;
+                    return norm;
+                }
+            } catch (Throwable ignored) {
             }
         }
         return cachedBtMac;
@@ -1403,43 +1461,96 @@ final class HostPrivilege {
         }
     }
 
-    /** Sets Bluetooth discoverability (e.g. SCAN_MODE_CONNECTABLE_DISCOVERABLE) with zero system popup. */
-    static boolean setBluetoothScanMode(BluetoothAdapter adapter, int scanMode, int durationSeconds) {
-        Object svc = obtainPrivilegedBluetoothService(adapter);
-        if (svc == null) return false;
-        int uid = effectiveUid();
-        IBinder pb = wrapService("package");
-        List<AttributionSource> attrs = buildAttributionSources(uid, pb);
-        try {
-            if (Build.VERSION.SDK_INT >= 31) {
-                for (AttributionSource attr : attrs) {
-                    Method m3 = findMethod(svc.getClass(), "setScanMode", int.class, int.class, AttributionSource.class);
-                    if (m3 != null) {
-                        Object r = m3.invoke(svc, scanMode, durationSeconds, attr);
-                        if (isSuccessReturn(r)) return true;
-                    }
-                    Method m2 = findMethod(svc.getClass(), "setScanMode", int.class, AttributionSource.class);
-                    if (m2 != null) {
-                        Object r = m2.invoke(svc, scanMode, attr);
-                        if (isSuccessReturn(r)) return true;
-                    }
-                }
+    @SuppressLint("MissingPermission")
+    @SuppressWarnings("deprecation")
+    static boolean setBluetoothEnabled(Context ctx, BluetoothAdapter adapter, boolean enable) {
+        if (setBluetoothEnabled(enable)) return true;
+        BluetoothAdapter bt = adapter != null ? adapter : BluetoothAdapter.getDefaultAdapter();
+        if (bt != null) {
+            try {
+                if (enable ? bt.enable() : bt.disable()) return true;
+            } catch (Throwable ignored) {
             }
-            Method mLegacy2 = findMethod(svc.getClass(), "setScanMode", int.class, int.class);
-            if (mLegacy2 != null && isSuccessReturn(mLegacy2.invoke(svc, scanMode, durationSeconds))) return true;
-            Method mLegacy1 = findMethod(svc.getClass(), "setScanMode", int.class);
-            if (mLegacy1 != null && isSuccessReturn(mLegacy1.invoke(svc, scanMode))) return true;
-        } catch (Throwable ignored) {
+        }
+        Context c = ctx != null ? ctx : appContext;
+        if (enable && c != null) {
+            try {
+                Intent req = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
+                req.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                c.startActivity(req);
+                return true;
+            } catch (Throwable ignored) {
+            }
         }
         return false;
     }
 
-    static boolean startBluetoothDiscovery(BluetoothAdapter adapter) {
-        return invokeBtAdapterOp(adapter, "startDiscovery");
+    /** Sets Bluetooth discoverability (e.g. SCAN_MODE_CONNECTABLE_DISCOVERABLE) with zero system popup. */
+    static boolean setBluetoothScanMode(BluetoothAdapter adapter, int scanMode, int durationSeconds) {
+        BluetoothAdapter bt = adapter != null ? adapter : BluetoothAdapter.getDefaultAdapter();
+        Object svc = obtainPrivilegedBluetoothService(bt);
+        if (svc != null) {
+            int uid = effectiveUid();
+            IBinder pb = wrapService("package");
+            List<AttributionSource> attrs = buildAttributionSources(uid, pb);
+            try {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    for (AttributionSource attr : attrs) {
+                        Method m3 = findMethod(svc.getClass(), "setScanMode", int.class, int.class, AttributionSource.class);
+                        if (m3 != null) {
+                            Object r = m3.invoke(svc, scanMode, durationSeconds, attr);
+                            if (isSuccessReturn(r)) return true;
+                        }
+                        Method m2 = findMethod(svc.getClass(), "setScanMode", int.class, AttributionSource.class);
+                        if (m2 != null) {
+                            Object r = m2.invoke(svc, scanMode, attr);
+                            if (isSuccessReturn(r)) return true;
+                        }
+                    }
+                }
+                Method mLegacy2 = findMethod(svc.getClass(), "setScanMode", int.class, int.class);
+                if (mLegacy2 != null && isSuccessReturn(mLegacy2.invoke(svc, scanMode, durationSeconds))) return true;
+                Method mLegacy1 = findMethod(svc.getClass(), "setScanMode", int.class);
+                if (mLegacy1 != null && isSuccessReturn(mLegacy1.invoke(svc, scanMode))) return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (bt != null) {
+            try {
+                Method m2 = findMethod(BluetoothAdapter.class, "setScanMode", int.class, int.class);
+                if (m2 != null && isSuccessReturn(m2.invoke(bt, scanMode, durationSeconds))) return true;
+                Method m1 = findMethod(BluetoothAdapter.class, "setScanMode", int.class);
+                if (m1 != null && isSuccessReturn(m1.invoke(bt, scanMode))) return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
+    @SuppressLint("MissingPermission")
+    static boolean startBluetoothDiscovery(BluetoothAdapter adapter) {
+        BluetoothAdapter bt = adapter != null ? adapter : BluetoothAdapter.getDefaultAdapter();
+        if (invokeBtAdapterOp(bt, "startDiscovery")) return true;
+        if (bt != null) {
+            try {
+                return bt.startDiscovery();
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    @SuppressLint("MissingPermission")
     static boolean cancelBluetoothDiscovery(BluetoothAdapter adapter) {
-        return invokeBtAdapterOp(adapter, "cancelDiscovery");
+        BluetoothAdapter bt = adapter != null ? adapter : BluetoothAdapter.getDefaultAdapter();
+        if (invokeBtAdapterOp(bt, "cancelDiscovery")) return true;
+        if (bt != null) {
+            try {
+                return bt.cancelDiscovery();
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
     private static boolean invokeBtAdapterOp(BluetoothAdapter adapter, String methodName) {
@@ -1469,79 +1580,128 @@ final class HostPrivilege {
         return false;
     }
 
-    static boolean fetchBluetoothUuidsWithSdp(BluetoothAdapter adapter, BluetoothDevice dev) {
-        Object svc = obtainPrivilegedBluetoothService(adapter);
-        if (svc == null || dev == null) return false;
-        int uid = effectiveUid();
-        IBinder pb = wrapService("package");
-        try {
-            if (Build.VERSION.SDK_INT >= 31) {
-                for (AttributionSource attr : buildAttributionSources(uid, pb)) {
-                    Method m3 = findMethod(svc.getClass(), "fetchRemoteUuidsWithAttribution",
-                            BluetoothDevice.class, int.class, AttributionSource.class);
-                    if (m3 != null && isSuccessReturn(m3.invoke(svc, dev, 0, attr))) return true;
-                    Method m2 = findMethod(svc.getClass(), "fetchRemoteUuids",
-                            BluetoothDevice.class, AttributionSource.class);
-                    if (m2 != null && isSuccessReturn(m2.invoke(svc, dev, attr))) return true;
-                }
-            }
-            Method m1 = findMethod(svc.getClass(), "fetchRemoteUuids", BluetoothDevice.class);
-            if (m1 != null && isSuccessReturn(m1.invoke(svc, dev))) return true;
-        } catch (Throwable ignored) {
-        }
-        return false;
+    @SuppressLint("MissingPermission")
+    static boolean fetchBluetoothUuidsWithSdp(BluetoothDevice dev) {
+        return fetchBluetoothUuidsWithSdp(BluetoothAdapter.getDefaultAdapter(), dev);
     }
 
-    static boolean createBluetoothBond(BluetoothAdapter adapter, BluetoothDevice dev, int transport) {
-        Object svc = obtainPrivilegedBluetoothService(adapter);
-        if (svc == null || dev == null) return false;
-        int uid = effectiveUid();
-        IBinder pb = wrapService("package");
+    @SuppressLint("MissingPermission")
+    static boolean fetchBluetoothUuidsWithSdp(BluetoothAdapter adapter, BluetoothDevice dev) {
+        if (dev == null) return false;
+        Object svc = obtainPrivilegedBluetoothService(adapter != null ? adapter : BluetoothAdapter.getDefaultAdapter());
+        if (svc != null) {
+            int uid = effectiveUid();
+            IBinder pb = wrapService("package");
+            try {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    for (AttributionSource attr : buildAttributionSources(uid, pb)) {
+                        Method m3 = findMethod(svc.getClass(), "fetchRemoteUuidsWithAttribution",
+                                BluetoothDevice.class, int.class, AttributionSource.class);
+                        if (m3 != null && isSuccessReturn(m3.invoke(svc, dev, 0, attr))) return true;
+                        Method m2 = findMethod(svc.getClass(), "fetchRemoteUuids",
+                                BluetoothDevice.class, AttributionSource.class);
+                        if (m2 != null && isSuccessReturn(m2.invoke(svc, dev, attr))) return true;
+                    }
+                }
+                Method m1 = findMethod(svc.getClass(), "fetchRemoteUuids", BluetoothDevice.class);
+                if (m1 != null && isSuccessReturn(m1.invoke(svc, dev))) return true;
+            } catch (Throwable ignored) {
+            }
+        }
         try {
-            if (Build.VERSION.SDK_INT >= 31) {
-                for (AttributionSource attr : buildAttributionSources(uid, pb)) {
-                    for (Method m : svc.getClass().getMethods()) {
-                        if (!"createBond".equals(m.getName())) continue;
-                        Class<?>[] pt = m.getParameterTypes();
-                        if (pt.length == 4 && pt[0] == BluetoothDevice.class && pt[1] == int.class
-                                && pt[3] == AttributionSource.class) {
-                            if (isSuccessReturn(m.invoke(svc, dev, transport, null, attr))) return true;
-                        } else if (pt.length == 3 && pt[0] == BluetoothDevice.class && pt[1] == int.class
-                                && pt[2] == AttributionSource.class) {
-                            if (isSuccessReturn(m.invoke(svc, dev, transport, attr))) return true;
+            return dev.fetchUuidsWithSdp();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    static boolean createBluetoothBond(BluetoothDevice dev) {
+        return createBluetoothBond(BluetoothAdapter.getDefaultAdapter(), dev, BluetoothDevice.TRANSPORT_AUTO);
+    }
+
+    @SuppressLint("MissingPermission")
+    static boolean createBluetoothBond(BluetoothAdapter adapter, BluetoothDevice dev, int transport) {
+        if (dev == null) return false;
+        Object svc = obtainPrivilegedBluetoothService(adapter != null ? adapter : BluetoothAdapter.getDefaultAdapter());
+        if (svc != null) {
+            int uid = effectiveUid();
+            IBinder pb = wrapService("package");
+            try {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    for (AttributionSource attr : buildAttributionSources(uid, pb)) {
+                        for (Method m : svc.getClass().getMethods()) {
+                            if (!"createBond".equals(m.getName())) continue;
+                            Class<?>[] pt = m.getParameterTypes();
+                            if (pt.length == 4 && pt[0] == BluetoothDevice.class && pt[1] == int.class
+                                    && pt[3] == AttributionSource.class) {
+                                if (isSuccessReturn(m.invoke(svc, dev, transport, null, attr))) return true;
+                            } else if (pt.length == 3 && pt[0] == BluetoothDevice.class && pt[1] == int.class
+                                    && pt[2] == AttributionSource.class) {
+                                if (isSuccessReturn(m.invoke(svc, dev, transport, attr))) return true;
+                            }
                         }
                     }
                 }
+                Method m2 = findMethod(svc.getClass(), "createBond", BluetoothDevice.class, int.class);
+                if (m2 != null && isSuccessReturn(m2.invoke(svc, dev, transport))) return true;
+            } catch (Throwable ignored) {
             }
-            Method m2 = findMethod(svc.getClass(), "createBond", BluetoothDevice.class, int.class);
-            if (m2 != null && isSuccessReturn(m2.invoke(svc, dev, transport))) return true;
-        } catch (Throwable ignored) {
         }
-        return false;
+        try {
+            return dev.createBond();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean removeBluetoothBond(BluetoothDevice dev) {
+        return removeBluetoothBond(BluetoothAdapter.getDefaultAdapter(), dev);
     }
 
     static boolean removeBluetoothBond(BluetoothAdapter adapter, BluetoothDevice dev) {
-        return invokeBtDeviceOp(adapter, dev, "removeBond");
-    }
-
-    static boolean setBluetoothPairingConfirmation(BluetoothAdapter adapter, BluetoothDevice dev, boolean confirm) {
-        Object svc = obtainPrivilegedBluetoothService(adapter);
-        if (svc == null || dev == null) return false;
-        int uid = effectiveUid();
-        IBinder pb = wrapService("package");
+        if (dev == null) return false;
+        if (invokeBtDeviceOp(adapter != null ? adapter : BluetoothAdapter.getDefaultAdapter(), dev, "removeBond")) {
+            return true;
+        }
         try {
-            if (Build.VERSION.SDK_INT >= 31) {
-                for (AttributionSource attr : buildAttributionSources(uid, pb)) {
-                    Method m = findMethod(svc.getClass(), "setPairingConfirmation",
-                            BluetoothDevice.class, boolean.class, AttributionSource.class);
-                    if (m != null && isSuccessReturn(m.invoke(svc, dev, confirm, attr))) return true;
-                }
-            }
-            Method m = findMethod(svc.getClass(), "setPairingConfirmation", BluetoothDevice.class, boolean.class);
-            if (m != null && isSuccessReturn(m.invoke(svc, dev, confirm))) return true;
+            Method m = findMethod(BluetoothDevice.class, "removeBond");
+            if (m != null && isSuccessReturn(m.invoke(dev))) return true;
         } catch (Throwable ignored) {
         }
         return false;
+    }
+
+    @SuppressLint("MissingPermission")
+    static boolean setBluetoothPairingConfirmation(BluetoothDevice dev, boolean confirm) {
+        return setBluetoothPairingConfirmation(BluetoothAdapter.getDefaultAdapter(), dev, confirm);
+    }
+
+    @SuppressLint("MissingPermission")
+    static boolean setBluetoothPairingConfirmation(BluetoothAdapter adapter, BluetoothDevice dev, boolean confirm) {
+        if (dev == null) return false;
+        Object svc = obtainPrivilegedBluetoothService(adapter != null ? adapter : BluetoothAdapter.getDefaultAdapter());
+        if (svc != null) {
+            int uid = effectiveUid();
+            IBinder pb = wrapService("package");
+            try {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    for (AttributionSource attr : buildAttributionSources(uid, pb)) {
+                        Method m = findMethod(svc.getClass(), "setPairingConfirmation",
+                                BluetoothDevice.class, boolean.class, AttributionSource.class);
+                        if (m != null && isSuccessReturn(m.invoke(svc, dev, confirm, attr))) return true;
+                    }
+                }
+                Method m = findMethod(svc.getClass(), "setPairingConfirmation", BluetoothDevice.class, boolean.class);
+                if (m != null && isSuccessReturn(m.invoke(svc, dev, confirm))) return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            return dev.setPairingConfirmation(confirm);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static boolean invokeBtDeviceOp(BluetoothAdapter adapter, BluetoothDevice dev, String methodName) {
@@ -1564,7 +1724,8 @@ final class HostPrivilege {
     }
 
     static boolean setBluetoothProfileConnection(BluetoothProfile proxy, BluetoothDevice dev, boolean connect) {
-        if (proxy == null || dev == null || !isAvailable()) return false;
+        if (proxy == null || dev == null) return false;
+        if (!isAvailable()) return invokeSdkProfileConnection(proxy, dev, connect);
         try {
             Object rawSvc = null;
             for (String fieldName : new String[]{"mService", "sService"}) {
@@ -1616,6 +1777,16 @@ final class HostPrivilege {
             if (mPlain != null && isSuccessReturn(mPlain.invoke(privSvc, dev))) return true;
         } catch (Throwable t) {
             Log.w(TAG, "privileged bluetooth profile " + (connect ? "connect" : "disconnect") + " failed", t);
+        }
+        return invokeSdkProfileConnection(proxy, dev, connect);
+    }
+
+    static boolean invokeSdkProfileConnection(BluetoothProfile proxy, BluetoothDevice dev, boolean connect) {
+        if (proxy == null || dev == null) return false;
+        try {
+            Method m = findMethod(proxy.getClass(), connect ? "connect" : "disconnect", BluetoothDevice.class);
+            if (m != null && isSuccessReturn(m.invoke(proxy, dev))) return true;
+        } catch (Throwable ignored) {
         }
         return false;
     }
