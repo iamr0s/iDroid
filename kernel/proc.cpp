@@ -110,6 +110,8 @@ struct Proc {
   uint64_t start_abstime;         // mach_absolute_time when this process started
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
+  uint64_t dyld_info_addr;        // PROC_INFO_CALL_SET_DYLD_IMAGES -> TASK_DYLD_INFO
+  uint64_t dyld_info_size;
 };
 
 struct Table {
@@ -203,6 +205,8 @@ void note_exec() {
   {
     shm::Hold h(g->lock);
     self().execs++;
+    self().dyld_info_addr = 0;
+    self().dyld_info_size = 0;
   }
   shm::wake_all(&g->events);
 }
@@ -1130,6 +1134,8 @@ trap::Sys fork() {
     snprintf(p.path, sizeof p.path, "%s", self().path);
     p.image = self().image;  // the same image, and the descriptor on it is inherited
     memcpy(p.comm, self().comm, sizeof p.comm);
+    p.dyld_info_addr = self().dyld_info_addr;
+    p.dyld_info_size = self().dyld_info_size;
     self().forks++;
     shm::wake_all(&g->events);
   }
@@ -1268,6 +1274,23 @@ uint32_t persona_of_pid(int32_t pid) {
   if (!p) return kNoPersona;
   if (p->persona == kNoPersona && identity::watch()) return kSystemPersona;
   return p->persona;
+}
+
+void set_dyld_info(uint64_t addr, uint64_t size) {
+  if (!g) return;
+  shm::Hold h(g->lock);
+  self().dyld_info_addr = addr;
+  self().dyld_info_size = size;
+}
+
+bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size) {
+  if (!g) return false;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid ? pid : self().pid);
+  if (!p || !p->dyld_info_addr) return false;
+  if (addr) *addr = p->dyld_info_addr;
+  if (size) *size = p->dyld_info_size;
+  return true;
 }
 
 int32_t asid() {

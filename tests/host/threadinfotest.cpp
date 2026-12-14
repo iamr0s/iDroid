@@ -95,6 +95,11 @@ int task_suspend_resume(int, bool) { return 0; }
 bool crash_report(int, int, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 int darwin_signal_to_linux(int s) { return s; }
 void note_exit(int) {}
+bool dyld_info_of_pid(int32_t, uint64_t* addr, uint64_t* size) {
+  if (addr) *addr = 0x180004000ull;
+  if (size) *size = 0x1a0ull;
+  return true;
+}
 }  // namespace proc
 
 namespace memobj {
@@ -107,6 +112,7 @@ int vm_copy(uint64_t, uint64_t, uint64_t) { return 4; }
 Ledger ledger_of(uint64_t) { return Ledger::kNone; }
 int logical_prot(uint64_t, int p) { return p; }
 bool cow_fault(uint64_t) { return false; }
+bool prepare_write(uint64_t, uint64_t) { return false; }
 bool region(uint64_t, Region*) { return false; }
 }  // namespace memobj
 
@@ -377,6 +383,43 @@ int main() {
         "unknown port rejected");
   check(call_thread_info(kSelfPort, mig::Kobj::kThread, 3, 10, 4, &err) && err.ret == kKernInvalidArgument,
         "truncated request rejected");
+
+  // 6. POLICY_TIMESHARE_INFO (flavor 10, 5 words) and TASK_DYLD_INFO (MIG 3405, flavor 17, 5 words).
+  ReplyView rts{};
+  check(call_thread_info(kSelfPort, mig::Kobj::kThread, 10, 5, 8, &rts) && rts.ret == kKernSuccess &&
+            rts.count == 5 && rts.words[0] == 63 && rts.words[1] == 31 && rts.words[2] == 31,
+        "POLICY_TIMESHARE_INFO answers 5 words");
+  {
+    uint8_t body[16] = {0, 0, 0, 0, 1, 0, 0, 0};
+    int32_t fl = 17;
+    uint32_t cnt = 5;
+    memcpy(body + 8, &fl, 4);
+    memcpy(body + 12, &cnt, 4);
+    mig::Request rq{};
+    rq.size = 40;
+    rq.remote = 0x103;
+    rq.local = 0x2003;
+    rq.id = 3405;  // MIG_task_info_from_user
+    rq.body = body;
+    check(mig::parse(rq), "TASK_DYLD_INFO request parsed");
+    trap::Ctx ctx{};
+    uint8_t reply[256] = {};
+    uint32_t rsize = 0;
+    uint64_t notifier = 0;
+    mig::serve(ctx, mig::Kobj::kTask, rq, reply, sizeof reply, &rsize, &notifier);
+    int32_t ret = -1;
+    uint32_t out_cnt = 0;
+    uint64_t dyld_addr = 0, dyld_size = 0;
+    uint32_t dyld_fmt = 0;
+    memcpy(&ret, reply + 32, 4);
+    memcpy(&out_cnt, reply + 36, 4);
+    memcpy(&dyld_addr, reply + 40, 8);
+    memcpy(&dyld_size, reply + 48, 8);
+    memcpy(&dyld_fmt, reply + 56, 4);
+    check(ret == kKernSuccess && out_cnt == 5 && dyld_addr == 0x180004000ull &&
+              dyld_size == 0x1a0ull && dyld_fmt == 1u,
+          "TASK_DYLD_INFO returns registered dyld_all_image_infos");
+  }
 
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;

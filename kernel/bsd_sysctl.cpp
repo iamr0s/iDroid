@@ -9,6 +9,7 @@
 
 #include <cstring>
 #include <ctime>
+#include <string_view>
 
 #include "commpage.h"
 #include "darwin.h"
@@ -98,7 +99,16 @@ const Entry kEntries[] = {
     {"kern.wq_max_threads", {0}, [] { return i32(512); }},
     {"kern.uuid", {0}, [] { return str("2E2AB47B-9C29-3D5B-9F11-2F6E6C2C1A27"); }},
     {"kern.bootsessionuuid", {0}, [] { return str("6F1B2B7C-34A4-4E0C-9B0A-1D4D8E2A9C10"); }},
-    {"kern.osvariant_status", {0}, [] { return i64(0); }},
+    {"kern.osvariant_status", {0}, [] {
+       // Unlock com.apple.coremedia.virtualdisplayprefs & VT transfer/encoder prefs strictly
+       // inside airplayd and videocodecd so FigVirtualDisplayProcessor honors BGRA writeback
+       // and software VTPixelTransferSession while keeping UI/system processes retail User (0).
+       std::string_view exe(idroid::g_exe_path);
+       if (exe.ends_with("/airplayd") || exe.ends_with("/videocodecd")) {
+         return i64(0x000000000A32A828LL);
+       }
+       return i64(0);
+     }},
     {"kern.dyld_system_flags", {0}, [] { return i64(0); }},
     {"kern.monotonicclock", {0}, [] { return i32(1); }},
     // The RTC's clock, as CoreTime reads it: microseconds, and its resolution.
@@ -126,6 +136,12 @@ const Entry kEntries[] = {
     {"kern.prng.user_reseed_count", {0}, [] { return i64(0); }},
     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
+    {"kern.clockrate", {1, 12}, [] {
+       struct ClockInfo { int32_t hz, tick, tickadj, stathz, profhz; };
+       static constexpr ClockInfo kClockInfo{100, 10000, 1, 100, 100};
+       return Value{T::kOpaque, nullptr, 0, &kClockInfo, sizeof kClockInfo};
+     }},
+    {"hw.serialdebugmode", {0}, [] { return i32(0); }},
     {"kern.memorystatus_level", {0}, [] { return i32(proc::memorystatus_level()); }},
     {"hw.machine", {6, 1}, [] { return str(loader::is_macos() ? "arm64" : identity::get().machine); }},
     {"hw.model", {6, 2}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().board); }},
@@ -146,6 +162,9 @@ const Entry kEntries[] = {
     {"hw.cpu64bit_capable", {0}, [] { return i32(1); }},
     {"hw.cpufamily", {0}, [] { return i32(static_cast<int32_t>(loader::is_macos() ? 0x1b588bb3u : 0xda33d83du)); }},
     {"hw.cpusubfamily", {0}, [] { return i32(2); }},
+    {"hw.cputhreadtype", {0}, [] { return i32(0); }},
+    {"hw.cpufrequency", {0}, [] { return i64(4320000000LL); }},
+    {"hw.cpufrequency_max", {0}, [] { return i64(4320000000LL); }},
     {"hw.cachelinesize", {0}, [] { return i64(128); }},
     {"hw.l1icachesize", {0}, [] { return i64(131072); }},
     {"hw.l1dcachesize", {0}, [] { return i64(65536); }},

@@ -429,8 +429,14 @@ uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
 uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
   memset(out, 0, cap * 4);
   switch (flavor) {
+    case 1:  // TASK_ABSOLUTETIME_INFO (4 * u64 = 8 words)
+      return cap < 8 ? 0 : 8;
     case 2:  // TASK_EVENTS_INFO (osfmk/mach/task_info.h: 8 integer_t = 32 bytes)
       return cap < 8 ? cap : 8;
+    case 7:   // TASK_KERNELMEMORY_INFO (4 words)
+    case 16:  // TASK_AFFINITY_TAG_INFO (4 words)
+    case 24:  // TASK_TRACE_MEMORY_INFO (4 words)
+      return cap < 4 ? 0 : 4;
     case 3: {  // TASK_THREAD_TIMES_INFO (osfmk/mach/task_info.h: 4 integer_t = 16 bytes)
       int32_t pid = ipc::pid_of_task(task);
       rusage ru{};
@@ -477,6 +483,18 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       memcpy(out, raw, n * 4);
       return n;
     }
+    case 13: {  // TASK_SECURITY_TOKEN (2 words)
+      if (cap < 2) return 0;
+      int32_t pid = ipc::pid_of_task(task);
+      proc::Cred cr{};
+      if (pid < 0 || !proc::cred_of_pid(pid, &cr)) return 0;
+      out[0] = static_cast<int32_t>(cr.euid);
+      out[1] = static_cast<int32_t>(cr.egid);
+      return 2;
+    }
+    case 14:  // TASK_EXTMOD_INFO (12 words)
+    case 21:  // TASK_POWER_INFO (6 * u64 = 12 words)
+      return cap < 12 ? 0 : 12;
     case 15: {  // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
       if (cap < 8) return 0;
       int32_t pid = ipc::pid_of_task(task);
@@ -488,8 +506,19 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       memcpy(out, v, 32);
       return 8;
     }
-    case 17:  // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
-      return cap < 5 ? cap : 5;
+    case 17: {  // TASK_DYLD_INFO: all_image_info_addr, size, format
+      if (cap < 4) return 0;
+      uint64_t addr = 0, size = 0;
+      int32_t pid = ipc::pid_of_task(task);
+      if (pid > 0) proc::dyld_info_of_pid(pid, &addr, &size);
+      memcpy(out, &addr, 8);
+      memcpy(out + 2, &size, 8);
+      if (cap >= 5) {
+        out[4] = 1;  // TASK_DYLD_ALL_IMAGE_INFO_64
+        return 5;
+      }
+      return 4;
+    }
     case 25:  // TASK_WAIT_STATE_INFO (osfmk/mach/task_info.h: 2 u64 + 4 u32 = 8 words)
       return cap < 8 ? 0 : 8;
     case 20: {  // MACH_TASK_BASIC_INFO (12 integer_t = 48 bytes)
@@ -513,7 +542,8 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       memcpy(out, raw, n * 4);
       return n;
     }
-    case 22: {  // TASK_VM_INFO (osfmk/mach/task_info.h, 93 words / 372 bytes, pack(4))
+    case 22:    // TASK_VM_INFO (osfmk/mach/task_info.h, 93 words / 372 bytes, pack(4))
+    case 23: {  // TASK_VM_INFO_PURGEABLE
       int32_t pid = ipc::pid_of_task(task);
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
       uint64_t vsize = 0, rss = 0, rss_peak = 0;
@@ -537,6 +567,13 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       uint32_t n = cap < 93 ? cap : 93;
       memcpy(out, raw, n * 4);
       return n;
+    }
+    case 26:  // TASK_POWER_INFO_V2 (18 words)
+      return cap < 18 ? 0 : 18;
+    case 28: {  // TASK_FLAGS_INFO (1 word)
+      if (cap < 1) return 0;
+      out[0] = 0x3;  // TF_LP64 | TF_64B_DATA
+      return 1;
     }
     default:
       ILOG(kMissing, "task_info flavor %d: zeroes", flavor);
@@ -1207,6 +1244,42 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.ports(&name, &disp, 1);
       return 0;
     }
+    case gen::MIG_mach_vm_read_overwrite:
+    case gen::MIG_vm_read_overwrite: {
+      // (address, size, data) -> outsize: safely copy from target_task into caller's buffer.
+      if (kind != Kobj::kTask || rq.data_size < 24) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t addr = arg<uint64_t>(rq, 0);
+      uint64_t size = arg<uint64_t>(rq, 8);
+      uint64_t dst = arg<uint64_t>(rq, 16);
+      int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
+      if (hp < 0 || (size > 0 && !vm::range_in_guest(dst, size))) {
+        n = r.simple(1);  // KERN_INVALID_ADDRESS
+        return 0;
+      }
+      if (size == 0) {
+        uint64_t outsize = 0;
+        n = r.simple(KERN_SUCCESS, &outsize, sizeof outsize);
+        return 0;
+      }
+      if (size > (64u << 20)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      memobj::prepare_write(dst, size);
+      struct iovec l{reinterpret_cast<void*>(dst), static_cast<size_t>(size)};
+      struct iovec rm{reinterpret_cast<void*>(addr), static_cast<size_t>(size)};
+      ssize_t got = process_vm_readv(hp, &l, 1, &rm, 1, 0);
+      if (got < 0 || static_cast<uint64_t>(got) != size) {
+        n = r.simple(1);  // KERN_INVALID_ADDRESS
+        return 0;
+      }
+      uint64_t outsize = static_cast<uint64_t>(got);
+      n = r.simple(KERN_SUCCESS, &outsize, sizeof outsize);
+      return 0;
+    }
     case gen::MIG_mach_vm_read: {
       // (address, size) -> data (out-of-line copy), dataCnt; the target task's memory
       uint64_t addr = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8);
@@ -1325,7 +1398,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
     case gen::MIG_task_policy_set:
     case gen::MIG_thread_policy_set:
+    case gen::MIG_thread_set_policy:
     case gen::MIG_thread_policy:
+    case gen::MIG_thread_wire:
+    case gen::MIG_thread_depress_abort_from_user:
     case gen::MIG_mach_port_set_attributes:
       n = r.simple(KERN_SUCCESS);
       return 0;

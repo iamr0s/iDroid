@@ -573,24 +573,35 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   ThreadHost* th = live_find(port);
   if (!th) return 4;
   constexpr uint32_t kWords = 68;   // ARM_THREAD_STATE64_COUNT
+  constexpr uint32_t kExcWords = 4; // ARM_EXCEPTION_STATE64_COUNT (far: u64, esr: u32, exception: u32)
   constexpr uint32_t kNeonWords = 132;  // ARM_NEON_STATE64_COUNT
   uint32_t head = flavor == 1 ? 2 : 0;
   if (flavor == 17 ? *count < kNeonWords
-                   : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
+      : flavor == 7 ? *count < kExcWords
+                    : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
     logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
   }
+  if (flavor == 7) {
+    memset(out, 0, kExcWords * sizeof(uint32_t));
+    *count = kExcWords;
+    return 0;
+  }
   ucontext_t* uc = nullptr;
+  bool temp_suspended = false;
   if (th == g_tls_th) {
     uc = th->in_call;
   } else {
     if (load(&th->suspend_count) <= 0) {
-      logf("ikernel: thread_get_state of thread %d, which is not suspended", th->host_tid);
-      return 5;
+      if (thread_suspend_port(port) != 0) return 5;
+      temp_suspended = true;
     }
     uc = load(&th->stopped) ? th->stopped_uc : __atomic_load_n(&th->in_call, __ATOMIC_ACQUIRE);
   }
-  if (!uc) return 5;
+  if (!uc) {
+    if (temp_suspended) thread_resume_port(port);
+    return 5;
+  }
   auto& m = uc->uc_mcontext;
   if (flavor == 17) {  // ARM_NEON_STATE64: v0..v31, fpsr, fpcr, two zero pad words
     fpsimd_context* fp = find_fpsimd(m);
@@ -601,12 +612,14 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
       out[128] = th->fast_fpsr;
       out[129] = th->fast_fpcr;
     } else if (!fp) {
+      if (temp_suspended) thread_resume_port(port);
       return 5;
     } else {
       memcpy(out, fp->vregs, sizeof fp->vregs);
       out[128] = fp->fpsr;
       out[129] = fp->fpcr;
     }
+    if (temp_suspended) thread_resume_port(port);
     out[130] = out[131] = 0;
     *count = 132;
     return 0;
@@ -620,6 +633,7 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   st[32] = m.pc;
   uint32_t tail[2] = {static_cast<uint32_t>(m.pstate), 1};
   memcpy(&st[33], tail, 8);
+  if (temp_suspended) thread_resume_port(port);
   if (head) {
     out[0] = 6;  // ARM_THREAD_STATE64
     out[1] = kWords;
@@ -722,6 +736,21 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     uint64_t v[3] = {static_cast<uint64_t>(host_tid), tsd, 0};
     memcpy(out, v, sizeof v);
     // XNU's THREAD_IDENTIFIER_INFO does not overwrite *thread_info_outCnt on return.
+    return 0;
+  }
+
+  if (flavor == 10 || flavor == 11 || flavor == 12) {
+    // POLICY_TIMESHARE_INFO (10, 5 words), POLICY_RR_INFO (11, 5 words), POLICY_FIFO_INFO (12, 4 words):
+    // queried by H264SW.videocodec worker pools right after pthread_create.
+    const uint32_t pwords = flavor == 12 ? 4u : 5u;
+    if (*count < pwords) return 4;
+    if (!self && thread_gone(host_tid)) return 4;
+    memset(out, 0, pwords * sizeof(uint32_t));
+    out[0] = 63;  // max_priority
+    out[1] = 31;  // base_priority
+    if (flavor == 10) out[2] = 31;      // cur_priority
+    else if (flavor == 11) out[2] = 10; // quantum (ms)
+    *count = pwords;
     return 0;
   }
 
@@ -1260,6 +1289,27 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       if (probe_hit(uc)) return;
       crash_report(sig, si, uc, "breakpoint (brk)");
       break;
+    case SIGSEGV: {
+      // Guest coroutines / fibers (e.g. boost::context / libco) may zero x18 on context switch
+      // since Apple ARM64 uses hardware TPIDRRO_EL0 instead of x18. Heal x18 and the faulting
+      // base register from th->tsd when a near-null TSD offset faults.
+      uint64_t faddr = reinterpret_cast<uint64_t>(si->si_addr);
+      ThreadHost* th = current_thread();
+      if (si->si_code == SEGV_MAPERR && th && th->tsd && uc->uc_mcontext.regs[18] == 0 &&
+          faddr < 0x10000 && !(pc & 3) && vm::range_in_guest(pc, 4)) {
+        uint32_t insn = 0;
+        memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+        uint32_t rn = (insn >> 5) & 31;
+        if (rn < 31 && uc->uc_mcontext.regs[rn] <= faddr &&
+            (faddr - uc->uc_mcontext.regs[rn]) < 0x10000) {
+          uc->uc_mcontext.regs[18] = th->tsd;
+          if (rn != 18) uc->uc_mcontext.regs[rn] += th->tsd;
+          return;
+        }
+      }
+      crash_report(sig, si, uc, "fault");
+      break;
+    }
     default:
       crash_report(sig, si, uc, "fault");
       break;
