@@ -82,6 +82,7 @@ final class Kernel {
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
         if (device.ios()) {
+            WifiLink.start(c);
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
         }

@@ -9,6 +9,7 @@ import android.os.RemoteException;
 
 public interface IPackageManager extends IInterface {
     String[] getPackagesForUid(int uid) throws RemoteException;
+    void grantRuntimePermission(String packageName, String permissionName, int userId) throws RemoteException;
 
     abstract class Stub extends Binder implements IPackageManager {
         public static IPackageManager asInterface(IBinder obj) {

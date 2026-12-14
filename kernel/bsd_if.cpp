@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 #include "darwin.h"
@@ -21,6 +22,8 @@
 #include "proc.h"
 #include "trap.h"
 #include "wifi.h"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 namespace {
@@ -30,6 +33,14 @@ struct NetIfInfo {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
   bool has_default = false;
 };
+
+bool is_lan_discovery_daemon() {
+  std::string_view exe(idroid::g_exe_path);
+  return exe.ends_with("/mDNSResponder") || exe.ends_with("/airplayd") ||
+         exe.ends_with("/AirPlayXPCHelper") || exe.ends_with("/rapportd") ||
+         exe.ends_with("/sharingd") || exe.ends_with("/carkitd") ||
+         exe.ends_with("/caraccessoryd") || exe.ends_with("/avconferenced");
+}
 
 int en0_flags(const NetIfInfo& info) {
   bool up = info.addr != 0;
@@ -97,9 +108,28 @@ uint32_t ipv4_source(uint32_t destination) {
 
 NetIfInfo net_if_info() {
   NetIfInfo info;
+  uint32_t wifi_ip = 0, wifi_mask = 0, wifi_gw = 0;
+  const bool have_wifi_lan =
+      wifi::host_lan_info(&wifi_ip, &wifi_mask, &wifi_gw, nullptr, nullptr, nullptr) && wifi_ip != 0;
+  if (have_wifi_lan && is_lan_discovery_daemon()) {
+    info.addr = wifi_ip;
+    info.mask = wifi_mask ? wifi_mask : htonl(0xffffff00u);
+    info.gateway = wifi_gw;
+    info.has_default = wifi_gw != 0;
+    return info;
+  }
+
   const uint32_t dest = htonl(0xc0000201);
   info.addr = ipv4_source(dest);
-  if (!info.addr) return info;
+  if (!info.addr) {
+    if (have_wifi_lan) {
+      info.addr = wifi_ip;
+      info.mask = wifi_mask ? wifi_mask : htonl(0xffffff00u);
+      info.gateway = wifi_gw;
+      info.has_default = wifi_gw != 0;
+    }
+    return info;
+  }
 
   // The Android app receives LinkProperties for its default network. Match the
   // source, even during handover, before taking its prefix or next hop.
@@ -253,6 +283,38 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
             htonl(0x7f000001u), htonl(0xff000000u), false);
   append_if(4, "en0", 0x06 /* IFT_ETHER */, en0_flags(info), 1500, kEn0Mac, 6,
             info.addr != 0, info.addr, info.mask, info.mask != UINT32_MAX);
+
+  bool has_v6_ll = false;
+  uint8_t v6_ll[16] = {};
+  if ((af == 0 || af == 30) && (!idx_filter || idx_filter == 4) &&
+      wifi::host_lan_info(nullptr, nullptr, nullptr, nullptr, &has_v6_ll, v6_ll) && has_v6_ll) {
+    constexpr size_t amsg6_len = 20 + 2 * 28;
+    size_t abase = out.size();
+    out.resize(abase + amsg6_len, 0);
+    uint8_t* a6 = out.data() + abase;
+    uint16_t alen16 = static_cast<uint16_t>(amsg6_len);
+    memcpy(a6 + 0, &alen16, 2);
+    a6[2] = 5;     // RTM_VERSION
+    a6[3] = 0x0c;  // RTM_NEWADDR
+    int32_t aaddrs = 0x04 | 0x20;  // RTA_NETMASK | RTA_IFA
+    memcpy(a6 + 4, &aaddrs, 4);
+    uint16_t idx = 4;
+    memcpy(a6 + 12, &idx, 2);
+
+    uint8_t* mask6 = a6 + 20;
+    mask6[0] = 28;
+    mask6[1] = 30;  // Darwin AF_INET6
+    memset(mask6 + 8, 0xff, 8);  // /64
+
+    uint8_t* sin6 = a6 + 20 + 28;
+    sin6[0] = 28;
+    sin6[1] = 30;  // Darwin AF_INET6
+    memcpy(sin6 + 8, v6_ll, 16);
+    uint16_t kame_scope = htons(4);
+    memcpy(sin6 + 8 + 2, &kame_scope, 2);
+    uint32_t scope_id = 4;
+    memcpy(sin6 + 24, &scope_id, 4);
+  }
 
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }

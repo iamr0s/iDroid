@@ -54,6 +54,11 @@ void report(const Report&) {}
 }  // namespace battery
 namespace wifi {
 void report(const Report&) {}
+void report_scans(uint32_t, const ScanEntry*, size_t) {}
+void set_client_connected(bool) {}
+std::atomic<uint32_t>* cmd_generation() { return nullptr; }
+void wake_cmd_watchers() {}
+bool next_command(uint32_t, Command*, uint32_t*) { return false; }
 }  // namespace wifi
 }  // namespace idroid
 

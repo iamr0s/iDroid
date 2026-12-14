@@ -543,12 +543,76 @@ final class HostPrivilege {
         new Thread(() -> {
             try {
                 ensurePowerSaveWhitelist();
+                grantRuntimePermissions(appContext);
                 resolveBluetoothMac(appContext);
                 notifyListeners();
             } finally {
                 syncingPrivilege.set(false);
             }
         }, "priv-sync").start();
+    }
+
+    static void grantRuntimePermissions(Context ctx) {
+        Context c = ctx != null ? ctx.getApplicationContext() : appContext;
+        if (c == null || !isAvailable()) return;
+        String pkg = c.getPackageName();
+        int userId = currentUserId();
+        String[] perms = {
+                "android.permission.ACCESS_FINE_LOCATION",
+                "android.permission.ACCESS_COARSE_LOCATION",
+                "android.permission.NEARBY_WIFI_DEVICES",
+                "android.permission.BLUETOOTH_CONNECT",
+                "android.permission.BLUETOOTH_SCAN",
+                "android.permission.BLUETOOTH_ADVERTISE",
+                "android.permission.POST_NOTIFICATIONS",
+        };
+        Object permMgr = null;
+        try {
+            IBinder pmgrRaw = wrapService("permissionmgr");
+            if (pmgrRaw != null) {
+                Class<?> stub = Class.forName("android.permission.IPermissionManager$Stub");
+                Method asIface = findMethod(stub, "asInterface", IBinder.class);
+                if (asIface != null) permMgr = asIface.invoke(null, pmgrRaw);
+            }
+        } catch (Throwable ignored) {
+        }
+        android.content.pm.IPackageManager pkgMgr = null;
+        try {
+            IBinder pb = wrapService("package");
+            if (pb != null) pkgMgr = android.content.pm.IPackageManager.Stub.asInterface(pb);
+        } catch (Throwable ignored) {
+        }
+        for (String perm : perms) {
+            try {
+                if (c.checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED) continue;
+            } catch (Throwable ignored) {
+            }
+            boolean done = false;
+            if (permMgr != null) {
+                try {
+                    Method m4 = findMethod(permMgr.getClass(), "grantRuntimePermission",
+                            String.class, String.class, String.class, int.class);
+                    if (m4 != null) {
+                        m4.invoke(permMgr, pkg, perm, "default:0", userId);
+                        done = true;
+                    } else {
+                        Method m3 = findMethod(permMgr.getClass(), "grantRuntimePermission",
+                                String.class, String.class, int.class);
+                        if (m3 != null) {
+                            m3.invoke(permMgr, pkg, perm, userId);
+                            done = true;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!done && pkgMgr != null) {
+                try {
+                    pkgMgr.grantRuntimePermission(pkg, perm, userId);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
     }
 
     private static void notifyListeners() {
@@ -1092,6 +1156,38 @@ final class HostPrivilege {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    static boolean disconnectWifi(Context ctx) {
+        IBinder wb = wrapService(Context.WIFI_SERVICE);
+        if (wb != null) {
+            try {
+                IWifiManager svc = IWifiManager.Stub.asInterface(wb);
+                if (svc != null) {
+                    IBinder pb = wrapService("package");
+                    for (String pkg : candidateCallingPackages(effectiveUid(), pb)) {
+                        try {
+                            if (svc.disconnect(pkg)) return true;
+                        } catch (Throwable t) {
+                            Method m = findMethod(svc.getClass(), "disconnect", String.class);
+                            if (m != null && isSuccessReturn(m.invoke(svc, pkg))) return true;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        Context c = ctx != null ? ctx.getApplicationContext() : appContext;
+        if (c != null) {
+            android.net.wifi.WifiManager wm = c.getSystemService(android.net.wifi.WifiManager.class);
+            if (wm != null) {
+                try {
+                    return wm.disconnect();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return false;
     }
 
     @SuppressWarnings("deprecation")

@@ -61,6 +61,147 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 constexpr uint32_t kInterfaceIndex = 4;
 constexpr int kIpOutIf = 0x25e0;
 
+bool is_lan_server_daemon() {
+  std::string_view exe(idroid::g_exe_path);
+  return exe.ends_with("/airplayd") || exe.ends_with("/AirPlayXPCHelper") ||
+         exe.ends_with("/mDNSResponder") || exe.ends_with("/rapportd") ||
+         exe.ends_with("/sharingd") || exe.ends_with("/carkitd") ||
+         exe.ends_with("/caraccessoryd") || exe.ends_with("/avconferenced") ||
+         exe.ends_with("/mediaserverd");
+}
+
+uint32_t host_wifi_ifindex() {
+  uint32_t hif = 0;
+  if (wifi::host_lan_info(nullptr, nullptr, nullptr, &hif, nullptr, nullptr) && hif != 0)
+    return hif;
+  return 0;
+}
+
+// Passes `fd` over <root>/../wifi-bind.sock via SCM_RIGHTS so the Android app binds
+// Wi-Fi LAN / Bonjour / AirPlay / CarPlay TCP & UDP sockets directly to the active
+// Wi-Fi Network (android.net.Network.bindSocket) without changing Android's default
+// cellular or VPN route.
+bool bind_fd_to_wifi_network(int fd) {
+  if (fd < 0 || !wifi::enabled()) return false;
+  uint32_t wifi_ip = 0, hif = 0;
+  bool has_v6_ll = false;
+  if (!wifi::host_lan_info(&wifi_ip, nullptr, nullptr, &hif, &has_v6_ll, nullptr)) return false;
+  if (wifi_ip == 0 && !has_v6_ll && hif == 0) return false;
+
+  sockaddr_un sun{};
+  sun.sun_family = AF_UNIX;
+  int n = snprintf(sun.sun_path, sizeof sun.sun_path, "%s/../wifi-bind.sock", path::root());
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof sun.sun_path) return false;
+
+  int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (s < 0) return false;
+  timeval tv{0, 150000};
+  setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  socklen_t slen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + n + 1);
+  if (connect(s, reinterpret_cast<sockaddr*>(&sun), slen) != 0) {
+    close(s);
+    return false;
+  }
+
+  uint8_t tag = 1;
+  iovec iov{&tag, 1};
+  alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))] = {};
+  msghdr msg{};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = cbuf;
+  msg.msg_controllen = sizeof cbuf;
+  cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
+
+  uint8_t ack = 1;
+  bool ok = sendmsg(s, &msg, MSG_NOSIGNAL) == 1 && recv(s, &ack, 1, 0) == 1 && ack == 0;
+  close(s);
+  return ok;
+}
+
+bool peer_on_wifi_lan(const sockaddr_storage& ss) {
+  uint32_t wifi_ip = 0, wifi_mask = 0;
+  bool has_v6 = false;
+  if (!wifi::host_lan_info(&wifi_ip, &wifi_mask, nullptr, nullptr, &has_v6, nullptr)) return false;
+  if (ss.ss_family == AF_INET) {
+    const uint32_t ip = reinterpret_cast<const sockaddr_in&>(ss).sin_addr.s_addr;
+    const uint32_t ip_h = ntohl(ip);
+    if ((ip_h & 0xffff0000u) == 0xa9fe0000u) return true;  // 169.254.0.0/16
+    return wifi_ip != 0 && wifi_mask != 0 && ((ip ^ wifi_ip) & wifi_mask) == 0;
+  }
+  if (ss.ss_family == AF_INET6) {
+    const in6_addr& a6 = reinterpret_cast<const sockaddr_in6&>(ss).sin6_addr;
+    if (a6.s6_addr[0] == 0xfe && (a6.s6_addr[1] & 0xc0) == 0x80) return true;
+    if (IN6_IS_ADDR_V4MAPPED(&a6) && wifi_ip != 0 && wifi_mask != 0) {
+      uint32_t v4 = 0;
+      memcpy(&v4, a6.s6_addr + 12, 4);
+      return ((v4 ^ wifi_ip) & wifi_mask) == 0;
+    }
+  }
+  return false;
+}
+
+void maybe_bind_wifi_if(int fd, const sockaddr* sa) {
+  if (fd < 0 || !sa || !wifi::enabled()) return;
+  if (sa->sa_family == AF_INET6) {
+    const auto* s6 = reinterpret_cast<const sockaddr_in6*>(sa);
+    const bool is_ll = s6->sin6_addr.s6_addr[0] == 0xfe && (s6->sin6_addr.s6_addr[1] & 0xc0) == 0x80;
+    const bool is_mc = s6->sin6_addr.s6_addr[0] == 0xff;
+    const uint16_t port6 = ntohs(s6->sin6_port);
+    const bool is_mdns = std::string_view(idroid::g_exe_path).ends_with("/mDNSResponder");
+    const bool is_any_lan = IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) && port6 != 0 &&
+                            is_lan_server_daemon() && (!is_mdns || port6 == 5353);
+    if (!is_ll && !is_mc && !is_any_lan) return;
+    bind_fd_to_wifi_network(fd);
+    uint32_t hif = host_wifi_ifindex();
+    if (hif == 0) return;
+    if (is_mc) {
+      int if_host = static_cast<int>(hif);
+      setsockopt(fd, IPPROTO_IPV6, 17 /*IPV6_MULTICAST_IF*/, &if_host, sizeof if_host);
+    } else if (is_ll) {
+      uint32_t if_be = htonl(hif);
+      setsockopt(fd, IPPROTO_IPV6, 76 /*IPV6_UNICAST_IF*/, &if_be, sizeof if_be);
+    }
+  } else if (sa->sa_family == AF_INET) {
+    const auto* s4 = reinterpret_cast<const sockaddr_in*>(sa);
+    const uint32_t dst_be = s4->sin_addr.s_addr;
+    const uint32_t dst_h = ntohl(dst_be);
+    if ((dst_h >> 24) == 127) return;
+    if (dst_h == 0) {
+      const uint16_t port4 = ntohs(s4->sin_port);
+      const bool is_mdns = std::string_view(idroid::g_exe_path).ends_with("/mDNSResponder");
+      if (port4 != 0 && is_lan_server_daemon() && (!is_mdns || port4 == 5353)) {
+        bind_fd_to_wifi_network(fd);
+      }
+      return;
+    }
+    const bool is_mc = (dst_h & 0xf0000000u) == 0xe0000000u;
+    const bool is_ll_or_bcast = (dst_h == 0xffffffffu) || ((dst_h & 0xffff0000u) == 0xa9fe0000u);
+    uint32_t wifi_ip = 0, wifi_mask = 0;
+    const bool have_lan = wifi::host_lan_info(&wifi_ip, &wifi_mask, nullptr, nullptr, nullptr, nullptr);
+    const bool same_subnet = have_lan && wifi_ip != 0 && wifi_mask != 0 &&
+                             ((ntohl(wifi_ip) >> 24) != 127) &&
+                             (((dst_be ^ wifi_ip) & wifi_mask) == 0);
+    if (!is_mc && !is_ll_or_bcast && !same_subnet) return;
+    bind_fd_to_wifi_network(fd);
+    uint32_t hif = host_wifi_ifindex();
+    if (hif == 0) return;
+    if (is_mc) {
+      ip_mreqn mr{};
+      mr.imr_ifindex = static_cast<int>(hif);
+      setsockopt(fd, IPPROTO_IP, 32 /*IP_MULTICAST_IF*/, &mr, sizeof mr);
+    } else {
+      uint32_t if_be = htonl(hif);
+      setsockopt(fd, IPPROTO_IP, 50 /*IP_UNICAST_IF*/, &if_be, sizeof if_be);
+    }
+  }
+}
+
 // A connected datagram socket addressed to itself carries PF_ROUTE acknowledgements.
 // Linux allocates its unique local address (autobind). Its queue and address therefore
 // follow the socket through dup and fork without another descriptor to close or inherit.
@@ -813,6 +954,22 @@ struct Address {
     if (size < len) return d::EINVAL_;
     memcpy(&storage, src, len);
     storage.ss_family = family;
+    if (family == AF_INET6) {
+      auto* sin6 = reinterpret_cast<sockaddr_in6*>(&storage);
+      if (sin6->sin6_addr.s6_addr[0] == 0xfe && (sin6->sin6_addr.s6_addr[1] & 0xc0) == 0x80) {
+        uint16_t kame_scope = (static_cast<uint16_t>(sin6->sin6_addr.s6_addr[2]) << 8) |
+                              sin6->sin6_addr.s6_addr[3];
+        if (kame_scope != 0) {
+          if (sin6->sin6_scope_id == 0) sin6->sin6_scope_id = kame_scope;
+          sin6->sin6_addr.s6_addr[2] = 0;
+          sin6->sin6_addr.s6_addr[3] = 0;
+        }
+        if (sin6->sin6_scope_id == 0 || sin6->sin6_scope_id == kInterfaceIndex) {
+          uint32_t hif = host_wifi_ifindex();
+          if (hif != 0) sin6->sin6_scope_id = hif;
+        }
+      }
+    }
     return 0;
   }
 
@@ -868,11 +1025,20 @@ struct Address {
       return;
     }
     uint8_t family = storage.ss_family == AF_INET ? 2 : 30;
-    auto* bytes = reinterpret_cast<uint8_t*>(&storage);
-    bytes[0] = len;
-    bytes[1] = family;
-    memcpy(dst, bytes, std::min(*size, len));
-    *size = len;
+    uint8_t tmp[sizeof(sockaddr_storage)] = {};
+    socklen_t copy_len = std::min<socklen_t>(len, sizeof tmp);
+    memcpy(tmp, &storage, copy_len);
+    tmp[0] = static_cast<uint8_t>(copy_len);
+    tmp[1] = family;
+    if (storage.ss_family == AF_INET6 && copy_len >= sizeof(sockaddr_in6)) {
+      auto* sin6 = reinterpret_cast<sockaddr_in6*>(tmp);
+      if (sin6->sin6_addr.s6_addr[0] == 0xfe && (sin6->sin6_addr.s6_addr[1] & 0xc0) == 0x80 &&
+          sin6->sin6_scope_id != 0) {
+        sin6->sin6_scope_id = kInterfaceIndex;
+      }
+    }
+    memcpy(dst, tmp, std::min(*size, static_cast<uint32_t>(copy_len)));
+    *size = copy_len;
   }
 
   // The guest's name for a host path under the root; outside it, unnamed, or named through
@@ -975,17 +1141,29 @@ int message_flags(uint32_t flags) {
 // them only descriptors (SOL_SOCKET 0xffff, SCM_RIGHTS 1) pass, as host descriptors are
 // the guest's.
 constexpr int kDarwinSolSocket = 0xffff;
+constexpr int kDarwinIpPktInfo = 26;
+constexpr int kDarwinIpv62292PktInfo = 19;
+constexpr int kDarwinIpv6PktInfo = 46;
+constexpr int kDarwinIpv6RecvPktInfo = 61;
+constexpr int kLinuxIpPktInfo = 8;
+constexpr int kLinuxIpv6RecvPktInfo = 49;
+constexpr int kLinuxIpv6PktInfo = 50;
 constexpr uint32_t kDarwinCmsgHeader = 12;
 constexpr uint32_t kMaxPassedFds = 253;  // Linux's SCM_MAX_FD
 constexpr uint32_t darwin_cmsg_align(uint32_t n) { return (n + 3) & ~3u; }
 
-// The guest's control messages as Linux's, into `out` (room for kMaxPassedFds). Returns
-// 0 or a Darwin errno.
+// The guest's control messages as Linux's, into `out` (room for kMaxPassedFds + packet info).
+// Returns 0 or a Darwin errno.
 int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
   if (!vm::range_in_guest(addr, len)) return d::EFAULT_;
   const uint8_t* p = gp<uint8_t>(addr);
   std::vector<int> fds;
   fds.reserve(kMaxPassedFds);
+  bool have_v4_pkt = false;
+  uint8_t v4_pkt[12] = {};
+  bool have_v6_pkt = false;
+  uint8_t v6_pkt[20] = {};
+
   for (uint32_t at = 0; at + kDarwinCmsgHeader <= len;) {
     uint32_t clen;
     int32_t level, type;
@@ -993,24 +1171,77 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
     memcpy(&level, p + at + 4, 4);
     memcpy(&type, p + at + 8, 4);
     if (clen < kDarwinCmsgHeader || clen > len - at) return d::EINVAL_;
-    if (level != kDarwinSolSocket || type != SCM_RIGHTS) return d::ENOTSUP_;
-    uint32_t count = (clen - kDarwinCmsgHeader) / 4;
-    if (count > kMaxPassedFds - fds.size()) return d::EINVAL_;
-    for (uint32_t i = 0; i < count; ++i) {
-      int fd;
-      memcpy(&fd, p + at + kDarwinCmsgHeader + 4 * i, 4);
-      if (torch::is_writable_fd(fd)) return d::EPERM_;
-      fds.push_back(fd);
+    const uint8_t* cdata = p + at + kDarwinCmsgHeader;
+    const uint32_t dlen = clen - kDarwinCmsgHeader;
+    if (level == kDarwinSolSocket && type == SCM_RIGHTS) {
+      uint32_t count = dlen / 4;
+      if (count > kMaxPassedFds - fds.size()) return d::EINVAL_;
+      for (uint32_t i = 0; i < count; ++i) {
+        int fd;
+        memcpy(&fd, cdata + 4 * i, 4);
+        if (torch::is_writable_fd(fd)) return d::EPERM_;
+        fds.push_back(fd);
+      }
+    } else if (level == IPPROTO_IP && type == kDarwinIpPktInfo && dlen >= 12) {
+      memcpy(v4_pkt, cdata, 12);
+      uint32_t ifidx = 0;
+      memcpy(&ifidx, v4_pkt, 4);
+      if (ifidx == kInterfaceIndex) {
+        uint32_t hif = host_wifi_ifindex();
+        memcpy(v4_pkt, &hif, 4);
+      }
+      have_v4_pkt = true;
+    } else if (level == IPPROTO_IPV6 &&
+               (type == kDarwinIpv6PktInfo || type == kDarwinIpv62292PktInfo) && dlen >= 20) {
+      memcpy(v6_pkt, cdata, 20);
+      if (v6_pkt[0] == 0xfe && (v6_pkt[1] & 0xc0) == 0x80) {
+        v6_pkt[2] = 0;
+        v6_pkt[3] = 0;
+      }
+      uint32_t ifidx = 0;
+      memcpy(&ifidx, v6_pkt + 16, 4);
+      if (ifidx == kInterfaceIndex ||
+          (ifidx == 0 && v6_pkt[0] == 0xfe && (v6_pkt[1] & 0xc0) == 0x80)) {
+        uint32_t hif = host_wifi_ifindex();
+        memcpy(v6_pkt + 16, &hif, 4);
+      }
+      have_v6_pkt = true;
     }
     at += darwin_cmsg_align(clen);
   }
-  if (fds.empty()) return 0;
-  out.assign(CMSG_SPACE(fds.size() * sizeof(int)), 0);
-  auto* c = reinterpret_cast<cmsghdr*>(out.data());
-  c->cmsg_len = CMSG_LEN(fds.size() * sizeof(int));
-  c->cmsg_level = SOL_SOCKET;
-  c->cmsg_type = SCM_RIGHTS;
-  memcpy(CMSG_DATA(c), fds.data(), fds.size() * sizeof(int));
+
+  size_t total_space = 0;
+  if (!fds.empty()) total_space += CMSG_SPACE(fds.size() * sizeof(int));
+  if (have_v4_pkt) total_space += CMSG_SPACE(sizeof v4_pkt);
+  if (have_v6_pkt) total_space += CMSG_SPACE(sizeof v6_pkt);
+  if (total_space == 0) return 0;
+
+  out.assign(total_space, 0);
+  uint8_t* cur = out.data();
+  if (!fds.empty()) {
+    size_t pay = fds.size() * sizeof(int);
+    auto* c = reinterpret_cast<cmsghdr*>(cur);
+    c->cmsg_len = CMSG_LEN(pay);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    memcpy(CMSG_DATA(c), fds.data(), pay);
+    cur += CMSG_SPACE(pay);
+  }
+  if (have_v4_pkt) {
+    auto* c = reinterpret_cast<cmsghdr*>(cur);
+    c->cmsg_len = CMSG_LEN(sizeof v4_pkt);
+    c->cmsg_level = IPPROTO_IP;
+    c->cmsg_type = kLinuxIpPktInfo;
+    memcpy(CMSG_DATA(c), v4_pkt, sizeof v4_pkt);
+    cur += CMSG_SPACE(sizeof v4_pkt);
+  }
+  if (have_v6_pkt) {
+    auto* c = reinterpret_cast<cmsghdr*>(cur);
+    c->cmsg_len = CMSG_LEN(sizeof v6_pkt);
+    c->cmsg_level = IPPROTO_IPV6;
+    c->cmsg_type = kLinuxIpv6PktInfo;
+    memcpy(CMSG_DATA(c), v6_pkt, sizeof v6_pkt);
+  }
   return 0;
 }
 
@@ -1019,22 +1250,92 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
 uint32_t control_to_guest(msghdr& msg, uint8_t* dst, uint32_t room, bool* truncated) {
   uint32_t at = 0;
   for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
-    size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-    const int* fds = reinterpret_cast<const int*>(CMSG_DATA(c));
-    size_t fit = room >= at + kDarwinCmsgHeader ? (room - at - kDarwinCmsgHeader) / 4 : 0;
-    fit = std::min(fit, n);
-    for (size_t i = fit; i < n; ++i) close(fds[i]);
-    if (fit < n) *truncated = true;
-    if (!fit) continue;
-    uint32_t clen = static_cast<uint32_t>(kDarwinCmsgHeader + fit * 4);
-    int32_t level = kDarwinSolSocket, type = SCM_RIGHTS;
-    memcpy(dst + at, &clen, 4);
-    memcpy(dst + at + 4, &level, 4);
-    memcpy(dst + at + 8, &type, 4);
-    memcpy(dst + at + kDarwinCmsgHeader, fds, fit * 4);
-    for (size_t i = 0; i < fit; ++i) set_inert_ctl(fds[i], false);
-    at = std::min(room, darwin_cmsg_align(clen) + at);
+    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+      size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+      const int* fds = reinterpret_cast<const int*>(CMSG_DATA(c));
+      size_t fit = room >= at + kDarwinCmsgHeader ? (room - at - kDarwinCmsgHeader) / 4 : 0;
+      fit = std::min(fit, n);
+      for (size_t i = fit; i < n; ++i) close(fds[i]);
+      if (fit < n) *truncated = true;
+      if (!fit) continue;
+      uint32_t clen = static_cast<uint32_t>(kDarwinCmsgHeader + fit * 4);
+      int32_t level = kDarwinSolSocket, type = SCM_RIGHTS;
+      memcpy(dst + at, &clen, 4);
+      memcpy(dst + at + 4, &level, 4);
+      memcpy(dst + at + 8, &type, 4);
+      memcpy(dst + at + kDarwinCmsgHeader, fds, fit * 4);
+      for (size_t i = 0; i < fit; ++i) set_inert_ctl(fds[i], false);
+      at = std::min(room, darwin_cmsg_align(clen) + at);
+    } else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == kLinuxIpPktInfo &&
+               c->cmsg_len >= CMSG_LEN(12)) {
+      uint32_t clen = kDarwinCmsgHeader + 12;
+      if (room < at + clen) {
+        *truncated = true;
+        continue;
+      }
+      uint8_t pkt[12];
+      memcpy(pkt, CMSG_DATA(c), 12);
+      uint32_t ifidx = 0;
+      memcpy(&ifidx, pkt, 4);
+      if (ifidx != 0) {
+        uint32_t gif = kInterfaceIndex;
+        memcpy(pkt, &gif, 4);
+      }
+      int32_t level = IPPROTO_IP, type = kDarwinIpPktInfo;
+      memcpy(dst + at, &clen, 4);
+      memcpy(dst + at + 4, &level, 4);
+      memcpy(dst + at + 8, &type, 4);
+      memcpy(dst + at + kDarwinCmsgHeader, pkt, 12);
+      at = std::min(room, darwin_cmsg_align(clen) + at);
+      uint32_t dst_clen = kDarwinCmsgHeader + 4;
+      if (room >= at + dst_clen) {
+        int32_t dst_type = 7;  // Darwin IP_RECVDSTADDR
+        memcpy(dst + at, &dst_clen, 4);
+        memcpy(dst + at + 4, &level, 4);
+        memcpy(dst + at + 8, &dst_type, 4);
+        memcpy(dst + at + kDarwinCmsgHeader, pkt + 8, 4);
+        at = std::min(room, darwin_cmsg_align(dst_clen) + at);
+      }
+      uint32_t sdl_clen = kDarwinCmsgHeader + 20;
+      if (room >= at + sdl_clen) {
+        int32_t if_type = 20;  // Darwin IP_RECVIF (struct sockaddr_dl)
+        uint8_t sdl[20] = {};
+        sdl[0] = 20;
+        sdl[1] = 18;
+        uint16_t sdl_idx = static_cast<uint16_t>(kInterfaceIndex);
+        memcpy(sdl + 2, &sdl_idx, 2);
+        sdl[4] = 6;
+        sdl[5] = 3;
+        sdl[6] = 6;
+        memcpy(sdl + 8, "en0", 3);
+        memcpy(dst + at, &sdl_clen, 4);
+        memcpy(dst + at + 4, &level, 4);
+        memcpy(dst + at + 8, &if_type, 4);
+        memcpy(dst + at + kDarwinCmsgHeader, sdl, 20);
+        at = std::min(room, darwin_cmsg_align(sdl_clen) + at);
+      }
+    } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == kLinuxIpv6PktInfo &&
+               c->cmsg_len >= CMSG_LEN(20)) {
+      uint32_t clen = kDarwinCmsgHeader + 20;
+      if (room < at + clen) {
+        *truncated = true;
+        continue;
+      }
+      uint8_t pkt6[20];
+      memcpy(pkt6, CMSG_DATA(c), 20);
+      uint32_t ifidx = 0;
+      memcpy(&ifidx, pkt6 + 16, 4);
+      if (ifidx != 0) {
+        uint32_t gif = kInterfaceIndex;
+        memcpy(pkt6 + 16, &gif, 4);
+      }
+      int32_t level = IPPROTO_IPV6, type = kDarwinIpv6PktInfo;
+      memcpy(dst + at, &clen, 4);
+      memcpy(dst + at + 4, &level, 4);
+      memcpy(dst + at + 8, &type, 4);
+      memcpy(dst + at + kDarwinCmsgHeader, pkt6, 20);
+      at = std::min(room, darwin_cmsg_align(clen) + at);
+    }
   }
   if (msg.msg_flags & MSG_CTRUNC) *truncated = true;
   return at;
@@ -1098,6 +1399,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       msg.msg_control = control.empty() ? nullptr : control.data();
       msg.msg_controllen = control.size();
     }
+    if (h.name && !lo_routed(peer)) maybe_bind_wifi_if(fd, peer.ptr());
     bool dgram = local_dgram(fd);
     int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
     size_t size = 0;
@@ -1110,7 +1412,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   if (control_room) {
     if (!vm::range_in_guest(h.control, control_room)) return Sys::fail(d::EFAULT_);
     uint32_t fds = std::min(kMaxPassedFds, control_room / 4);
-    control.assign(CMSG_SPACE(fds * sizeof(int)), 0);
+    control.assign(std::max<size_t>(256u, CMSG_SPACE(fds * sizeof(int))), 0);
     msg.msg_control = control.data();
     msg.msg_controllen = control.size();
   }
@@ -1207,9 +1509,22 @@ bool loopback(const sockaddr_storage& ss) {
 Sys listen_socket(int fd, int backlog) {
   int domain = 0;
   socklen_t len = sizeof domain;
-  if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6) &&
-      setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) != 0)
-    ILOG(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, strerror(errno));
+  if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6)) {
+    sockaddr_storage local_sa{};
+    socklen_t sa_len = sizeof local_sa;
+    bool allow_wifi_lan = is_lan_server_daemon();
+    if (!allow_wifi_lan && !getsockname(fd, reinterpret_cast<sockaddr*>(&local_sa), &sa_len)) {
+      uint16_t port = 0;
+      if (local_sa.ss_family == AF_INET) port = ntohs(reinterpret_cast<sockaddr_in&>(local_sa).sin_port);
+      else if (local_sa.ss_family == AF_INET6) port = ntohs(reinterpret_cast<sockaddr_in6&>(local_sa).sin6_port);
+      if (port != 62078 && peer_on_wifi_lan(local_sa)) allow_wifi_lan = true;
+    }
+    if (allow_wifi_lan) {
+      bind_fd_to_wifi_network(fd);
+    } else if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) != 0) {
+      ILOG(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, strerror(errno));
+    }
+  }
   return host(listen(fd, backlog));
 }
 
@@ -1221,13 +1536,17 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   int conn = accept(fd, peer.ptr(), &peer.len);
   if (conn < 0) return Sys::fail(d::err(errno));
   // Through the loopback interface everything is the device's own, whatever address it used.
+  // LAN/AirPlay/CarPlay servers accept peers from the active Wi-Fi subnet or link-local scope.
   char dev[16] = {};
   socklen_t dev_len = sizeof dev;
   bool local = !getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len) && !strcmp(dev, "lo");
-  if (!local && !loopback(peer.storage)) {
+  bool lan_ok = !local && (is_lan_server_daemon() || peer_on_wifi_lan(peer.storage)) &&
+                (loopback(peer.storage) || peer_on_wifi_lan(peer.storage));
+  if (!local && !loopback(peer.storage) && !lan_ok) {
     close(conn);
     return Sys::fail(d::err(ECONNABORTED));
   }
+  if (lan_ok) bind_fd_to_wifi_network(conn);
   set_inert_ctl(conn, false);
   // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
   int flags = fcntl(fd, F_GETFL);
@@ -1237,6 +1556,7 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
 }
 
 Sys connect_socket(int fd, Address& dst) {
+  if (!lo_routed(dst)) maybe_bind_wifi_if(fd, dst.ptr());
   Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
@@ -1492,33 +1812,158 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         break;
       default: return Sys::fail(d::ENOPROTOOPT_);
     }
-  } else if (level == IPPROTO_IP && opt == 3) {
-    opt = IP_TOS;
+  } else if (level == IPPROTO_IP) {
+    switch (opt) {
+      case 3: opt = IP_TOS; break;
+      case 4: opt = IP_TTL; break;
+      case 9: {  // Darwin IP_MULTICAST_IF -> Linux IP_MULTICAST_IF (32) on Wi-Fi
+        if (get) { policy = true; break; }
+        bind_fd_to_wifi_network(fd);
+        uint32_t hif = host_wifi_ifindex();
+        if (hif != 0) {
+          ip_mreqn mr{};
+          mr.imr_ifindex = static_cast<int>(hif);
+          setsockopt(fd, IPPROTO_IP, 32 /*IP_MULTICAST_IF*/, &mr, sizeof mr);
+        }
+        return Sys::ok();
+      }
+      case 10:
+      case 11: {  // Darwin IP_MULTICAST_TTL (10) / IP_MULTICAST_LOOP (11)
+        if (!get && a[3] && (a[4] == 1 || a[4] == 4) && vm::range_in_guest(a[3], a[4])) {
+          int val = (a[4] == 1) ? static_cast<int>(*gp<uint8_t>(a[3])) : *gp<int>(a[3]);
+          setsockopt(fd, IPPROTO_IP, (opt == 10) ? 33 : 34, &val, sizeof val);
+          return Sys::ok();
+        }
+        policy = true;
+        break;
+      }
+      case 12:
+      case 13: {  // Darwin IP_ADD_MEMBERSHIP (12) / IP_DROP_MEMBERSHIP (13)
+        if (!get && a[3] && a[4] >= 8 && vm::range_in_guest(a[3], 8)) {
+          if (opt == 12) bind_fd_to_wifi_network(fd);
+          ip_mreqn mr{};
+          memcpy(&mr.imr_multiaddr, gp<uint8_t>(a[3]), 4);
+          memcpy(&mr.imr_address, gp<uint8_t>(a[3]) + 4, 4);
+          uint32_t hif = host_wifi_ifindex();
+          if (hif != 0) mr.imr_ifindex = static_cast<int>(hif);
+          setsockopt(fd, IPPROTO_IP, (opt == 12) ? 35 : 36, &mr, sizeof mr);
+        }
+        return Sys::ok();
+      }
+      case 7:   // Darwin IP_RECVDSTADDR -> Linux IP_PKTINFO (8)
+      case 20:  // Darwin IP_RECVIF -> Linux IP_PKTINFO (8)
+      case kDarwinIpPktInfo:
+        opt = kLinuxIpPktInfo;
+        break;
+      case 25:  // Darwin IP_BOUND_IF (destination check in maybe_bind_wifi_if pins LAN/CarPlay)
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      default:
+        if (!out_if) return Sys::fail(d::ENOPROTOOPT_);
+        break;
+    }
   } else if (level == IPPROTO_TCP) {
-    if (opt == 1) opt = TCP_NODELAY;
-    else if (opt == 0x106 || opt == 0x200 || opt == 0x201) {
-      int type;
-      socklen_t size = sizeof type;
-      if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) return Sys::fail(d::err(errno));
-      if (type != SOCK_STREAM) return Sys::fail(d::EINVAL_);
-      if (opt != 0x201) {
-        if (!get) return Sys::fail(d::ENOPROTOOPT_);
-        return tcp_info_option(fd, a, opt == 0x106);
+    switch (opt) {
+      case 1: opt = TCP_NODELAY; break;
+      case 2: opt = TCP_MAXSEG; break;
+      case 0x10: opt = TCP_KEEPIDLE; break;
+      case 0x101: opt = TCP_KEEPINTVL; break;
+      case 0x102: opt = TCP_KEEPCNT; break;
+      case 0x106:
+      case 0x200:
+      case 0x201: {
+        int type;
+        socklen_t size = sizeof type;
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) return Sys::fail(d::err(errno));
+        if (type != SOCK_STREAM) return Sys::fail(d::EINVAL_);
+        if (opt != 0x201) {
+          if (!get) return Sys::fail(d::ENOPROTOOPT_);
+          return tcp_info_option(fd, a, opt == 0x106);
+        }
+        // TCP_NOTSENT_LOWAT is in bytes on both hosts. Darwin rejects a negative threshold.
+        int value;
+        if (!get) {
+          if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+          if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+          if (value < 0) return Sys::fail(d::EINVAL_);
+          return host(setsockopt(fd, level, TCP_NOTSENT_LOWAT, &value, sizeof value));
+        }
+        size = sizeof value;
+        if (getsockopt(fd, level, TCP_NOTSENT_LOWAT, &value, &size)) return Sys::fail(d::err(errno));
+        return option_result(a, value);
       }
-      // TCP_NOTSENT_LOWAT is in bytes on both hosts. Darwin rejects a negative threshold.
-      int value;
-      if (!get) {
-        if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
-        if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
-        if (value < 0) return Sys::fail(d::EINVAL_);
-        return host(setsockopt(fd, level, TCP_NOTSENT_LOWAT, &value, sizeof value));
+      default: return Sys::fail(d::ENOPROTOOPT_);
+    }
+  } else if (level == IPPROTO_IPV6) {
+    switch (opt) {
+      case 4: opt = IPV6_UNICAST_HOPS; break;
+      case 9: {  // Darwin IPV6_MULTICAST_IF -> Linux IPV6_MULTICAST_IF (17)
+        if (get) { policy = true; break; }
+        bind_fd_to_wifi_network(fd);
+        uint32_t hif = host_wifi_ifindex();
+        if (hif != 0) {
+          int if_host = static_cast<int>(hif);
+          setsockopt(fd, IPPROTO_IPV6, 17, &if_host, sizeof if_host);
+        }
+        return Sys::ok();
       }
-      size = sizeof value;
-      if (getsockopt(fd, level, TCP_NOTSENT_LOWAT, &value, &size)) return Sys::fail(d::err(errno));
-      return option_result(a, value);
-    } else return Sys::fail(d::ENOPROTOOPT_);
-  } else if (level == IPPROTO_IPV6 && opt == 27) {
-    opt = IPV6_V6ONLY;
+      case 10:
+      case 11: {  // Darwin IPV6_MULTICAST_HOPS (10) / IPV6_MULTICAST_LOOP (11)
+        if (!get && a[3] && a[4] >= 4 && vm::range_in_guest(a[3], 4)) {
+          int val = *gp<int>(a[3]);
+          setsockopt(fd, IPPROTO_IPV6, (opt == 10) ? 18 : 19, &val, sizeof val);
+          return Sys::ok();
+        }
+        policy = true;
+        break;
+      }
+      case 12:
+      case 13: {  // Darwin IPV6_JOIN_GROUP (12) / IPV6_LEAVE_GROUP (13)
+        if (!get && a[3] && a[4] >= 20 && vm::range_in_guest(a[3], 20)) {
+          if (opt == 12) bind_fd_to_wifi_network(fd);
+          ipv6_mreq mr6{};
+          memcpy(&mr6.ipv6mr_multiaddr, gp<uint8_t>(a[3]), 16);
+          uint32_t gif = 0;
+          memcpy(&gif, gp<uint8_t>(a[3]) + 16, 4);
+          uint32_t hif = (gif == 0 || gif == kInterfaceIndex) ? host_wifi_ifindex() : gif;
+          mr6.ipv6mr_interface = static_cast<int>(hif);
+          setsockopt(fd, IPPROTO_IPV6, (opt == 12) ? 20 : 21, &mr6, sizeof mr6);
+        }
+        return Sys::ok();
+      }
+      case 27: opt = IPV6_V6ONLY; break;
+      case 36: opt = IPV6_TCLASS; break;
+      case kDarwinIpv62292PktInfo:
+      case kDarwinIpv6RecvPktInfo:
+        opt = kLinuxIpv6RecvPktInfo;
+        break;
+      case kDarwinIpv6PktInfo: {
+        if (!get && a[3] && a[4] >= 20 && vm::range_in_guest(a[3], 20)) {
+          uint8_t pkt6[20];
+          memcpy(pkt6, gp<uint8_t>(a[3]), 20);
+          if (pkt6[0] == 0xfe && (pkt6[1] & 0xc0) == 0x80) {
+            pkt6[2] = 0;
+            pkt6[3] = 0;
+          }
+          uint32_t ifidx = 0;
+          memcpy(&ifidx, pkt6 + 16, 4);
+          if (ifidx == kInterfaceIndex) {
+            uint32_t hif = host_wifi_ifindex();
+            memcpy(pkt6 + 16, &hif, 4);
+          }
+          setsockopt(fd, IPPROTO_IPV6, kLinuxIpv6PktInfo, pkt6, sizeof pkt6);
+          return Sys::ok();
+        }
+        opt = kLinuxIpv6RecvPktInfo;
+        break;
+      }
+      case 125:  // Darwin IPV6_BOUND_IF
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      default: return Sys::fail(d::ENOPROTOOPT_);
+    }
   } else if (!out_if) {
     return Sys::fail(d::ENOPROTOOPT_);
   }
@@ -2367,7 +2812,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         bool done = false;
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
         else if (done) *out = Sys::ok();
-        else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : lo_connected(fd, addr, connect_socket(fd, addr));
+        else {
+          if (n == B_bind) maybe_bind_wifi_if(fd, addr.ptr());
+          *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : lo_connected(fd, addr, connect_socket(fd, addr));
+        }
       }
       return true;
     }
@@ -2410,7 +2858,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       Address addr;
       int e = a[4] ? addr.read(a[4], a[5]) : 0;
       bool done;
-      if (!e && a[4]) e = lo_route(fd, addr, false, &done);
+      if (!e && a[4]) {
+        e = lo_route(fd, addr, false, &done);
+        if (!e && !lo_routed(addr)) maybe_bind_wifi_if(fd, addr.ptr());
+      }
       bool dgram = !e && local_dgram(fd);
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
       auto send = [&] {

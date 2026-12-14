@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Clean-room host Wi-Fi bridge for en0:
-// - Stores Android's live Wi-Fi snapshot in the shared memory arena.
-// - Answers Apple80211 (SIOCGA80211 / SIOCSA80211) ioctls.
-// - Delivers Darwin PF_SYSTEM (KEV_IEEE80211_CLASS / KEV_NETWORK_CLASS) events.
+// - Stores Android's live Wi-Fi snapshot and nearby-AP scan table in the shared arena.
+// - Answers Apple80211 (SIOCGA80211 / SIOCSA80211) ioctls and forwards guest control
+//   commands (power, scan, associate, disassociate) over --wifi-socket.
+// - Delivers Darwin PF_SYSTEM (KEV_IEEE80211_CLASS / KEV_NETWORK_CLASS) events,
+//   including KEV_INET_SUBCLASS (IPv4) and KEV_INET6_SUBCLASS (fe80:: link-local).
 //
 // Darwin ABI struct layouts and ioctl numbers follow XNU headers (sys/sockio.h,
 // net/if.h, sys/kern_event.h) and observed iOS 27.2.1 (24B156) wifid/configd calls.
@@ -46,10 +48,14 @@ constexpr uint32_t kKevClassNetwork = 1;
 constexpr uint32_t kKevClassIeee80211 = 6;
 constexpr uint32_t kKevSubclassInet = 1;
 constexpr uint32_t kKevSubclassDl = 2;
+constexpr uint32_t kKevSubclassInet6 = 6;
 constexpr uint32_t kKevSubclass80211 = 1;
 
 constexpr uint32_t kKevInetNewAddr = 1;
 constexpr uint32_t kKevInetAddrDeleted = 3;
+
+constexpr uint32_t kKevInet6AddrDeleted = 3;
+constexpr uint32_t kKevInet6NewLlAddr = 4;
 
 constexpr uint32_t kKevDlLinkOff = 12;
 constexpr uint32_t kKevDlLinkOn = 13;
@@ -68,6 +74,8 @@ constexpr uint32_t kChanFlag2GHz = 0x0008;
 constexpr uint32_t kChanFlag5GHz = 0x0010;
 constexpr uint32_t kChanFlagActive = 0x0080;
 constexpr uint32_t kChanFlag80MHz = 0x0400;
+
+constexpr uint16_t kEn0Index = 4;
 
 struct KevHeader {
   uint32_t total_size;
@@ -137,6 +145,7 @@ static_assert(sizeof(A80211Channel) == 12);
 // Sized to hold 16-byte interface name + 0x21c-byte ASSOC_DONE payload (556 bytes).
 constexpr size_t kMaxEventData = 600;
 constexpr size_t kEventRingSize = 32;
+constexpr size_t kCmdRingSize = 16;
 constexpr size_t kMaxScanChannels = 64;
 
 struct SharedEvent {
@@ -152,14 +161,27 @@ struct Shared {
   shm::Lock lock;
   std::atomic<uint32_t> generation{0};
   std::atomic<uint32_t> event_seq{0};
+  std::atomic<uint32_t> cmd_seq{0};
   bool enabled = false;
+  bool client_connected = false;
   bool has_report = false;
   Report report{};
   uint32_t effective_ipv4_addr = 0;
   uint32_t effective_ipv4_mask = 0;
+  bool guest_disassociated = false;
+  uint32_t disassoc_ssid_len = 0;
+  uint8_t disassoc_ssid[32]{};
+  bool assoc_pending = false;
+  uint32_t pending_assoc_seq = 0;
+  int32_t last_assoc_result = 2;
+  bool has_scan_table = false;
+  uint32_t scan_table_seq = 0;
+  uint32_t scan_count = 0;
   uint32_t scan_index = 0;
   uint32_t scan_channel_count = 0;
   uint32_t scan_channels[kMaxScanChannels]{};
+  ScanEntry scans[kMaxScanResults]{};
+  Command cmds[kCmdRingSize]{};
   SharedEvent events[kEventRingSize]{};
 };
 
@@ -223,6 +245,36 @@ Report default_fallback_report() {
   return r;
 }
 
+Report effective_report_locked() {
+  if (!g_shared->has_report) return default_fallback_report();
+  Report r = g_shared->report;
+  if (g_shared->guest_disassociated) {
+    r.associated = 0;
+  }
+  return r;
+}
+
+uint32_t enqueue_command_locked(CommandOp op, uint32_t arg,
+                                const uint8_t* ssid, uint32_t ssid_len,
+                                const uint8_t* bssid,
+                                const uint8_t* psk, uint16_t psk_len) {
+  uint32_t seq = g_shared->cmd_seq.load(std::memory_order_relaxed) + 1;
+  if (seq == 0) seq = 1;
+  Command& slot = g_shared->cmds[seq % kCmdRingSize];
+  memset(&slot, 0, sizeof slot);
+  slot.magic = kCommandMagic;
+  slot.seq = seq;
+  slot.op = op;
+  slot.arg = arg;
+  slot.ssid_len = std::min<uint32_t>(ssid_len, 32);
+  if (slot.ssid_len && ssid) memcpy(slot.ssid, ssid, slot.ssid_len);
+  if (bssid) memcpy(slot.bssid, bssid, 6);
+  slot.psk_len = std::min<uint16_t>(psk_len, 128);
+  if (slot.psk_len && psk) memcpy(slot.psk, psk, slot.psk_len);
+  g_shared->cmd_seq.store(seq, std::memory_order_release);
+  return seq;
+}
+
 void push_shared_event_locked(uint32_t kev_class, uint32_t kev_subclass, uint32_t code,
                               const void* payload, uint32_t payload_len) {
   uint32_t seq = g_shared->event_seq.load(std::memory_order_relaxed) + 1;
@@ -284,6 +336,36 @@ void push_inet_event_locked(uint32_t code, uint32_t addr, uint32_t mask) {
   push_shared_event_locked(kKevClassNetwork, kKevSubclassInet, code, &d, sizeof d);
 }
 
+// KEV_INET6_SUBCLASS (6): 24B NetEventData + 144B kev_in6_data (total packet = 192B).
+void push_inet6_ll_event_locked(uint32_t code, const uint8_t ipv6_ll[16]) {
+  uint8_t pkt[sizeof(NetEventData) + 144] = {};
+  NetEventData net{};
+  net.if_family = 2;
+  net.if_unit = 0;
+  memcpy(net.if_name, "en", 3);
+  memcpy(pkt, &net, sizeof net);
+
+  uint8_t* body = pkt + sizeof(NetEventData);
+  body[0] = 28;
+  body[1] = 30;  // Darwin AF_INET6
+  if (ipv6_ll) {
+    memcpy(body + 8, ipv6_ll, 16);
+    uint16_t scope_be = htons(kEn0Index);
+    memcpy(body + 8 + 2, &scope_be, 2);
+    uint32_t scope_id = kEn0Index;
+    memcpy(body + 24, &scope_id, 4);
+  }
+  body[0x54 + 0] = 28;
+  body[0x54 + 1] = 30;
+  memset(body + 0x54 + 8, 0xff, 8);
+  uint32_t plen = 64;
+  memcpy(body + 0x70, &plen, 4);
+  uint32_t inf = 0xffffffffu;
+  memcpy(body + 0x88, &inf, 4);
+  memcpy(body + 0x8c, &inf, 4);
+  push_shared_event_locked(kKevClassNetwork, kKevSubclassInet6, code, pkt, sizeof pkt);
+}
+
 void deliver_event_to_local_sockets(const SharedEvent& ev) {
   uint8_t pkt[sizeof(KevHeader) + sizeof(ev.data)] = {};
   KevHeader hdr{};
@@ -336,8 +418,9 @@ void ensure_kev_watcher_locked() {
   }
 }
 
-// Builds minimal IEEE 802.11 Information Elements (SSID + Supported Rates + optional RSN).
-size_t build_ies(const Report& r, uint8_t* dst, size_t cap) {
+// Builds minimal IEEE 802.11 Information Elements (SSID + Supported Rates + optional RSN)
+// when real ScanResult InformationElements are unavailable.
+size_t build_ies(const uint8_t* ssid, uint8_t ssid_len, uint8_t security, uint8_t* dst, size_t cap) {
   size_t pos = 0;
   auto push_ie = [&](uint8_t id, const void* data, uint8_t len) {
     if (pos + 2 + len > cap) return;
@@ -346,15 +429,15 @@ size_t build_ies(const Report& r, uint8_t* dst, size_t cap) {
     if (len) memcpy(dst + pos, data, len);
     pos += len;
   };
-  uint8_t slen = static_cast<uint8_t>(std::min<uint32_t>(r.ssid_len, 32));
-  push_ie(0, r.ssid, slen);
+  uint8_t slen = std::min<uint8_t>(ssid_len, 32);
+  push_ie(0, ssid, slen);
   static constexpr uint8_t kRates[] = {0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24};
   push_ie(1, kRates, sizeof kRates);
   static constexpr uint8_t kExtRates[] = {0x30, 0x48, 0x60, 0x6c};
   push_ie(50, kExtRates, sizeof kExtRates);
-  if (r.security == kSecWpa2Psk || r.security == kSecWpa3Sae || r.security == kSecEap) {
-    const uint8_t akm = (r.security == kSecWpa3Sae) ? 0x08 : (r.security == kSecEap ? 0x01 : 0x02);
-    const uint8_t rsn_cap_lo = (r.security == kSecWpa3Sae) ? 0xc0 : 0x00;  // MFPC | MFPR for SAE
+  if (security == kSecWpa2Psk || security == kSecWpa3Sae || security == kSecEap) {
+    const uint8_t akm = (security == kSecWpa3Sae) ? 0x08 : (security == kSecEap ? 0x01 : 0x02);
+    const uint8_t rsn_cap_lo = (security == kSecWpa3Sae) ? 0xc0 : 0x00;  // MFPC | MFPR for SAE
     const uint8_t rsn[] = {
         0x01, 0x00,              // version 1
         0x00, 0x0f, 0xac, 0x04,  // group cipher: CCMP
@@ -369,9 +452,49 @@ size_t build_ies(const Report& r, uint8_t* dst, size_t cap) {
   return pos;
 }
 
+bool raw_ies_contain_id(const uint8_t* ies, size_t len, uint8_t want_id) {
+  size_t pos = 0;
+  while (pos + 2 <= len) {
+    uint8_t id = ies[pos];
+    uint8_t elen = ies[pos + 1];
+    if (pos + 2 + elen > len) break;
+    if (id == want_id) return true;
+    pos += 2 + elen;
+  }
+  return false;
+}
+
+// Copies validated raw 802.11 Information Elements into dst (prepending IE 0 SSID if absent).
+size_t copy_raw_ies(const ScanEntry& e, uint8_t* dst, size_t cap) {
+  const size_t src_len = std::min<size_t>(e.ie_len, sizeof e.ies);
+  if (src_len == 0) return build_ies(e.ssid, e.ssid_len, e.security, dst, cap);
+
+  size_t pos = 0;
+  uint8_t slen = std::min<uint8_t>(e.ssid_len, 32);
+  if (!raw_ies_contain_id(e.ies, src_len, 0) && pos + 2 + slen <= cap) {
+    dst[pos++] = 0;
+    dst[pos++] = slen;
+    if (slen) memcpy(dst + pos, e.ssid, slen);
+    pos += slen;
+  }
+
+  size_t in = 0;
+  while (in + 2 <= src_len) {
+    uint8_t elen = e.ies[in + 1];
+    if (in + 2 + elen > src_len) break;
+    if (pos + 2 + elen <= cap) {
+      memcpy(dst + pos, e.ies + in, 2 + elen);
+      pos += 2 + elen;
+    }
+    in += 2 + elen;
+  }
+  if (pos == 0) return build_ies(e.ssid, e.ssid_len, e.security, dst, cap);
+  return pos;
+}
+
 // Fills apple80211_scan_result (iOS 27.2.1 2280-byte layout: elements_length at +0x8a,
 // elements data starting at +0x8c).
-Sys fill_scan_result(const A80211Req& req, const Report& r) {
+Sys fill_scan_entry(const A80211Req& req, const ScanEntry& e) {
   if (!req.req_data || req.req_len < 0x90) return Sys::fail(d::EINVAL_);
   if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
 
@@ -382,18 +505,19 @@ Sys fill_scan_result(const A80211Req& req, const Report& r) {
   if (caller_ie_room > 0 && caller_ie_room < max_ie) max_ie = caller_ie_room;
 
   uint32_t ver = 1;
-  A80211Channel ch = make_channel(r.frequency);
+  A80211Channel ch = make_channel(e.frequency);
   uint16_t noise_known = 1;
   int16_t noise = -95;
-  int16_t rssi = static_cast<int16_t>(std::clamp(r.rssi, -100, -20));
+  int16_t rssi = static_cast<int16_t>(std::clamp(e.rssi, -100, -20));
   int16_t snr = static_cast<int16_t>(std::max(0, rssi - noise));
   uint16_t beacon_iv = 100;
-  // ESS | ShortPreamble | ShortSlot, plus Privacy (0x0010) only when protected.
-  const bool protected_net = r.security >= kSecWep;
-  uint16_t cap = protected_net ? 0x0431 : 0x0421;
+  const bool protected_net = e.security >= kSecWep;
+  uint16_t cap = e.capability ? e.capability : static_cast<uint16_t>(protected_net ? 0x0431 : 0x0421);
+  if (protected_net) cap |= 0x0010;
+  else cap &= static_cast<uint16_t>(~0x0010u);
   uint8_t rate_count = 12;
   static constexpr uint32_t kRates[12] = {1, 2, 5, 11, 6, 9, 12, 18, 24, 36, 48, 54};
-  uint8_t slen = static_cast<uint8_t>(std::min<uint32_t>(r.ssid_len, 32));
+  uint8_t slen = std::min<uint8_t>(e.ssid_len, 32);
 
   memcpy(buf.data() + 0x00, &ver, 4);
   memcpy(buf.data() + 0x04, &ch, sizeof ch);
@@ -403,18 +527,45 @@ Sys fill_scan_result(const A80211Req& req, const Report& r) {
   memcpy(buf.data() + 0x16, &rssi, 2);
   memcpy(buf.data() + 0x18, &beacon_iv, 2);
   memcpy(buf.data() + 0x1a, &cap, 2);
-  memcpy(buf.data() + 0x1c, r.bssid, 6);
+  memcpy(buf.data() + 0x1c, e.bssid, 6);
   buf[0x22] = rate_count;
   memcpy(buf.data() + 0x24, kRates, sizeof kRates);
   buf[0x60] = slen;
-  if (slen) memcpy(buf.data() + 0x61, r.ssid, slen);
-  // age_ms = 0 at 0x84, flags = 0 at 0x88
-  size_t ie_len = max_ie ? build_ies(r, buf.data() + 0x8c, max_ie) : 0;
+  if (slen) memcpy(buf.data() + 0x61, e.ssid, slen);
+  size_t ie_len = max_ie ? copy_raw_ies(e, buf.data() + 0x8c, max_ie) : 0;
   uint16_t ie_len16 = static_cast<uint16_t>(ie_len);
   memcpy(buf.data() + 0x8a, &ie_len16, 2);
 
   memcpy(gp<void>(req.req_data), buf.data(), buf.size());
   return Sys::ok();
+}
+
+Sys fill_scan_result_from_report(const A80211Req& req, const Report& r) {
+  ScanEntry e{};
+  e.rssi = r.rssi;
+  e.frequency = r.frequency;
+  e.security = r.security;
+  e.ssid_len = static_cast<uint8_t>(std::min<uint32_t>(r.ssid_len, 32));
+  if (e.ssid_len) memcpy(e.ssid, r.ssid, e.ssid_len);
+  memcpy(e.bssid, r.bssid, 6);
+  // Look up matching BSSID/SSID in live scan table to preserve real beacon IEs on CURRENT_NETWORK (103).
+  if (g_shared) {
+    shm::Hold hold(g_shared->lock);
+    if (g_shared->has_scan_table) {
+      for (uint32_t i = 0; i < g_shared->scan_count; ++i) {
+        const ScanEntry& cand = g_shared->scans[i];
+        bool bssid_match = memcmp(cand.bssid, r.bssid, 6) == 0;
+        bool ssid_match = cand.ssid_len == e.ssid_len && memcmp(cand.ssid, e.ssid, e.ssid_len) == 0;
+        if ((bssid_match || ssid_match) && cand.ie_len > 0) {
+          e.capability = cand.capability;
+          e.ie_len = cand.ie_len;
+          memcpy(e.ies, cand.ies, std::min<size_t>(cand.ie_len, sizeof e.ies));
+          break;
+        }
+      }
+    }
+  }
+  return fill_scan_entry(req, e);
 }
 
 static constexpr uint16_t kSupportedFreqs[] = {
@@ -456,26 +607,46 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       memcpy(gp<void>(arg), &req, sizeof req);
       return Sys::ok();
     case 5:   // POWERSAVE
+    case 6:   // PROTMODE
     case 18:  // INT_MIT
     case 96:  // VIRTUAL_IF_ROLE (0 = primary infrastructure interface)
+    case 516: // BLOCKED_BANDS (0 = none)
       req.req_val = 0;
       memcpy(gp<void>(arg), &req, sizeof req);
       return Sys::ok();
+    case 423: // COUNTRY_BAND_SUPPORT (2.4GHz | 5GHz)
+      req.req_val = 3;
+      memcpy(gp<void>(arg), &req, sizeof req);
+      return Sys::ok();
+    case 337: { // LQM_CONFIG (36 bytes, version=1)
+      uint32_t lqm[9] = {1};
+      if (!give_guest(req, lqm, sizeof lqm)) return Sys::fail(d::EFAULT_);
+      return Sys::ok();
+    }
     case 97: {  // VIRTUAL_IF_PARENT
       char parent[16] = "en0";
       if (!give_guest(req, parent, sizeof parent)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
-    case 7:  // TXPOWER (dBm)
+    case 7: {  // TXPOWER (dBm)
       req.req_val = 20;
       memcpy(gp<void>(arg), &req, sizeof req);
+      if (req.req_data && req.req_len >= 12) {
+        uint32_t d3[3] = {1, 0, 20};
+        if (!give_guest(req, d3, sizeof d3)) return Sys::fail(d::EFAULT_);
+      }
       return Sys::ok();
+    }
     case 8:  // RATE (Mbps)
       req.req_val = assoc ? static_cast<int32_t>(r.link_speed ? r.link_speed : 866) : 0;
       memcpy(gp<void>(arg), &req, sizeof req);
       return Sys::ok();
-    case 13: {  // STATE: 4=RUN, 0=INIT; also fill {version=1, state} when req_data is given
+    case 13: {  // STATE: 4=RUN, 2=AUTH/ASSOC pending, 0=INIT
       int32_t st = assoc ? 4 : 0;
+      if (!assoc && g_shared) {
+        shm::Hold hold(g_shared->lock);
+        if (g_shared->assoc_pending) st = 2;
+      }
       req.req_val = st;
       memcpy(gp<void>(arg), &req, sizeof req);
       if (req.req_data && req.req_len >= 8) {
@@ -490,10 +661,17 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       if (!give_guest(req, &ans, sizeof ans)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
-    case 21:  // ASSOCIATE_RESULT: 0=in progress, 1=success, 2+=failure
-      req.req_val = assoc ? 1 : 2;
+    case 21: {  // ASSOCIATE_RESULT: 0=in progress, 1=success, 2+=failure
+      int32_t res = assoc ? 1 : 2;
+      if (g_shared) {
+        shm::Hold hold(g_shared->lock);
+        if (g_shared->assoc_pending) res = 0;
+        else if (!assoc && g_shared->last_assoc_result >= 2) res = g_shared->last_assoc_result;
+      }
+      req.req_val = res;
       memcpy(gp<void>(arg), &req, sizeof req);
       return Sys::ok();
+    }
     case 28:  // LOCALE (1 = FCC/US)
       req.req_val = 1;
       memcpy(gp<void>(arg), &req, sizeof req);
@@ -529,7 +707,9 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       constexpr size_t kInfoSize = 10016;
       if (req.req_len < kInfoSize) return Sys::fail(d::EINVAL_);
       std::vector<uint8_t> buf(kInfoSize, 0);
+      uint32_t ver = 1;
       uint16_t count = static_cast<uint16_t>(kNumSupportedFreqs);
+      memcpy(buf.data() + 0, &ver, 4);
       memcpy(buf.data() + 12, &count, 2);
       for (size_t i = 0; i < kNumSupportedFreqs; ++i) {
         A80211Channel ch = make_channel(kSupportedFreqs[i]);
@@ -604,21 +784,38 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
       if (!give_guest(req, &ans, sizeof ans)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
-    case 11: {  // SCAN_RESULT: yield current network once if it matches requested channels, then EIO
-      uint32_t idx = 0;
-      bool matches = true;
-      uint32_t cur_ch = freq_to_channel(r.frequency);
+    case 11: {  // SCAN_RESULT: iterate real scan table if populated, else yield current network once
+      if (!r.powered) return Sys::fail(d::EIO_);
+      ScanEntry found{};
+      bool use_scan_table = false;
+      bool have_entry = false;
       if (g_shared) {
         shm::Hold hold(g_shared->lock);
-        matches = channel_matches_scan_locked(cur_ch);
-        idx = g_shared->scan_index++;
+        if (g_shared->has_scan_table) {
+          use_scan_table = true;
+          while (g_shared->scan_index < g_shared->scan_count) {
+            const ScanEntry& cand = g_shared->scans[g_shared->scan_index++];
+            if (channel_matches_scan_locked(freq_to_channel(cand.frequency))) {
+              found = cand;
+              have_entry = true;
+              break;
+            }
+          }
+        } else {
+          uint32_t cur_ch = freq_to_channel(r.frequency);
+          bool matches = channel_matches_scan_locked(cur_ch);
+          uint32_t idx = g_shared->scan_index++;
+          have_entry = assoc && matches && idx == 0;
+        }
       }
-      if (!assoc || !matches || idx > 0) return Sys::fail(d::EIO_);
-      return fill_scan_result(req, r);
+      if (!have_entry) return Sys::fail(d::EIO_);
+      return use_scan_table ? fill_scan_entry(req, found) : fill_scan_result_from_report(req, r);
     }
+    case 390:  // BATCH_SCAN_RESULT cursor -> EIO signals end of batch list
+      return Sys::fail(d::EIO_);
     case 103: {  // CURRENT_NETWORK
       if (!assoc) return Sys::fail(d::ENXIO_);
-      return fill_scan_result(req, r);
+      return fill_scan_result_from_report(req, r);
     }
     case 80: {  // LINK_CHANGED_EVENT_DATA
       LinkChangedData lc{};
@@ -639,6 +836,7 @@ Sys handle_set_a80211(const A80211Req& req) {
   switch (req.req_type) {
     case 10:   // SCAN_REQ
     case 86: { // SCAN_REQ_MULTIPLE
+      if (!powered()) return Sys::fail(d::ENXIO_);
       uint32_t ch_count = 0;
       uint32_t ch_list[kMaxScanChannels]{};
       // SCAN_REQ (10) carries the channel count at +0x44 and 12-byte A80211Channel entries from +0x48.
@@ -655,28 +853,117 @@ Sys handle_set_a80211(const A80211Req& req) {
         }
       }
       if (g_shared) {
+        bool wake_cmd = false;
+        bool wake_evt = false;
         {
           shm::Hold hold(g_shared->lock);
           g_shared->scan_index = 0;
           g_shared->scan_channel_count = ch_count;
           if (ch_count) memcpy(g_shared->scan_channels, ch_list, ch_count * sizeof(uint32_t));
-          push_80211_event_locked(kEvtScanDone);
+          if (g_shared->client_connected) {
+            enqueue_command_locked(kCmdScan, 0, nullptr, 0, nullptr, nullptr, 0);
+            wake_cmd = true;
+          } else {
+            push_80211_event_locked(kEvtScanDone);
+            wake_evt = true;
+          }
         }
-        shm::futex_wake_all(&g_shared->event_seq);
+        if (wake_cmd) shm::futex_wake_all(&g_shared->cmd_seq);
+        if (wake_evt) shm::futex_wake_all(&g_shared->event_seq);
       }
       return Sys::ok();
     }
     case 19: {  // POWER
+      bool want_on = req.req_val != 0;
+      if (req.req_data && req.req_len >= 12 && vm::range_in_guest(req.req_data, 12)) {
+        uint32_t radio0 = 1;
+        memcpy(&radio0, gp<uint8_t>(req.req_data) + 8, 4);
+        want_on = radio0 != 0;
+      }
       if (g_shared) {
+        bool wake_cmd = false;
         {
           shm::Hold hold(g_shared->lock);
+          g_shared->guest_disassociated = false;
+          g_shared->disassoc_ssid_len = 0;
+          bool was_assoc = g_shared->report.powered && g_shared->report.associated;
+          g_shared->report.powered = want_on ? 1u : 0u;
+          if (!want_on) {
+            g_shared->report.associated = 0u;
+            g_shared->assoc_pending = false;
+          }
           push_80211_event_locked(kEvtPowerChanged);
+          if (!want_on && was_assoc) {
+            LinkChangedData lc{};
+            lc.down = 1;
+            lc.rssi = -95;
+            lc.noise = static_cast<uint16_t>(static_cast<int16_t>(-95));
+            push_80211_event_locked(kEvtLinkChanged, &lc, sizeof lc);
+            if (g_shared->effective_ipv4_addr == 0) push_dl_event_locked(kKevDlLinkOff);
+          }
+          if (g_shared->client_connected) {
+            enqueue_command_locked(kCmdSetPower, want_on ? 1u : 0u, nullptr, 0, nullptr, nullptr, 0);
+            wake_cmd = true;
+          }
         }
+        if (wake_cmd) shm::futex_wake_all(&g_shared->cmd_seq);
         shm::futex_wake_all(&g_shared->event_seq);
       }
       return Sys::ok();
     }
-    case 20: {  // ASSOCIATE: report current host state
+    case 20: {  // ASSOCIATE (iOS 27.2.1 apple80211_assoc_data, 0x290 = 656 bytes)
+      uint8_t ssid[32] = {};
+      uint32_t ssid_len = 0;
+      uint8_t bssid[6] = {};
+      uint8_t psk[128] = {};
+      uint16_t psk_len = 0;
+      uint32_t auth_upper = 0;
+
+      if (req.req_data && req.req_len >= 96 && vm::range_in_guest(req.req_data, req.req_len)) {
+        const auto* p = gp<uint8_t>(req.req_data);
+        uint32_t ver = 0, slen = 0;
+        memcpy(&ver, p + 0x00, 4);
+        memcpy(&auth_upper, p + 0x0c, 4);
+        memcpy(&slen, p + 0x10, 4);
+        if (ver == 1 && slen > 0 && slen <= 32 && 0x14 + slen <= req.req_len) {
+          memcpy(ssid, p + 0x14, slen);
+          while (slen > 0 && ssid[slen - 1] == 0) --slen;
+          ssid_len = slen;
+          if (0x34 + 6 <= req.req_len) memcpy(bssid, p + 0x34, 6);
+          if (req.req_len >= 0xcc) {
+            uint32_t kver = 0, klen = 0;
+            memcpy(&kver, p + 0x3c, 4);
+            memcpy(&klen, p + 0x40, 4);
+            if (kver == 1 && klen > 0 && klen <= 128 && 0x4c + klen <= req.req_len) {
+              memcpy(psk, p + 0x4c, klen);
+              while (klen > 0 && psk[klen - 1] == 0) --klen;
+              psk_len = static_cast<uint16_t>(klen);
+            }
+          }
+        }
+      }
+
+      if (g_shared) {
+        bool use_bridge = false;
+        {
+          shm::Hold hold(g_shared->lock);
+          g_shared->guest_disassociated = false;
+          g_shared->disassoc_ssid_len = 0;
+          if (g_shared->client_connected && ssid_len > 0) {
+            use_bridge = true;
+            g_shared->assoc_pending = true;
+            g_shared->last_assoc_result = 0;
+            g_shared->pending_assoc_seq =
+                enqueue_command_locked(kCmdAssociate, auth_upper, ssid, ssid_len, bssid, psk, psk_len);
+          }
+        }
+        if (use_bridge) {
+          shm::futex_wake_all(&g_shared->cmd_seq);
+          return Sys::ok();
+        }
+      }
+
+      // Standalone / already-associated fallback when no host client command is needed.
       Report r{};
       current(&r);
       if (g_shared && r.powered && r.associated) {
@@ -691,19 +978,56 @@ Sys handle_set_a80211(const A80211Req& req) {
           shm::Hold hold(g_shared->lock);
           g_shared->effective_ipv4_addr = eff_addr;
           g_shared->effective_ipv4_mask = eff_mask;
+          g_shared->assoc_pending = false;
+          g_shared->last_assoc_result = 1;
           push_assoc_done_locked(1);
           push_80211_event_locked(kEvtLinkChanged, &lc, sizeof lc);
           push_dl_event_locked(kKevDlLinkOn);
           if (eff_addr) push_inet_event_locked(kKevInetNewAddr, eff_addr, eff_mask);
+          if (r.has_ipv6_ll) push_inet6_ll_event_locked(kKevInet6NewLlAddr, r.ipv6_ll);
         }
         shm::futex_wake_all(&g_shared->event_seq);
       }
       return Sys::ok();
     }
-    case 22:  // DISASSOCIATE
+    case 22: {  // DISASSOCIATE
+      if (g_shared) {
+        bool wake_cmd = false;
+        bool wake_evt = false;
+        {
+          shm::Hold hold(g_shared->lock);
+          bool was_assoc = !g_shared->guest_disassociated &&
+                           g_shared->report.powered && g_shared->report.associated;
+          g_shared->guest_disassociated = true;
+          g_shared->assoc_pending = false;
+          g_shared->disassoc_ssid_len = std::min<uint32_t>(g_shared->report.ssid_len, 32);
+          if (g_shared->disassoc_ssid_len)
+            memcpy(g_shared->disassoc_ssid, g_shared->report.ssid, g_shared->disassoc_ssid_len);
+          if (was_assoc) {
+            LinkChangedData lc{};
+            lc.down = 1;
+            lc.rssi = -95;
+            lc.noise = static_cast<uint16_t>(static_cast<int16_t>(-95));
+            push_80211_event_locked(kEvtBssidChanged);
+            push_80211_event_locked(kEvtLinkChanged, &lc, sizeof lc);
+            if (g_shared->effective_ipv4_addr == 0) push_dl_event_locked(kKevDlLinkOff);
+            wake_evt = true;
+          }
+          if (g_shared->client_connected) {
+            enqueue_command_locked(kCmdDisassociate, 0, nullptr, 0, nullptr, nullptr, 0);
+            wake_cmd = true;
+          }
+        }
+        if (wake_cmd) shm::futex_wake_all(&g_shared->cmd_seq);
+        if (wake_evt) shm::futex_wake_all(&g_shared->event_seq);
+      }
+      return Sys::ok();
+    }
     case 5:   // POWERSAVE
+    case 6:   // PROTMODE
     case 28:  // LOCALE
     case 50:  // COUNTRY_CODE
+    case 51:  // COUNTRY_CODE short
       return Sys::ok();
     default:
       ILOG(kMissing, "SIOCSA80211 type=%d val=%d len=%u", req.req_type, req.req_val, req.req_len);
@@ -725,6 +1049,38 @@ bool enabled() {
   return g_shared && g_shared->enabled;
 }
 
+void set_client_connected(bool connected) {
+  if (!g_shared) return;
+  shm::Hold hold(g_shared->lock);
+  g_shared->client_connected = connected;
+  if (!connected) g_shared->assoc_pending = false;
+}
+
+std::atomic<uint32_t>* cmd_generation() {
+  return g_shared ? &g_shared->cmd_seq : nullptr;
+}
+
+void wake_cmd_watchers() {
+  if (g_shared) shm::futex_wake_all(&g_shared->cmd_seq);
+}
+
+bool next_command(uint32_t after_seq, Command* out, uint32_t* new_cursor) {
+  if (!g_shared) return false;
+  shm::Hold hold(g_shared->lock);
+  uint32_t head = g_shared->cmd_seq.load(std::memory_order_acquire);
+  if (head == after_seq) return false;
+  uint32_t next = after_seq + 1;
+  if (head - after_seq > kCmdRingSize) next = head - kCmdRingSize + 1;
+  const Command& slot = g_shared->cmds[next % kCmdRingSize];
+  if (slot.seq != next || slot.op == kCmdNone) {
+    *new_cursor = head;
+    return false;
+  }
+  *out = slot;
+  *new_cursor = next;
+  return true;
+}
+
 bool wait_for_report() {
   using Clock = std::chrono::steady_clock;
   const auto deadline = Clock::now() + std::chrono::seconds(2);
@@ -736,44 +1092,96 @@ bool wait_for_report() {
   return true;
 }
 
+void report_scans(uint32_t scan_seq, const ScanEntry* entries, size_t count) {
+  if (!g_shared) return;
+  const size_t n = std::min<size_t>(count, kMaxScanResults);
+  {
+    shm::Hold hold(g_shared->lock);
+    g_shared->scan_table_seq = scan_seq;
+    g_shared->scan_count = static_cast<uint32_t>(n);
+    g_shared->scan_index = 0;
+    g_shared->has_scan_table = true;
+    for (size_t i = 0; i < n; ++i) g_shared->scans[i] = entries[i];
+    push_80211_event_locked(kEvtScanDone);
+  }
+  shm::futex_wake_all(&g_shared->event_seq);
+}
+
 void report(const Report& r) {
   uint32_t eff_addr = 0, eff_mask = 0;
   trap::net_en0_ipv4(&eff_addr, &eff_mask);
+  if (!eff_addr && r.powered && r.associated && r.ipv4_addr) {
+    eff_addr = r.ipv4_addr;
+    eff_mask = r.ipv4_mask ? r.ipv4_mask : htonl(0xffffff00u);
+  }
   bool first = false;
   bool notify_events = false;
   {
     shm::Hold hold(g_shared->lock);
     first = !g_shared->has_report;
-    Report prev = g_shared->report;
+    Report prev = effective_report_locked();
     uint32_t prev_eff_addr = g_shared->effective_ipv4_addr;
     uint32_t prev_eff_mask = g_shared->effective_ipv4_mask;
+
+    // Clear guest_disassociated once the host confirms disconnection or switches to another SSID.
+    if (g_shared->guest_disassociated) {
+      uint32_t slen = std::min<uint32_t>(r.ssid_len, 32);
+      if (!r.powered || !r.associated ||
+          slen != g_shared->disassoc_ssid_len ||
+          memcmp(r.ssid, g_shared->disassoc_ssid, slen) != 0) {
+        g_shared->guest_disassociated = false;
+        g_shared->disassoc_ssid_len = 0;
+      }
+    }
+
     g_shared->report = r;
     g_shared->effective_ipv4_addr = eff_addr;
     g_shared->effective_ipv4_mask = eff_mask;
     g_shared->has_report = true;
+    Report now_eff = effective_report_locked();
+
+    // Complete any pending guest ASSOCIATE command once the host reports its outcome.
+    bool completed_assoc_fail = false;
+    if (g_shared->assoc_pending) {
+      if (r.assoc_seq != 0 && r.assoc_seq >= g_shared->pending_assoc_seq && r.assoc_result != 0) {
+        g_shared->assoc_pending = false;
+        g_shared->last_assoc_result = r.assoc_result;
+        if (r.assoc_result >= 2 && !now_eff.associated) {
+          push_assoc_done_locked(r.assoc_result);
+          completed_assoc_fail = true;
+          notify_events = true;
+        }
+      } else if (now_eff.powered && now_eff.associated) {
+        g_shared->assoc_pending = false;
+        g_shared->last_assoc_result = 1;
+      }
+    } else if (now_eff.powered && now_eff.associated) {
+      g_shared->last_assoc_result = 1;
+    }
+
     g_shared->generation.fetch_add(1, std::memory_order_release);
 
     if (!first) {
       bool prev_assoc = prev.powered && prev.associated;
-      bool now_assoc = r.powered && r.associated;
-      if (prev.powered != r.powered) {
+      bool now_assoc = now_eff.powered && now_eff.associated;
+      if (prev.powered != now_eff.powered) {
         push_80211_event_locked(kEvtPowerChanged);
         notify_events = true;
       }
       bool link_changed = (prev_assoc != now_assoc) ||
-                          (prev.ssid_len != r.ssid_len) ||
-                          (memcmp(prev.ssid, r.ssid, std::min<uint32_t>(r.ssid_len, 32)) != 0) ||
-                          (memcmp(prev.bssid, r.bssid, 6) != 0) ||
-                          (prev.security != r.security);
+                          (prev.ssid_len != now_eff.ssid_len) ||
+                          (memcmp(prev.ssid, now_eff.ssid, std::min<uint32_t>(now_eff.ssid_len, 32)) != 0) ||
+                          (memcmp(prev.bssid, now_eff.bssid, 6) != 0) ||
+                          (prev.security != now_eff.security);
       if (link_changed) {
         LinkChangedData lc{};
         lc.down = now_assoc ? 0 : 1;
-        lc.rssi = std::clamp(r.rssi, -100, -20);
+        lc.rssi = std::clamp(now_eff.rssi, -100, -20);
         lc.noise = static_cast<uint16_t>(static_cast<int16_t>(-95));
         lc.snr = static_cast<uint16_t>(std::max(0, lc.rssi + 95));
         push_80211_event_locked(kEvtSsidChanged);
         push_80211_event_locked(kEvtBssidChanged);
-        if (now_assoc) push_assoc_done_locked(1);
+        if (now_assoc && !completed_assoc_fail) push_assoc_done_locked(1);
         push_80211_event_locked(kEvtLinkChanged, &lc, sizeof lc);
         notify_events = true;
       }
@@ -788,6 +1196,13 @@ void report(const Report& r) {
         if (eff_addr) push_inet_event_locked(kKevInetNewAddr, eff_addr, eff_mask);
         notify_events = true;
       }
+      const bool prev_v6 = prev_assoc && prev.has_ipv6_ll != 0;
+      const bool now_v6 = now_assoc && now_eff.has_ipv6_ll != 0;
+      if (prev_v6 != now_v6 || (now_v6 && memcmp(prev.ipv6_ll, now_eff.ipv6_ll, 16) != 0)) {
+        if (prev_v6) push_inet6_ll_event_locked(kKevInet6AddrDeleted, prev.ipv6_ll);
+        if (now_v6) push_inet6_ll_event_locked(kKevInet6NewLlAddr, now_eff.ipv6_ll);
+        notify_events = true;
+      }
     }
   }
   shm::futex_wake_all(&g_shared->generation);
@@ -795,10 +1210,10 @@ void report(const Report& r) {
 
   if (first || notify_events) {
     // This log is shared in bug reports. Keep network names and addresses out of it.
-    logf("ikernel: wifi: %s, %s, sec=%u, rssi=%d dBm, freq=%u MHz, %u Mbps, en0 IPv4=%s",
+    logf("ikernel: wifi: %s, %s, sec=%u, rssi=%d dBm, freq=%u MHz, %u Mbps, en0 IPv4=%s, IPv6LL=%s",
          r.powered ? "on" : "off", r.associated ? "associated" : "idle",
          static_cast<unsigned>(r.security), r.rssi, r.frequency, r.link_speed,
-         eff_addr ? "present" : "absent");
+         eff_addr ? "present" : "absent", r.has_ipv6_ll ? "present" : "absent");
   }
 }
 
@@ -806,7 +1221,7 @@ void current(Report* out) {
   if (g_shared) {
     shm::Hold hold(g_shared->lock);
     if (g_shared->has_report) {
-      *out = g_shared->report;
+      *out = effective_report_locked();
       return;
     }
   }
@@ -823,6 +1238,25 @@ bool associated() {
   Report r{};
   current(&r);
   return r.powered != 0 && r.associated != 0;
+}
+
+bool host_lan_info(uint32_t* ipv4_addr, uint32_t* ipv4_mask, uint32_t* ipv4_gw,
+                   uint32_t* host_ifindex, bool* has_ipv6_ll, uint8_t ipv6_ll_out[16]) {
+  if (!g_shared) return false;
+  shm::Hold hold(g_shared->lock);
+  if (!g_shared->enabled || !g_shared->has_report) return false;
+  Report r = effective_report_locked();
+  if (!r.powered || !r.associated) return false;
+  if (ipv4_addr) *ipv4_addr = r.ipv4_addr;
+  if (ipv4_mask) *ipv4_mask = r.ipv4_mask ? r.ipv4_mask : htonl(0xffffff00u);
+  if (ipv4_gw) *ipv4_gw = r.ipv4_gw;
+  if (host_ifindex) *host_ifindex = r.host_ifindex;
+  if (has_ipv6_ll) *has_ipv6_ll = r.has_ipv6_ll != 0;
+  if (ipv6_ll_out) {
+    if (r.has_ipv6_ll) memcpy(ipv6_ll_out, r.ipv6_ll, 16);
+    else memset(ipv6_ll_out, 0, 16);
+  }
+  return true;
 }
 
 int open_kev_socket() {

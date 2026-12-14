@@ -85,6 +85,7 @@ bool is_writable_fd(int) { return false; }
 }  // namespace torch
 namespace wifi {
 bool enabled() { return false; }
+bool host_lan_info(uint32_t*, uint32_t*, uint32_t*, uint32_t*, bool*, uint8_t[16]) { return false; }
 int open_kev_socket() { return -1; }
 void on_fd_closed(int) {}
 }  // namespace wifi

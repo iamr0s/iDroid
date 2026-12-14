@@ -22,6 +22,7 @@ public interface IWifiManager extends IInterface {
     int addOrUpdateNetwork(WifiConfiguration config, String packageName) throws RemoteException;
     boolean enableNetwork(int netId, boolean disableOthers, String packageName) throws RemoteException;
     void allowAutojoin(int netId, boolean allowAutojoin) throws RemoteException;
+    boolean disconnect(String packageName) throws RemoteException;
     boolean removeNetwork(int netId, String packageName) throws RemoteException;
 
     abstract class Stub extends Binder implements IWifiManager {
