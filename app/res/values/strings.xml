@@ -283,4 +283,16 @@
     <string name="running_channel">System running</string>
     <string name="running_title">iOS is running</string>
     <string name="running_text">Kept running in the background, so its notifications and timers go on.</string>
+    <string name="settings_privilege">Privileged bridge (Shizuku / Root)</string>
+    <string name="settings_privilege_help">Optional opt-in backend for unthrottled Wi-Fi scanning, silent CarPlay hotspot switching, Bluetooth radio control, and USB device passthrough. Standard Android APIs remain active when turned off.</string>
+    <string name="settings_priv_mode_off">Off (standard Android SDK)</string>
+    <string name="settings_priv_mode_auto">Auto (Shizuku or Direct Root)</string>
+    <string name="settings_priv_mode_shizuku">Shizuku only</string>
+    <string name="settings_priv_mode_root">Direct Root only</string>
+    <string name="settings_priv_status_off">Off · Standard Android SDK</string>
+    <string name="settings_priv_status_root">Active (Direct Root) · BT %1$s</string>
+    <string name="settings_priv_status_shizuku_root">Active (Shizuku Root) · BT %1$s</string>
+    <string name="settings_priv_status_shizuku_adb">Active (Shizuku ADB) · BT %1$s</string>
+    <string name="settings_priv_status_waiting">%1$s · Tap to connect or change mode</string>
+    <string name="settings_priv_mac_unknown">unverified</string>
 </resources>

@@ -83,9 +83,15 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private final HostPrivilege.Listener privilegeListener = (tier, btMac) ->
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && page == Page.MAIN) render();
+            });
+
     @Override protected void onStart() {
         super.onStart();
         diagnostics.resume();
+        HostPrivilege.addListener(privilegeListener);
         if (Device.current(this) == Device.MAC) {
             if (displayManager == null) displayManager = getSystemService(DisplayManager.class);
             if (displayManager != null) {
@@ -104,6 +110,7 @@ public final class SettingsActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        HostPrivilege.removeListener(privilegeListener);
         diagnostics.pause();
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
         if (crashes != null) crashes.dismiss();
@@ -352,6 +359,8 @@ public final class SettingsActivity extends Activity {
                     prefs.getBoolean(CameraLink.ENABLED, true),
                     (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
+            ui.row(guest, getString(R.string.settings_privilege), privilegeStatusText(),
+                    R.string.settings_privilege_help, v -> choosePrivilegeMode());
         }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
@@ -366,6 +375,52 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    private String privilegeModeLabel(HostPrivilege.Mode mode) {
+        switch (mode) {
+            case OFF: return getString(R.string.settings_priv_mode_off);
+            case SHIZUKU: return getString(R.string.settings_priv_mode_shizuku);
+            case ROOT: return getString(R.string.settings_priv_mode_root);
+            default: return getString(R.string.settings_priv_mode_auto);
+        }
+    }
+
+    private String privilegeStatusText() {
+        HostPrivilege.Mode mode = HostPrivilege.getMode(this);
+        if (mode == HostPrivilege.Mode.OFF) return getString(R.string.settings_priv_status_off);
+        String mac = HostPrivilege.getCachedBluetoothMac();
+        String macText = HostPrivilege.isValidHardwareMac(mac) ? mac : getString(R.string.settings_priv_mac_unknown);
+        switch (HostPrivilege.activeTier()) {
+            case DIRECT_ROOT:
+                return getString(R.string.settings_priv_status_root, macText);
+            case SHIZUKU_ROOT:
+                return getString(R.string.settings_priv_status_shizuku_root, macText);
+            case SHIZUKU_ADB:
+                return getString(R.string.settings_priv_status_shizuku_adb, macText);
+            default:
+                return getString(R.string.settings_priv_status_waiting, privilegeModeLabel(mode));
+        }
+    }
+
+    private void choosePrivilegeMode() {
+        HostPrivilege.Mode[] modes = {
+                HostPrivilege.Mode.OFF,
+                HostPrivilege.Mode.AUTO,
+                HostPrivilege.Mode.SHIZUKU,
+                HostPrivilege.Mode.ROOT
+        };
+        String[] labels = new String[modes.length];
+        HostPrivilege.Mode cur = HostPrivilege.getMode(this);
+        int selected = 1;
+        for (int i = 0; i < modes.length; i++) {
+            labels[i] = privilegeModeLabel(modes[i]);
+            if (modes[i] == cur) selected = i;
+        }
+        ui.choose(getString(R.string.settings_privilege), labels, selected, which -> {
+            HostPrivilege.setMode(this, modes[which], true);
+            render();
+        });
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {

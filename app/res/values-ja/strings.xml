@@ -283,4 +283,16 @@
     <string name="running_channel">システム実行中</string>
     <string name="running_title">iOS を実行中</string>
     <string name="running_text">通知やタイマーが動作し続けるよう、バックグラウンドで実行を維持しています。</string>
+    <string name="settings_privilege">特権ブリッジ（Shizuku / Root）</string>
+    <string name="settings_privilege_help">スロットリングなしの Wi-Fi スキャン、CarPlay ホットスポットへのサイレント接続、Bluetooth 制御、USB パススルー用のオプション機能です。オフ時は標準の Android SDK を使用します。</string>
+    <string name="settings_priv_mode_off">オフ（標準 Android SDK）</string>
+    <string name="settings_priv_mode_auto">自動（Shizuku または直接 Root）</string>
+    <string name="settings_priv_mode_shizuku">Shizuku のみ</string>
+    <string name="settings_priv_mode_root">直接 Root のみ</string>
+    <string name="settings_priv_status_off">オフ · 標準 Android SDK</string>
+    <string name="settings_priv_status_root">有効（直接 Root）· BT %1$s</string>
+    <string name="settings_priv_status_shizuku_root">有効（Shizuku Root）· BT %1$s</string>
+    <string name="settings_priv_status_shizuku_adb">有効（Shizuku ADB）· BT %1$s</string>
+    <string name="settings_priv_status_waiting">%1$s · タップして接続またはモード変更</string>
+    <string name="settings_priv_mac_unknown">未確認</string>
 </resources>

@@ -280,4 +280,16 @@
     <string name="running_channel">系统运行中</string>
     <string name="running_title">iOS 正在运行</string>
     <string name="running_text">在后台保持运行，以便通知和计时器继续工作。</string>
+    <string name="settings_privilege">特权桥接底座（Shizuku / Root）</string>
+    <string name="settings_privilege_help">可选的增强后端，用于免限频 Wi-Fi 扫描、车机热点无弹窗静默切换、蓝牙控制面增强与 USB 设备直通。关闭时始终回退到标准 Android SDK。</string>
+    <string name="settings_priv_mode_off">关闭（标准 Android SDK）</string>
+    <string name="settings_priv_mode_auto">自动（优先已授权 Shizuku 或直连 Root）</string>
+    <string name="settings_priv_mode_shizuku">仅 Shizuku</string>
+    <string name="settings_priv_mode_root">仅直连 Root</string>
+    <string name="settings_priv_status_off">已关闭 · 标准 Android SDK</string>
+    <string name="settings_priv_status_root">已就绪（直连 Root）· 蓝牙 %1$s</string>
+    <string name="settings_priv_status_shizuku_root">已就绪（Shizuku Root）· 蓝牙 %1$s</string>
+    <string name="settings_priv_status_shizuku_adb">已就绪（Shizuku ADB）· 蓝牙 %1$s</string>
+    <string name="settings_priv_status_waiting">%1$s · 点击连接或切换模式</string>
+    <string name="settings_priv_mac_unknown">未读取</string>
 </resources>

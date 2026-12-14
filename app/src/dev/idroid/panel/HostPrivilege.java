@@ -1,0 +1,1533 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import android.annotation.SuppressLint;
+import android.app.ContentProviderHolder;
+import android.app.IActivityManager;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothProfile;
+import android.bluetooth.IBluetoothManager;
+import android.content.AttributionSource;
+import android.content.ComponentName;
+import android.content.ContentProviderNative;
+import android.content.Context;
+import android.content.IContentProvider;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.content.SharedPreferences;
+import android.content.pm.IPackageManager;
+import android.content.pm.PackageManager;
+import android.net.wifi.IActionListener;
+import android.net.wifi.IWifiManager;
+import android.net.wifi.WifiConfiguration;
+import android.net.wifi.WifiInfo;
+import android.os.Binder;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.IBinder;
+import android.os.IInterface;
+import android.os.Parcel;
+import android.os.Process;
+import android.os.RemoteException;
+import android.util.Log;
+
+import org.lsposed.hiddenapibypass.HiddenApiBypass;
+
+import java.io.File;
+import java.io.FileDescriptor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import rikka.shizuku.Shizuku;
+import rikka.shizuku.ShizukuBinderWrapper;
+import rikka.shizuku.SystemServiceHelper;
+
+/**
+ * Three-tier optional privilege backend:
+ * <ul>
+ *   <li>{@link Tier#DIRECT_ROOT}: Direct {@code su -> app_process} {@link PrivilegeRootServer}
+ *       ({@code uid=0}, zero external app dependency).</li>
+ *   <li>{@link Tier#SHIZUKU_ROOT} / {@link Tier#SHIZUKU_ADB}: In-process {@link ShizukuBinderWrapper}
+ *       ({@code <0.5ms} IPC) plus {@code Shizuku.bindUserService} for {@code uid=0} kernel tasks.</li>
+ *   <li>{@link Tier#NONE}: Standard unprivileged Android SDK fallback.</li>
+ * </ul>
+ */
+@SuppressLint({"PrivateApi", "NewApi", "SoonBlockedPrivateApi", "BlockedPrivateApi", "DiscouragedPrivateApi"})
+final class HostPrivilege {
+    private static final String TAG = "iDroid";
+    static final String PREFS_NAME = "privilege";
+    static final String KEY_MODE = "mode";
+    private static final String KEY_BT_MAC_CACHED = "bt_mac_cached";
+    private static final String KEY_BT_MAC_OVERRIDE = "bt_mac_override";
+    private static final String EXTRA_ATTRIBUTION_SOURCE = "EXTRA_PARAM_KEY_ATTRIBUTION_SOURCE";
+    static final int REQUEST_CODE_SHIZUKU = 0x5348;
+
+    enum Mode {
+        OFF("off"),
+        AUTO("auto"),
+        SHIZUKU("shizuku"),
+        ROOT("root");
+
+        final String key;
+
+        Mode(String key) {
+            this.key = key;
+        }
+
+        static Mode fromKey(String k) {
+            if (k == null) return AUTO;
+            for (Mode m : values()) {
+                if (m.key.equals(k)) return m;
+            }
+            return AUTO;
+        }
+    }
+
+    enum Tier {
+        NONE,
+        SHIZUKU_ADB,
+        SHIZUKU_ROOT,
+        DIRECT_ROOT
+    }
+
+    interface Listener {
+        void onPrivilegeChanged(Tier tier, String resolvedBtMac);
+    }
+
+    interface ConnectCallback {
+        void onAccepted();
+        void onFailure(int reason);
+    }
+
+    interface RootBinderCallback {
+        void onReady(IBinder rootServerBinder);
+        void onError(String reason);
+    }
+
+    private static final AtomicBoolean hiddenApiUnlocked = new AtomicBoolean(false);
+    private static final AtomicBoolean initialized = new AtomicBoolean(false);
+    private static final AtomicBoolean syncingPrivilege = new AtomicBoolean(false);
+    private static final AtomicBoolean rootStarting = new AtomicBoolean(false);
+    private static final AtomicBoolean shizukuUserSvcBinding = new AtomicBoolean(false);
+    private static final AtomicBoolean liveMacVerified = new AtomicBoolean(false);
+    private static final ConcurrentHashMap<String, Method> methodCache = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, List<String>> cachedPackagesByUid = new ConcurrentHashMap<>();
+    private static final CopyOnWriteArraySet<Listener> listeners = new CopyOnWriteArraySet<>();
+    private static final CopyOnWriteArraySet<RootBinderCallback> pendingRootCallbacks = new CopyOnWriteArraySet<>();
+    private static volatile Binder attrToken;
+
+    private static volatile Context appContext;
+    private static volatile Mode currentMode = Mode.AUTO;
+    private static volatile String expectedToken = "";
+    private static volatile IBinder directRootBinder;
+    private static volatile java.lang.Process directRootProcess;
+    private static volatile IBinder shizukuRootUserBinder;
+    private static volatile String cachedBtMac = "";
+
+    private static final Shizuku.OnBinderReceivedListener BINDER_RECEIVED = () -> {
+        if (isShizukuGranted()) {
+            onPrivilegeReady();
+        } else {
+            notifyListeners();
+        }
+    };
+
+    private static final Shizuku.OnBinderDeadListener BINDER_DEAD = () -> {
+        shizukuRootUserBinder = null;
+        cachedPackagesByUid.clear();
+        notifyListeners();
+    };
+
+    private static final Shizuku.OnRequestPermissionResultListener PERM_RESULT = (requestCode, grantResult) -> {
+        if (grantResult == PackageManager.PERMISSION_GRANTED) {
+            onPrivilegeReady();
+        } else {
+            notifyListeners();
+        }
+    };
+
+    private HostPrivilege() { }
+
+    static void unlockHiddenApis() {
+        if (Build.VERSION.SDK_INT >= 28 && hiddenApiUnlocked.compareAndSet(false, true)) {
+            try {
+                HiddenApiBypass.addHiddenApiExemptions("");
+            } catch (Throwable t) {
+                Log.w(TAG, "HiddenApiBypass failed", t);
+            }
+        }
+    }
+
+    static void init(Context context) {
+        if (context != null) {
+            appContext = context.getApplicationContext();
+        }
+        unlockHiddenApis();
+        loadPrefs(appContext);
+        if (initialized.compareAndSet(false, true)) {
+            try {
+                Shizuku.addBinderReceivedListenerSticky(BINDER_RECEIVED);
+                Shizuku.addBinderDeadListener(BINDER_DEAD);
+                Shizuku.addRequestPermissionResultListener(PERM_RESULT);
+            } catch (Throwable t) {
+                Log.w(TAG, "shizuku listener registration failed", t);
+            }
+        }
+        activateConfiguredBackend(false);
+    }
+
+    private static void loadPrefs(Context ctx) {
+        if (ctx == null) return;
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            currentMode = Mode.fromKey(sp.getString(KEY_MODE, Mode.AUTO.key));
+            String ov = sp.getString(KEY_BT_MAC_OVERRIDE, "");
+            if (isValidHardwareMac(ov)) {
+                cachedBtMac = ov.trim().toUpperCase(Locale.US);
+                return;
+            }
+            String cached = sp.getString(KEY_BT_MAC_CACHED, "");
+            if (isValidHardwareMac(cached)) {
+                cachedBtMac = cached.trim().toUpperCase(Locale.US);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static Mode getMode(Context ctx) {
+        if (ctx != null && appContext == null) {
+            appContext = ctx.getApplicationContext();
+            loadPrefs(appContext);
+        }
+        return currentMode;
+    }
+
+    static void setMode(Context ctx, Mode mode, boolean interactivePrompt) {
+        if (mode == null) mode = Mode.AUTO;
+        currentMode = mode;
+        if (ctx != null) {
+            appContext = ctx.getApplicationContext();
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_MODE, mode.key)
+                    .apply();
+        }
+        if (mode == Mode.OFF || mode == Mode.SHIZUKU) {
+            stopDirectRootDaemon();
+        }
+        cachedPackagesByUid.clear();
+        activateConfiguredBackend(interactivePrompt);
+        notifyListeners();
+    }
+
+    static void activateConfiguredBackend(boolean interactivePrompt) {
+        Mode m = currentMode;
+        if (m == Mode.OFF) return;
+        if (m == Mode.ROOT) {
+            ensureDirectRootAsync(null);
+            return;
+        }
+        if (m == Mode.SHIZUKU) {
+            if (isShizukuGranted()) {
+                onPrivilegeReady();
+            } else if (interactivePrompt) {
+                requestShizukuOrOpenManager(appContext);
+            }
+            return;
+        }
+        // Mode.AUTO: attach immediately if Shizuku or Direct Root is already live;
+        // if interactivePrompt is requested and Shizuku isn't running, try su if present.
+        if (isDirectRootAlive() || isShizukuGranted()) {
+            onPrivilegeReady();
+        } else if (interactivePrompt) {
+            if (isShizukuRunning()) {
+                requestShizukuOrOpenManager(appContext);
+            } else if (hasSuBinary()) {
+                ensureDirectRootAsync(null);
+            }
+        }
+    }
+
+    static boolean hasSuBinary() {
+        String[] paths = {"/system/bin/su", "/system/xbin/su", "/sbin/su", "/debug_ramdisk/su"};
+        for (String p : paths) {
+            try {
+                if (new File(p).exists()) return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    static void addListener(Listener l) {
+        if (l != null) listeners.add(l);
+    }
+
+    static void removeListener(Listener l) {
+        if (l != null) listeners.remove(l);
+    }
+
+    static boolean isDirectRootAlive() {
+        IBinder b = directRootBinder;
+        return b != null && b.isBinderAlive() && b.pingBinder();
+    }
+
+    static boolean isShizukuRunning() {
+        try {
+            return Shizuku.pingBinder() && Shizuku.getVersion() >= 11;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean isShizukuGranted() {
+        if (!isShizukuRunning()) return false;
+        try {
+            return Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static int shizukuUid() {
+        try {
+            return Shizuku.getUid();
+        } catch (Throwable ignored) {
+            return 2000;
+        }
+    }
+
+    static Tier activeTier() {
+        Mode m = currentMode;
+        if (m == Mode.OFF) return Tier.NONE;
+        if (m == Mode.ROOT) {
+            return isDirectRootAlive() ? Tier.DIRECT_ROOT : Tier.NONE;
+        }
+        if (m == Mode.SHIZUKU) {
+            if (!isShizukuGranted()) return Tier.NONE;
+            return shizukuUid() == 0 ? Tier.SHIZUKU_ROOT : Tier.SHIZUKU_ADB;
+        }
+        // Mode.AUTO: prefer active Direct Root first, then Shizuku.
+        if (isDirectRootAlive()) return Tier.DIRECT_ROOT;
+        if (isShizukuGranted()) {
+            return shizukuUid() == 0 ? Tier.SHIZUKU_ROOT : Tier.SHIZUKU_ADB;
+        }
+        return Tier.NONE;
+    }
+
+    static boolean isAvailable() {
+        return activeTier() != Tier.NONE;
+    }
+
+    static boolean hasRootCapability() {
+        Tier t = activeTier();
+        if (t == Tier.DIRECT_ROOT || t == Tier.SHIZUKU_ROOT) return true;
+        return currentMode != Mode.OFF && currentMode != Mode.SHIZUKU && hasSuBinary();
+    }
+
+    static int effectiveUid() {
+        Tier t = activeTier();
+        switch (t) {
+            case DIRECT_ROOT:
+            case SHIZUKU_ROOT:
+                return 0;
+            case SHIZUKU_ADB:
+                return shizukuUid();
+            default:
+                return Process.myUid();
+        }
+    }
+
+    static int currentUserId() {
+        return Process.myUid() / 100000;
+    }
+
+    static boolean verifyRootHandshakeToken(String candidate) {
+        String exp = expectedToken;
+        return exp != null && !exp.isEmpty() && exp.equals(candidate);
+    }
+
+    static void onDirectRootBinderReceived(IBinder server) {
+        if (server == null) return;
+        directRootBinder = server;
+        rootStarting.set(false);
+        try {
+            server.linkToDeath(() -> {
+                if (directRootBinder == server) {
+                    directRootBinder = null;
+                    cachedPackagesByUid.clear();
+                    notifyListeners();
+                }
+            }, 0);
+        } catch (RemoteException ignored) {
+        }
+        for (RootBinderCallback cb : pendingRootCallbacks) {
+            pendingRootCallbacks.remove(cb);
+            try {
+                cb.onReady(server);
+            } catch (Throwable ignored) {
+            }
+        }
+        onPrivilegeReady();
+    }
+
+    static void ensureDirectRootAsync(RootBinderCallback callback) {
+        if (isDirectRootAlive()) {
+            if (callback != null) callback.onReady(directRootBinder);
+            return;
+        }
+        Context ctx = appContext;
+        if (ctx == null) {
+            if (callback != null) callback.onError("no_context");
+            return;
+        }
+        if (callback != null) pendingRootCallbacks.add(callback);
+        if (!rootStarting.compareAndSet(false, true)) return;
+
+        new Thread(() -> {
+            try {
+                String token = UUID.randomUUID().toString();
+                expectedToken = token;
+                String apkPath = ctx.getApplicationInfo().sourceDir;
+                int userId = currentUserId();
+                String cmd = "CLASSPATH='" + apkPath.replace("'", "'\\''") + "' "
+                        + "/system/bin/app_process /system/bin --nice-name=idroid-priv "
+                        + PrivilegeRootServer.class.getName() + " "
+                        + PrivilegeBinderProvider.AUTHORITY + " " + userId + " " + token;
+                java.lang.Process p = new ProcessBuilder("su", "-c", cmd)
+                        .redirectErrorStream(true)
+                        .start();
+                directRootProcess = p;
+                int exit = p.waitFor();
+                if (!isDirectRootAlive()) {
+                    failPendingRootCallbacks("su_exited_" + exit);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Direct Root launch failed", t);
+                failPendingRootCallbacks(t.getMessage() != null ? t.getMessage() : "su_failed");
+            } finally {
+                rootStarting.set(false);
+            }
+        }, "idroid-direct-root").start();
+    }
+
+    private static void failPendingRootCallbacks(String err) {
+        for (RootBinderCallback cb : pendingRootCallbacks) {
+            pendingRootCallbacks.remove(cb);
+            try {
+                cb.onError(err);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void stopDirectRootDaemon() {
+        IBinder b = directRootBinder;
+        directRootBinder = null;
+        if (b != null) {
+            Parcel data = Parcel.obtain();
+            Parcel reply = Parcel.obtain();
+            try {
+                b.transact(PrivilegeRootServer.CODE_DESTROY, data, reply, 0);
+            } catch (Throwable ignored) {
+            } finally {
+                reply.recycle();
+                data.recycle();
+            }
+        }
+        java.lang.Process p = directRootProcess;
+        directRootProcess = null;
+        if (p != null && p.isAlive()) {
+            p.destroy();
+        }
+    }
+
+    /**
+     * Asynchronously obtains a UID-0 {@link PrivilegeRootServer} {@link IBinder} via Direct Root
+     * or Shizuku ROOT UserService (zero blocking loops, event-driven callback).
+     */
+    static void obtainRootServerBinder(RootBinderCallback callback) {
+        if (callback == null) return;
+        if (isDirectRootAlive()) {
+            callback.onReady(directRootBinder);
+            return;
+        }
+        IBinder shizukuUser = shizukuRootUserBinder;
+        if (shizukuUser != null && shizukuUser.isBinderAlive() && shizukuUser.pingBinder()) {
+            callback.onReady(shizukuUser);
+            return;
+        }
+        Tier t = activeTier();
+        if (t == Tier.SHIZUKU_ROOT && appContext != null) {
+            pendingRootCallbacks.add(callback);
+            if (!shizukuUserSvcBinding.compareAndSet(false, true)) return;
+            try {
+                int ver = 1;
+                try {
+                    ver = appContext.getPackageManager()
+                            .getPackageInfo(appContext.getPackageName(), 0).versionCode;
+                } catch (Throwable ignored) {
+                }
+                Shizuku.UserServiceArgs args = new Shizuku.UserServiceArgs(
+                        new ComponentName(appContext.getPackageName(), PrivilegeRootServer.class.getName()))
+                        .daemon(false)
+                        .processNameSuffix("priv")
+                        .version(ver);
+                Shizuku.bindUserService(args, new ServiceConnection() {
+                    @Override
+                    public void onServiceConnected(ComponentName name, IBinder service) {
+                        shizukuUserSvcBinding.set(false);
+                        if (service != null && service.isBinderAlive()) {
+                            shizukuRootUserBinder = service;
+                            for (RootBinderCallback cb : pendingRootCallbacks) {
+                                pendingRootCallbacks.remove(cb);
+                                try { cb.onReady(service); } catch (Throwable ignored) { }
+                            }
+                        } else {
+                            failPendingRootCallbacks("empty_shizuku_user_binder");
+                        }
+                    }
+
+                    @Override
+                    public void onServiceDisconnected(ComponentName name) {
+                        shizukuRootUserBinder = null;
+                    }
+                });
+                return;
+            } catch (Throwable err) {
+                shizukuUserSvcBinding.set(false);
+                Log.w(TAG, "Shizuku bindUserService failed, trying Direct Root if allowed", err);
+            }
+        }
+        if (currentMode == Mode.ROOT || (currentMode == Mode.AUTO && hasSuBinary())) {
+            ensureDirectRootAsync(callback);
+            return;
+        }
+        callback.onError("root_unavailable");
+    }
+
+    static boolean requestShizukuOrOpenManager(Context context) {
+        if (isShizukuRunning() && !isShizukuGranted()) {
+            try {
+                Shizuku.requestPermission(REQUEST_CODE_SHIZUKU);
+                return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (context != null) {
+            try {
+                Intent launch = context.getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    context.startActivity(launch);
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static void onPrivilegeReady() {
+        if (!syncingPrivilege.compareAndSet(false, true)) return;
+        new Thread(() -> {
+            try {
+                ensurePowerSaveWhitelist();
+                resolveBluetoothMac(appContext);
+                notifyListeners();
+            } finally {
+                syncingPrivilege.set(false);
+            }
+        }, "priv-sync").start();
+    }
+
+    private static void notifyListeners() {
+        Tier t = activeTier();
+        String mac = cachedBtMac;
+        for (Listener l : listeners) {
+            try {
+                l.onPrivilegeChanged(t, mac);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * Extends {@link Binder} so Android 13-17 AIDL Stub.Proxy calls to {@code Parcel.obtain(asBinder())}
+     * pass a genuine native Binder object while routing transactions through either Direct Root
+     * {@link PrivilegeRootServer} or {@link ShizukuBinderWrapper}.
+     */
+    private static final class NativeSafePrivilegeBinder extends Binder {
+        private final IBinder raw;
+        private final IBinder rootServer;
+        private final ShizukuBinderWrapper shizukuDelegate;
+
+        NativeSafePrivilegeBinder(IBinder raw, IBinder rootServer) {
+            super();
+            this.raw = raw;
+            this.rootServer = rootServer;
+            this.shizukuDelegate = rootServer == null ? new ShizukuBinderWrapper(raw) : null;
+        }
+
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if (rootServer != null) {
+                Parcel forward = Parcel.obtain();
+                try {
+                    forward.writeInterfaceToken(PrivilegeRootServer.DESCRIPTOR);
+                    forward.writeStrongBinder(raw);
+                    forward.writeInt(code);
+                    forward.writeInt(flags);
+                    if (data != null && data.dataSize() > 0) {
+                        forward.appendFrom(data, 0, data.dataSize());
+                    }
+                    return rootServer.transact(PrivilegeRootServer.CODE_TRANSACT_REMOTE, forward, reply, 0);
+                } finally {
+                    forward.recycle();
+                }
+            }
+            return shizukuDelegate.transact(code, data, reply, flags);
+        }
+
+        @Override
+        public String getInterfaceDescriptor() {
+            try {
+                return raw.getInterfaceDescriptor();
+            } catch (RemoteException e) {
+                return "";
+            }
+        }
+
+        @Override
+        public boolean pingBinder() {
+            return rootServer != null ? (rootServer.pingBinder() && raw.pingBinder()) : shizukuDelegate.pingBinder();
+        }
+
+        @Override
+        public boolean isBinderAlive() {
+            return rootServer != null ? (rootServer.isBinderAlive() && raw.isBinderAlive()) : shizukuDelegate.isBinderAlive();
+        }
+
+        @Override
+        public IInterface queryLocalInterface(String descriptor) {
+            return null;
+        }
+
+        @Override
+        public void dump(FileDescriptor fd, String[] args) {
+            try {
+                raw.dump(fd, args);
+            } catch (RemoteException ignored) {
+            }
+        }
+
+        @Override
+        public void dumpAsync(FileDescriptor fd, String[] args) {
+            try {
+                raw.dumpAsync(fd, args);
+            } catch (RemoteException ignored) {
+            }
+        }
+    }
+
+    static IBinder wrapBinder(IBinder raw) {
+        if (raw == null || raw instanceof NativeSafePrivilegeBinder) return raw;
+        Tier t = activeTier();
+        if (t == Tier.DIRECT_ROOT) {
+            IBinder rb = directRootBinder;
+            return rb != null ? new NativeSafePrivilegeBinder(raw, rb) : null;
+        }
+        if (t == Tier.SHIZUKU_ROOT || t == Tier.SHIZUKU_ADB) {
+            return new NativeSafePrivilegeBinder(raw, null);
+        }
+        return null;
+    }
+
+    static IBinder wrapService(String name) {
+        if (!isAvailable()) return null;
+        unlockHiddenApis();
+        try {
+            IBinder raw = SystemServiceHelper.getSystemService(name);
+            if (raw == null) raw = android.os.ServiceManager.getService(name);
+            return wrapBinder(raw);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static boolean isValidHardwareMac(String candidate) {
+        if (candidate == null) return false;
+        String s = candidate.trim().toUpperCase(Locale.US);
+        if (s.length() != 17) return false;
+        for (int i = 0; i < 17; i++) {
+            char c = s.charAt(i);
+            if ((i % 3) == 2) {
+                if (c != ':') return false;
+            } else {
+                boolean hex = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F');
+                if (!hex) return false;
+            }
+        }
+        return !"00:00:00:00:00:00".equals(s)
+                && !"02:00:00:00:00:00".equals(s)
+                && !"02:00:00:00:00:01".equals(s)
+                && !"02:00:00:00:00:02".equals(s);
+    }
+
+    static String getCachedBluetoothMac() {
+        return cachedBtMac;
+    }
+
+    static String resolveBluetoothMac(Context ctx) {
+        Context c = ctx != null ? ctx.getApplicationContext() : appContext;
+        if (c != null && appContext == null) appContext = c;
+        loadPrefs(c);
+        if (liveMacVerified.get() && isValidHardwareMac(cachedBtMac)) {
+            return cachedBtMac;
+        }
+        if (isAvailable()) {
+            String live = readBluetoothMacFromBinder();
+            if (isValidHardwareMac(live)) {
+                String norm = live.trim().toUpperCase(Locale.US);
+                boolean changed = !norm.equals(cachedBtMac);
+                cachedBtMac = norm;
+                liveMacVerified.set(true);
+                if (c != null) {
+                    try {
+                        c.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                .edit()
+                                .putString(KEY_BT_MAC_CACHED, norm)
+                                .apply();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (changed) notifyListeners();
+                return norm;
+            }
+        }
+        return cachedBtMac;
+    }
+
+    static List<String> candidateCallingPackages(int callerUid, IBinder pkgMgrBinder) {
+        List<String> cached = cachedPackagesByUid.get(callerUid);
+        if (cached != null && !cached.isEmpty()) return cached;
+        LinkedHashSet<String> set = new LinkedHashSet<>();
+        boolean resolvedFromPm = false;
+        if (pkgMgrBinder != null) {
+            try {
+                IPackageManager pm = IPackageManager.Stub.asInterface(pkgMgrBinder);
+                if (pm != null) {
+                    String[] pkgs = pm.getPackagesForUid(callerUid);
+                    if (pkgs != null) {
+                        for (String p : pkgs) {
+                            if (p != null && !p.trim().isEmpty()) {
+                                set.add(p.trim());
+                                resolvedFromPm = true;
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        set.add("com.android.shell");
+        if (callerUid == 0) {
+            set.add("root");
+            set.add("android");
+        }
+        List<String> out = new ArrayList<>(set);
+        if (resolvedFromPm) {
+            cachedPackagesByUid.put(callerUid, out);
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Field> getInstanceFieldsSafe(Class<?> cls) {
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                List<Field> fields = (List<Field>) (List<?>) HiddenApiBypass.getInstanceFields(cls);
+                if (fields != null && !fields.isEmpty()) return fields;
+            } catch (Throwable ignored) {
+            }
+        }
+        List<Field> fallback = new ArrayList<>();
+        for (Field f : cls.getDeclaredFields()) fallback.add(f);
+        return fallback;
+    }
+
+    private static Binder attrToken() {
+        Binder b = attrToken;
+        if (b == null) {
+            b = new Binder();
+            attrToken = b;
+        }
+        return b;
+    }
+
+    private static void setTokenOnAttributionState(Object state) {
+        if (state == null) return;
+        for (Field tf : getInstanceFieldsSafe(state.getClass())) {
+            if ("token".equals(tf.getName()) && IBinder.class.isAssignableFrom(tf.getType())) {
+                try {
+                    tf.setAccessible(true);
+                    tf.set(state, attrToken());
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    @SuppressLint("NewApi")
+    private static AttributionSource attachNativeBinderToken(AttributionSource src) {
+        if (src == null) return null;
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                Object out = HiddenApiBypass.invoke(AttributionSource.class, src, "withToken", attrToken());
+                if (out instanceof AttributionSource) return (AttributionSource) out;
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Class<?> paramType : new Class<?>[]{IBinder.class, Binder.class}) {
+            Method wt = findMethod(AttributionSource.class, "withToken", paramType);
+            if (wt != null) {
+                try {
+                    Object out = wt.invoke(src, attrToken());
+                    if (out instanceof AttributionSource) return (AttributionSource) out;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        for (Field f : getInstanceFieldsSafe(AttributionSource.class)) {
+            if ("mAttributionSourceState".equals(f.getName())
+                    || f.getType().getName().endsWith("AttributionSourceState")) {
+                try {
+                    f.setAccessible(true);
+                    setTokenOnAttributionState(f.get(src));
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return src;
+    }
+
+    private static void preattachNativeTokenToBuilder(AttributionSource.Builder builder) {
+        if (builder == null) return;
+        for (Field f : getInstanceFieldsSafe(builder.getClass())) {
+            try {
+                f.setAccessible(true);
+                Object state = f.get(builder);
+                if (state != null && state.getClass().getName().endsWith("AttributionSourceState")) {
+                    setTokenOnAttributionState(state);
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    @SuppressLint("NewApi")
+    static List<AttributionSource> buildAttributionSources(int callerUid, IBinder pkgMgrBinder) {
+        List<AttributionSource> list = new ArrayList<>();
+        if (Build.VERSION.SDK_INT < 31) return list;
+        int effUid = callerUid >= 0 ? callerUid : Process.myUid();
+        for (String pkg : candidateCallingPackages(effUid, pkgMgrBinder)) {
+            try {
+                AttributionSource.Builder b = new AttributionSource.Builder(effUid);
+                if (pkg != null && !pkg.isEmpty()) b.setPackageName(pkg);
+                if (Build.VERSION.SDK_INT >= 34) {
+                    b.setPid(-1 /* Process.INVALID_PID */);
+                }
+                preattachNativeTokenToBuilder(b);
+                list.add(attachNativeBinderToken(b.build()));
+            } catch (Throwable ignored) {
+            }
+        }
+        return list;
+    }
+
+    static Method findMethod(Class<?> cls, String name, Class<?>... params) {
+        StringBuilder sb = new StringBuilder(cls.getName()).append('#').append(name).append('(');
+        for (int i = 0; i < params.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(params[i].getName());
+        }
+        String key = sb.append(')').toString();
+        Method cached = methodCache.get(key);
+        if (cached != null) return cached;
+        try {
+            Method m = cls.getMethod(name, params);
+            m.setAccessible(true);
+            methodCache.put(key, m);
+            return m;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method m = cls.getDeclaredMethod(name, params);
+            m.setAccessible(true);
+            methodCache.put(key, m);
+            return m;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String readBluetoothMacFromSettingsProvider(int callerUid, int userId, IBinder pkgBinder) {
+        IBinder amBinder = wrapService("activity");
+        if (amBinder == null) return null;
+        IActivityManager am = null;
+        Binder token = new Binder();
+        try {
+            am = IActivityManager.Stub.asInterface(amBinder);
+            if (am != null) {
+                ContentProviderHolder holder = null;
+                try {
+                    holder = am.getContentProviderExternal("settings", userId, token, "*settings*");
+                } catch (Throwable t) {
+                    Method m3 = findMethod(am.getClass(), "getContentProviderExternal",
+                            String.class, int.class, IBinder.class);
+                    if (m3 != null) holder = (ContentProviderHolder) m3.invoke(am, "settings", userId, token);
+                }
+                if (holder != null) {
+                    IBinder rawProv = null;
+                    try {
+                        if (holder.provider != null) rawProv = holder.provider.asBinder();
+                    } catch (Throwable t) {
+                        Field f = holder.getClass().getField("provider");
+                        Object pObj = f.get(holder);
+                        if (pObj instanceof IInterface) rawProv = ((IInterface) pObj).asBinder();
+                    }
+                    if (rawProv != null) {
+                        IContentProvider prov = ContentProviderNative.asInterface(wrapBinder(rawProv));
+                        if (prov != null) {
+                            Bundle extras = new Bundle();
+                            if (Build.VERSION.SDK_INT >= 31) {
+                                for (AttributionSource attr : buildAttributionSources(callerUid, pkgBinder)) {
+                                    try {
+                                        Bundle rep = prov.call(attr, "settings", "GET_secure", "bluetooth_address", extras);
+                                        String v = rep != null ? rep.getString("value") : null;
+                                        if (isValidHardwareMac(v)) return v.trim().toUpperCase(Locale.US);
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
+                            for (String pkg : candidateCallingPackages(callerUid, pkgBinder)) {
+                                try {
+                                    Bundle rep = (Build.VERSION.SDK_INT >= 29)
+                                            ? prov.call(pkg, "settings", "GET_secure", "bluetooth_address", extras)
+                                            : prov.call(pkg, "GET_secure", "bluetooth_address", extras);
+                                    String v = rep != null ? rep.getString("value") : null;
+                                    if (isValidHardwareMac(v)) return v.trim().toUpperCase(Locale.US);
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (am != null) {
+                try { am.removeContentProviderExternal("*settings*", token); } catch (Throwable ignored) { }
+            }
+        }
+        return null;
+    }
+
+    private static String readBluetoothMacFromBtManager(int callerUid, IBinder pkgBinder) {
+        IBinder btBinder = wrapService("bluetooth_manager");
+        if (btBinder == null) return null;
+        try {
+            IBluetoothManager btSvc = IBluetoothManager.Stub.asInterface(btBinder);
+            if (btSvc != null) {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    for (AttributionSource attr : buildAttributionSources(callerUid, pkgBinder)) {
+                        try {
+                            String addr = btSvc.getAddress(attr);
+                            if (isValidHardwareMac(addr)) return addr.trim().toUpperCase(Locale.US);
+                        } catch (Throwable t1) {
+                            Method m = findMethod(btSvc.getClass(), "getAddress", AttributionSource.class);
+                            if (m != null) {
+                                Object r = m.invoke(btSvc, attr);
+                                if (r instanceof String && isValidHardwareMac((String) r)) {
+                                    return ((String) r).trim().toUpperCase(Locale.US);
+                                }
+                            }
+                        }
+                    }
+                }
+                try {
+                    String addr = btSvc.getAddress();
+                    if (isValidHardwareMac(addr)) return addr.trim().toUpperCase(Locale.US);
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static String readBluetoothMacFromBinder() {
+        int callerUid = effectiveUid();
+        int userId = currentUserId();
+        IBinder pkgBinder = wrapService("package");
+        if (callerUid != 0 && callerUid != 1000) {
+            String fromSettings = readBluetoothMacFromSettingsProvider(callerUid, userId, pkgBinder);
+            if (isValidHardwareMac(fromSettings)) return fromSettings;
+            return readBluetoothMacFromBtManager(callerUid, pkgBinder);
+        }
+        String fromBt = readBluetoothMacFromBtManager(callerUid, pkgBinder);
+        if (isValidHardwareMac(fromBt)) return fromBt;
+        return readBluetoothMacFromSettingsProvider(callerUid, userId, pkgBinder);
+    }
+
+    private static void ensurePowerSaveWhitelist() {
+        if (!isAvailable() || appContext == null) return;
+        try {
+            IBinder raw = wrapService("deviceidle");
+            if (raw == null) return;
+            android.os.IDeviceIdleController svc = android.os.IDeviceIdleController.Stub.asInterface(raw);
+            if (svc != null) svc.addPowerSaveWhitelistApp(appContext.getPackageName());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ---- Privileged Wi-Fi Control Plane (100% Event-Driven, Zero Latch Polling) ----
+
+    static boolean setWifiEnabled(boolean enable) {
+        IBinder wb = wrapService(Context.WIFI_SERVICE);
+        if (wb == null) return false;
+        try {
+            IWifiManager svc = IWifiManager.Stub.asInterface(wb);
+            if (svc == null) return false;
+            IBinder pb = wrapService("package");
+            for (String pkg : candidateCallingPackages(effectiveUid(), pb)) {
+                try {
+                    if (svc.setWifiEnabled(pkg, enable)) return true;
+                } catch (Throwable t) {
+                    Method m = findMethod(svc.getClass(), "setWifiEnabled", String.class, boolean.class);
+                    if (m != null && Boolean.TRUE.equals(m.invoke(svc, pkg, enable))) return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static boolean startWifiScan() {
+        IBinder wb = wrapService(Context.WIFI_SERVICE);
+        if (wb == null) return false;
+        try {
+            IWifiManager svc = IWifiManager.Stub.asInterface(wb);
+            if (svc == null) return false;
+            IBinder pb = wrapService("package");
+            for (String pkg : candidateCallingPackages(effectiveUid(), pb)) {
+                try {
+                    boolean ok = (Build.VERSION.SDK_INT >= 30)
+                            ? svc.startScan(pkg, null)
+                            : svc.startScan(pkg);
+                    if (ok) return true;
+                } catch (Throwable t) {
+                    try {
+                        if (svc.startScan(pkg)) return true;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static WifiInfo getPrivilegedConnectionInfo() {
+        IBinder wb = wrapService(Context.WIFI_SERVICE);
+        if (wb == null) return null;
+        try {
+            IWifiManager svc = IWifiManager.Stub.asInterface(wb);
+            if (svc == null) return null;
+            IBinder pb = wrapService("package");
+            for (String pkg : candidateCallingPackages(effectiveUid(), pb)) {
+                try {
+                    WifiInfo info = (Build.VERSION.SDK_INT >= 30)
+                            ? svc.getConnectionInfo(pkg, null)
+                            : svc.getConnectionInfo(pkg);
+                    if (info != null) return info;
+                } catch (Throwable t) {
+                    try {
+                        WifiInfo info = svc.getConnectionInfo(pkg);
+                        if (info != null) return info;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    static void disableWifiAutojoin(int netId) {
+        if (netId < 0 || Build.VERSION.SDK_INT < 30) return;
+        IBinder wb = wrapService(Context.WIFI_SERVICE);
+        if (wb == null) return;
+        try {
+            IWifiManager svc = IWifiManager.Stub.asInterface(wb);
+            if (svc == null) return;
+            try {
+                svc.allowAutojoin(netId, false);
+            } catch (Throwable t) {
+                Method m = findMethod(svc.getClass(), "allowAutojoin", int.class, boolean.class);
+                if (m != null) m.invoke(svc, netId, false);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static WifiConfiguration buildWifiConfiguration(String ssid, String psk, boolean pureSae, boolean hidden) {
+        WifiConfiguration cfg = new WifiConfiguration();
+        cfg.SSID = "\"" + ssid + "\"";
+        cfg.hiddenSSID = hidden;
+        try {
+            cfg.getClass().getField("allowAutojoin").setBoolean(cfg, false);
+        } catch (Throwable ignored) {
+        }
+        if (psk == null || psk.isEmpty()) {
+            boolean applied = false;
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    cfg.setSecurityParams(WifiConfiguration.SECURITY_TYPE_OPEN);
+                    applied = true;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!applied) cfg.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE);
+        } else if (pureSae) {
+            cfg.preSharedKey = "\"" + psk + "\"";
+            boolean applied = false;
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    cfg.setSecurityParams(WifiConfiguration.SECURITY_TYPE_SAE);
+                    applied = true;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!applied) {
+                cfg.allowedKeyManagement.set(8 /* KeyMgmt.SAE */);
+                try { cfg.getClass().getField("requirePMF").setBoolean(cfg, true); } catch (Throwable ignored) { }
+            }
+        } else {
+            cfg.preSharedKey = "\"" + psk + "\"";
+            boolean applied = false;
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    cfg.setSecurityParams(WifiConfiguration.SECURITY_TYPE_PSK);
+                    applied = true;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!applied) cfg.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK);
+        }
+        return cfg;
+    }
+
+    /**
+     * Event-driven primary {@code wlan0} association via {@code IWifiManager.connect} +
+     * {@link IActionListener} without blocking threads and without invoking
+     * {@code setAvoidUnvalidated} or {@code setAcceptUnvalidated}.
+     */
+    static boolean connectWifiPrimaryAsync(String ssid, String psk, boolean pureSae, boolean hidden,
+                                           ConnectCallback callback) {
+        IBinder wb = wrapService(Context.WIFI_SERVICE);
+        if (wb == null || ssid == null || ssid.isEmpty()) return false;
+        try {
+            IWifiManager svc = IWifiManager.Stub.asInterface(wb);
+            if (svc == null) return false;
+            int callerUid = effectiveUid();
+            IBinder pb = wrapService("package");
+            List<String> pkgs = candidateCallingPackages(callerUid, pb);
+            List<AttributionSource> attrs = buildAttributionSources(callerUid, pb);
+            WifiConfiguration cfg = buildWifiConfiguration(ssid, psk, pureSae, hidden);
+
+            for (String pkg : pkgs) {
+                IActionListener listener = new IActionListener.Stub() {
+                    @Override
+                    public void onSuccess() {
+                        if (callback != null) callback.onAccepted();
+                    }
+
+                    @Override
+                    public void onFailure(int reason) {
+                        if (callback != null) callback.onFailure(reason);
+                    }
+                };
+                Bundle extras = new Bundle();
+                if (Build.VERSION.SDK_INT >= 31 && !attrs.isEmpty()) {
+                    AttributionSource matched = attrs.get(0);
+                    for (AttributionSource a : attrs) {
+                        if (pkg.equals(a.getPackageName())) {
+                            matched = a;
+                            break;
+                        }
+                    }
+                    extras.putParcelable(EXTRA_ATTRIBUTION_SOURCE, matched);
+                }
+                if (dispatchWifiConnect(svc, cfg, listener, pkg, extras)) {
+                    return true;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "connectWifiPrimaryAsync failed for " + ssid, t);
+        }
+        return false;
+    }
+
+    private static boolean dispatchWifiConnect(IWifiManager svc, WifiConfiguration cfg,
+                                               IActionListener listener, String pkg, Bundle extras) {
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                svc.connect(cfg, -1, listener, pkg, extras);
+                return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                svc.connect(cfg, -1, listener);
+                return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Method m : svc.getClass().getMethods()) {
+            if (!"connect".equals(m.getName())) continue;
+            Class<?>[] pt = m.getParameterTypes();
+            if (pt.length == 0 || pt[0] != WifiConfiguration.class) continue;
+            Object[] args = new Object[pt.length];
+            Binder token = new Binder();
+            for (int i = 0; i < pt.length; i++) {
+                if (pt[i] == WifiConfiguration.class) args[i] = cfg;
+                else if (pt[i] == int.class) args[i] = (i == 1) ? -1 : 0;
+                else if (pt[i] == IActionListener.class) args[i] = listener;
+                else if (pt[i] == String.class) args[i] = pkg;
+                else if (pt[i] == Bundle.class) args[i] = extras;
+                else if (pt[i] == IBinder.class) args[i] = token;
+                else args[i] = null;
+            }
+            try {
+                m.invoke(svc, args);
+                return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    // ---- Full Privileged Bluetooth Control Plane ----
+
+    private static Object obtainPrivilegedBluetoothService(BluetoothAdapter adapter) {
+        if (!isAvailable()) return null;
+        try {
+            Object rawSvc = null;
+            if (adapter != null) {
+                for (String fieldName : new String[]{"mService", "sService"}) {
+                    try {
+                        Field f = BluetoothAdapter.class.getDeclaredField(fieldName);
+                        f.setAccessible(true);
+                        rawSvc = f.get(adapter);
+                        if (rawSvc != null) break;
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (!(rawSvc instanceof IInterface)) {
+                    Method gm = findMethod(BluetoothAdapter.class, "getBluetoothService");
+                    if (gm != null) rawSvc = gm.invoke(adapter);
+                }
+            }
+            if (!(rawSvc instanceof IInterface)) {
+                IBinder b = wrapService("bluetooth");
+                if (b != null) return android.bluetooth.IBluetooth.Stub.asInterface(b);
+                return null;
+            }
+            IBinder rawBinder = ((IInterface) rawSvc).asBinder();
+            IBinder wrapped = wrapBinder(rawBinder);
+            if (wrapped == null) return null;
+            for (Class<?> iface : rawSvc.getClass().getInterfaces()) {
+                if (IInterface.class.isAssignableFrom(iface) && iface != IInterface.class) {
+                    for (Class<?> inner : iface.getDeclaredClasses()) {
+                        if ("Stub".equals(inner.getSimpleName())) {
+                            Method asIface = findMethod(inner, "asInterface", IBinder.class);
+                            if (asIface != null) return asIface.invoke(null, wrapped);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    static boolean setBluetoothEnabled(boolean enable) {
+        IBinder btBinder = wrapService("bluetooth_manager");
+        if (btBinder == null) return false;
+        try {
+            IBluetoothManager mgr = IBluetoothManager.Stub.asInterface(btBinder);
+            if (mgr == null) return false;
+            int uid = effectiveUid();
+            IBinder pb = wrapService("package");
+            if (Build.VERSION.SDK_INT >= 31) {
+                for (AttributionSource attr : buildAttributionSources(uid, pb)) {
+                    try {
+                        boolean ok = enable ? mgr.enable(attr) : mgr.disable(attr, true);
+                        if (ok) return true;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            for (String pkg : candidateCallingPackages(uid, pb)) {
+                try {
+                    boolean ok = enable ? mgr.enable(pkg) : mgr.disable(pkg, true);
+                    if (ok) return true;
+                } catch (Throwable ignored) {
+                }
+            }
+            return enable ? mgr.enable() : mgr.disable();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Sets Bluetooth discoverability (e.g. SCAN_MODE_CONNECTABLE_DISCOVERABLE) with zero system popup. */
+    static boolean setBluetoothScanMode(BluetoothAdapter adapter, int scanMode, int durationSeconds) {
+        Object svc = obtainPrivilegedBluetoothService(adapter);
+        if (svc == null) return false;
+        int uid = effectiveUid();
+        IBinder pb = wrapService("package");
+        List<AttributionSource> attrs = buildAttributionSources(uid, pb);
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                for (AttributionSource attr : attrs) {
+                    Method m3 = findMethod(svc.getClass(), "setScanMode", int.class, int.class, AttributionSource.class);
+                    if (m3 != null) {
+                        Object r = m3.invoke(svc, scanMode, durationSeconds, attr);
+                        if (isSuccessReturn(r)) return true;
+                    }
+                    Method m2 = findMethod(svc.getClass(), "setScanMode", int.class, AttributionSource.class);
+                    if (m2 != null) {
+                        Object r = m2.invoke(svc, scanMode, attr);
+                        if (isSuccessReturn(r)) return true;
+                    }
+                }
+            }
+            Method mLegacy2 = findMethod(svc.getClass(), "setScanMode", int.class, int.class);
+            if (mLegacy2 != null && isSuccessReturn(mLegacy2.invoke(svc, scanMode, durationSeconds))) return true;
+            Method mLegacy1 = findMethod(svc.getClass(), "setScanMode", int.class);
+            if (mLegacy1 != null && isSuccessReturn(mLegacy1.invoke(svc, scanMode))) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static boolean startBluetoothDiscovery(BluetoothAdapter adapter) {
+        return invokeBtAdapterOp(adapter, "startDiscovery");
+    }
+
+    static boolean cancelBluetoothDiscovery(BluetoothAdapter adapter) {
+        return invokeBtAdapterOp(adapter, "cancelDiscovery");
+    }
+
+    private static boolean invokeBtAdapterOp(BluetoothAdapter adapter, String methodName) {
+        Object svc = obtainPrivilegedBluetoothService(adapter);
+        if (svc == null) return false;
+        int uid = effectiveUid();
+        IBinder pb = wrapService("package");
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                for (AttributionSource attr : buildAttributionSources(uid, pb)) {
+                    Method m2 = findMethod(svc.getClass(), methodName, AttributionSource.class);
+                    if (m2 != null && isSuccessReturn(m2.invoke(svc, attr))) return true;
+                    for (String pkg : candidateCallingPackages(uid, pb)) {
+                        Method mPkg = findMethod(svc.getClass(), methodName, String.class, String.class);
+                        if (mPkg != null && isSuccessReturn(mPkg.invoke(svc, pkg, null))) return true;
+                    }
+                }
+            }
+            for (String pkg : candidateCallingPackages(uid, pb)) {
+                Method m1 = findMethod(svc.getClass(), methodName, String.class);
+                if (m1 != null && isSuccessReturn(m1.invoke(svc, pkg))) return true;
+            }
+            Method m0 = findMethod(svc.getClass(), methodName);
+            if (m0 != null && isSuccessReturn(m0.invoke(svc))) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static boolean fetchBluetoothUuidsWithSdp(BluetoothAdapter adapter, BluetoothDevice dev) {
+        Object svc = obtainPrivilegedBluetoothService(adapter);
+        if (svc == null || dev == null) return false;
+        int uid = effectiveUid();
+        IBinder pb = wrapService("package");
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                for (AttributionSource attr : buildAttributionSources(uid, pb)) {
+                    Method m3 = findMethod(svc.getClass(), "fetchRemoteUuidsWithAttribution",
+                            BluetoothDevice.class, int.class, AttributionSource.class);
+                    if (m3 != null && isSuccessReturn(m3.invoke(svc, dev, 0, attr))) return true;
+                    Method m2 = findMethod(svc.getClass(), "fetchRemoteUuids",
+                            BluetoothDevice.class, AttributionSource.class);
+                    if (m2 != null && isSuccessReturn(m2.invoke(svc, dev, attr))) return true;
+                }
+            }
+            Method m1 = findMethod(svc.getClass(), "fetchRemoteUuids", BluetoothDevice.class);
+            if (m1 != null && isSuccessReturn(m1.invoke(svc, dev))) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static boolean createBluetoothBond(BluetoothAdapter adapter, BluetoothDevice dev, int transport) {
+        Object svc = obtainPrivilegedBluetoothService(adapter);
+        if (svc == null || dev == null) return false;
+        int uid = effectiveUid();
+        IBinder pb = wrapService("package");
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                for (AttributionSource attr : buildAttributionSources(uid, pb)) {
+                    for (Method m : svc.getClass().getMethods()) {
+                        if (!"createBond".equals(m.getName())) continue;
+                        Class<?>[] pt = m.getParameterTypes();
+                        if (pt.length == 4 && pt[0] == BluetoothDevice.class && pt[1] == int.class
+                                && pt[3] == AttributionSource.class) {
+                            if (isSuccessReturn(m.invoke(svc, dev, transport, null, attr))) return true;
+                        } else if (pt.length == 3 && pt[0] == BluetoothDevice.class && pt[1] == int.class
+                                && pt[2] == AttributionSource.class) {
+                            if (isSuccessReturn(m.invoke(svc, dev, transport, attr))) return true;
+                        }
+                    }
+                }
+            }
+            Method m2 = findMethod(svc.getClass(), "createBond", BluetoothDevice.class, int.class);
+            if (m2 != null && isSuccessReturn(m2.invoke(svc, dev, transport))) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static boolean removeBluetoothBond(BluetoothAdapter adapter, BluetoothDevice dev) {
+        return invokeBtDeviceOp(adapter, dev, "removeBond");
+    }
+
+    static boolean setBluetoothPairingConfirmation(BluetoothAdapter adapter, BluetoothDevice dev, boolean confirm) {
+        Object svc = obtainPrivilegedBluetoothService(adapter);
+        if (svc == null || dev == null) return false;
+        int uid = effectiveUid();
+        IBinder pb = wrapService("package");
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                for (AttributionSource attr : buildAttributionSources(uid, pb)) {
+                    Method m = findMethod(svc.getClass(), "setPairingConfirmation",
+                            BluetoothDevice.class, boolean.class, AttributionSource.class);
+                    if (m != null && isSuccessReturn(m.invoke(svc, dev, confirm, attr))) return true;
+                }
+            }
+            Method m = findMethod(svc.getClass(), "setPairingConfirmation", BluetoothDevice.class, boolean.class);
+            if (m != null && isSuccessReturn(m.invoke(svc, dev, confirm))) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static boolean invokeBtDeviceOp(BluetoothAdapter adapter, BluetoothDevice dev, String methodName) {
+        Object svc = obtainPrivilegedBluetoothService(adapter);
+        if (svc == null || dev == null) return false;
+        int uid = effectiveUid();
+        IBinder pb = wrapService("package");
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                for (AttributionSource attr : buildAttributionSources(uid, pb)) {
+                    Method m = findMethod(svc.getClass(), methodName, BluetoothDevice.class, AttributionSource.class);
+                    if (m != null && isSuccessReturn(m.invoke(svc, dev, attr))) return true;
+                }
+            }
+            Method m = findMethod(svc.getClass(), methodName, BluetoothDevice.class);
+            if (m != null && isSuccessReturn(m.invoke(svc, dev))) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static boolean setBluetoothProfileConnection(BluetoothProfile proxy, BluetoothDevice dev, boolean connect) {
+        if (proxy == null || dev == null || !isAvailable()) return false;
+        try {
+            Object rawSvc = null;
+            for (String fieldName : new String[]{"mService", "sService"}) {
+                try {
+                    Field f = proxy.getClass().getDeclaredField(fieldName);
+                    f.setAccessible(true);
+                    rawSvc = f.get(proxy);
+                    if (rawSvc != null) break;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!(rawSvc instanceof IInterface)) {
+                Method gm = findMethod(proxy.getClass(), "getService");
+                if (gm != null) rawSvc = gm.invoke(proxy);
+            }
+            if (!(rawSvc instanceof IInterface)) return false;
+            IBinder wrapped = wrapBinder(((IInterface) rawSvc).asBinder());
+            if (wrapped == null) return false;
+
+            Class<?> stubCls = null;
+            for (Class<?> iface : rawSvc.getClass().getInterfaces()) {
+                if (IInterface.class.isAssignableFrom(iface) && iface != IInterface.class) {
+                    for (Class<?> inner : iface.getDeclaredClasses()) {
+                        if ("Stub".equals(inner.getSimpleName())) {
+                            stubCls = inner;
+                            break;
+                        }
+                    }
+                }
+                if (stubCls != null) break;
+            }
+            if (stubCls == null) return false;
+            Method asIface = findMethod(stubCls, "asInterface", IBinder.class);
+            Object privSvc = asIface != null ? asIface.invoke(null, wrapped) : null;
+            if (privSvc == null) return false;
+
+            String baseOp = connect ? "connect" : "disconnect";
+            int callerUid = effectiveUid();
+            IBinder pb = wrapService("package");
+            if (Build.VERSION.SDK_INT >= 31) {
+                for (AttributionSource attr : buildAttributionSources(callerUid, pb)) {
+                    for (String mName : new String[]{baseOp + "WithAttribution", baseOp}) {
+                        Method mAttr = findMethod(privSvc.getClass(), mName, BluetoothDevice.class, AttributionSource.class);
+                        if (mAttr != null && isSuccessReturn(mAttr.invoke(privSvc, dev, attr))) return true;
+                    }
+                }
+            }
+            Method mPlain = findMethod(privSvc.getClass(), baseOp, BluetoothDevice.class);
+            if (mPlain != null && isSuccessReturn(mPlain.invoke(privSvc, dev))) return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "privileged bluetooth profile " + (connect ? "connect" : "disconnect") + " failed", t);
+        }
+        return false;
+    }
+
+    private static boolean isSuccessReturn(Object r) {
+        if (r == null) return true;
+        if (r instanceof Boolean) return (Boolean) r;
+        if (r instanceof Integer) return ((Integer) r) == 0 || ((Integer) r) == 1;
+        return true;
+    }
+}
