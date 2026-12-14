@@ -55,6 +55,8 @@ void necp_route_tick();
 void necp_duplicated(int from, int to, bool clofork = false, bool fileport = false);
 int necp_clofork(int fd, int flags = -1);
 void net_fd_closed(int fd);
+void set_bt_socket(const char* host_path);
+bool icmp_poll_err_is_readable(int fd);
 void necp_before_fork();
 void necp_after_fork();
 enum class NecpReset { Fork, Spawn, Exec };

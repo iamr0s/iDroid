@@ -806,6 +806,28 @@ final class HostPrivilege {
         return cachedBtMac;
     }
 
+    /**
+     * Non-blocking 0ms Bluetooth MAC lookup from SharedPreferences / memory cache; kicks off
+     * an asynchronous live Binder refresh if not yet verified in this process.
+     */
+    static String peekFastBluetoothMac(Context ctx) {
+        Context c = ctx != null ? ctx.getApplicationContext() : appContext;
+        if (c != null && appContext == null) appContext = c;
+        loadPrefs(c);
+        String ov = getBluetoothMacOverride(c);
+        if (!ov.isEmpty()) {
+            cachedBtMac = ov;
+            return ov;
+        }
+        if (!liveMacVerified.get() && isAvailable()) {
+            final Context app = c;
+            Thread t = new Thread(() -> resolveBluetoothMac(app, null), "bt-mac-warm");
+            t.setDaemon(true);
+            t.start();
+        }
+        return cachedBtMac;
+    }
+
     static String getBluetoothMacOverride(Context ctx) {
         Context c = ctx != null ? ctx.getApplicationContext() : appContext;
         if (c == null) return "";
@@ -1341,9 +1363,19 @@ final class HostPrivilege {
         return false;
     }
 
+    private static boolean isHex64(String s) {
+        if (s == null || s.length() != 64) return false;
+        for (int i = 0; i < 64; i++) {
+            char c = s.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
     @SuppressWarnings("deprecation")
-    private static WifiConfiguration buildWifiConfiguration(String ssid, String psk, boolean pureSae,
-                                                            boolean hidden, boolean allowAutojoin) {
+    private static WifiConfiguration buildWifiConfiguration(String ssid, String psk, boolean rawHexPmk,
+                                                            boolean pureSae, boolean hidden, boolean allowAutojoin) {
         WifiConfiguration cfg = new WifiConfiguration();
         cfg.SSID = "\"" + ssid + "\"";
         cfg.hiddenSSID = hidden;
@@ -1351,6 +1383,7 @@ final class HostPrivilege {
             cfg.getClass().getField("allowAutojoin").setBoolean(cfg, allowAutojoin);
         } catch (Throwable ignored) {
         }
+        boolean hexPmk = rawHexPmk || isHex64(psk);
         if (psk == null || psk.isEmpty()) {
             boolean applied = false;
             if (Build.VERSION.SDK_INT >= 30) {
@@ -1361,7 +1394,7 @@ final class HostPrivilege {
                 }
             }
             if (!applied) cfg.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE);
-        } else if (pureSae) {
+        } else if (pureSae && !hexPmk) {
             cfg.preSharedKey = "\"" + psk + "\"";
             boolean applied = false;
             if (Build.VERSION.SDK_INT >= 30) {
@@ -1376,7 +1409,10 @@ final class HostPrivilege {
                 try { cfg.getClass().getField("requirePMF").setBoolean(cfg, true); } catch (Throwable ignored) { }
             }
         } else {
-            cfg.preSharedKey = "\"" + psk + "\"";
+            // Unquoted 64-hex-char preSharedKey (from iOS wifid's 32-byte PBKDF2-SHA1 PMK)
+            // routes SupplicantStaNetworkHalAidlImpl.saveWifiConfiguration directly to
+            // ISupplicantStaNetwork.setPsk(byte[32]) instead of setPskPassphrase.
+            cfg.preSharedKey = hexPmk ? psk : ("\"" + psk + "\"");
             boolean applied = false;
             if (Build.VERSION.SDK_INT >= 30) {
                 try {
@@ -1384,8 +1420,9 @@ final class HostPrivilege {
                     applied = true;
                     // On Android 13+ (including HyperOS), WifiConfigurationUtil.addPskUpgradableSecurityTypeIfNecessary
                     // checks !cfg.isSecurityType(SAE) (which ignores SecurityParams.isEnabled()) and auto-adds an
-                    // enabled SAE auto-upgrade entry (wpa3-sae^), breaking WPA2/WPA3 transition routers that fail SAE H2E/PMF.
-                    // Pre-populating a disabled SAE SecurityParams makes isSecurityType(SAE) true while keeping SAE disabled.
+                    // enabled SAE auto-upgrade entry (wpa3-sae^). For 64-hex raw PMKs (valid only for WPA-PSK in
+                    // SupplicantStaNetworkHalAidlImpl) and WPA2/WPA3 transition APs, pre-populating disabled SAE
+                    // prevents SAE auto-upgrade while keeping WPA2-PSK 100% functional.
                     if (Build.VERSION.SDK_INT >= 33) {
                         Method addSp = findMethod(WifiConfiguration.class, "addSecurityParams", int.class);
                         Method setEn = findMethod(WifiConfiguration.class, "setSecurityParamsEnabled", int.class, boolean.class);
@@ -1409,6 +1446,11 @@ final class HostPrivilege {
      */
     static boolean connectWifiPrimaryAsync(String ssid, String psk, boolean pureSae, boolean hidden,
                                            boolean allowAutojoin, ConnectCallback callback) {
+        return connectWifiPrimaryAsync(ssid, psk, false, pureSae, hidden, allowAutojoin, callback);
+    }
+
+    static boolean connectWifiPrimaryAsync(String ssid, String psk, boolean rawHexPmk, boolean pureSae,
+                                           boolean hidden, boolean allowAutojoin, ConnectCallback callback) {
         IBinder wb = wrapService(Context.WIFI_SERVICE);
         if (wb == null || ssid == null || ssid.isEmpty()) return false;
         try {
@@ -1419,7 +1461,7 @@ final class HostPrivilege {
             List<String> pkgs = candidateCallingPackages(callerUid, pb);
             List<AttributionSource> attrs = buildAttributionSources(callerUid, pb);
             purgeStaleConfiguredWifiNetworks(svc, ssid, psk, pkgs, attrs);
-            WifiConfiguration cfg = buildWifiConfiguration(ssid, psk, pureSae, hidden, allowAutojoin);
+            WifiConfiguration cfg = buildWifiConfiguration(ssid, psk, rawHexPmk, pureSae, hidden, allowAutojoin);
             return dispatchConnectWithPkgFallback(svc, cfg, pkgs, attrs, 0, callback);
         } catch (Throwable t) {
             Log.w(TAG, "connectWifiPrimaryAsync failed for " + ssid, t);

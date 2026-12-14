@@ -175,7 +175,10 @@ struct Shared {
   uint8_t disassoc_ssid[32]{};
   bool assoc_pending = false;
   uint32_t pending_assoc_seq = 0;
+  uint32_t pending_assoc_ssid_len = 0;
+  uint8_t pending_assoc_ssid[32]{};
   int32_t last_assoc_result = 2;
+  uint64_t last_scan_cmd_ms = 0;
   bool has_scan_table = false;
   uint32_t scan_table_seq = 0;
   uint32_t scan_count = 0;
@@ -864,17 +867,26 @@ Sys handle_set_a80211(const A80211Req& req) {
       if (g_shared) {
         bool wake_cmd = false;
         bool wake_evt = false;
+        const uint64_t now_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
         {
           shm::Hold hold(g_shared->lock);
           g_shared->scan_index = 0;
           g_shared->scan_channel_count = ch_count;
           if (ch_count) memcpy(g_shared->scan_channels, ch_list, ch_count * sizeof(uint32_t));
-          if (g_shared->client_connected) {
-            enqueue_command_locked(kCmdScan, 0, nullptr, 0, nullptr, nullptr, 0);
-            wake_cmd = true;
-          } else {
+          // Serve cached scan table in 0ms so wifid's 15-step split-channel sweep finishes
+          // instantaneously without serial IPC stalls; debounce background host scan refreshes.
+          if (g_shared->has_scan_table || !g_shared->client_connected) {
             push_80211_event_locked(kEvtScanDone);
             wake_evt = true;
+          }
+          if (g_shared->client_connected &&
+              (!g_shared->has_scan_table || g_shared->last_scan_cmd_ms == 0 ||
+               now_ms - g_shared->last_scan_cmd_ms >= 4000)) {
+            g_shared->last_scan_cmd_ms = now_ms;
+            enqueue_command_locked(kCmdScan, 0, nullptr, 0, nullptr, nullptr, 0);
+            wake_cmd = true;
           }
         }
         if (wake_cmd) shm::futex_wake_all(&g_shared->cmd_seq);
@@ -940,13 +952,36 @@ Sys handle_set_a80211(const A80211Req& req) {
           ssid_len = slen;
           if (0x34 + 6 <= req.req_len) memcpy(bssid, p + 0x34, 6);
           if (req.req_len >= 0xcc) {
-            uint32_t kver = 0, klen = 0;
+            uint32_t kver = 0, klen = 0, kcipher = 0;
             memcpy(&kver, p + 0x3c, 4);
             memcpy(&klen, p + 0x40, 4);
+            memcpy(&kcipher, p + 0x44, 4);
             if (kver == 1 && klen > 0 && klen <= 128 && 0x4c + klen <= req.req_len) {
-              memcpy(psk, p + 0x4c, klen);
-              while (klen > 0 && psk[klen - 1] == 0) --klen;
-              psk_len = static_cast<uint16_t>(klen);
+              const uint8_t* raw_key = p + 0x4c;
+              bool non_ascii = false;
+              for (uint32_t i = 0; i < klen; ++i) {
+                if (raw_key[i] < 0x20 || raw_key[i] > 0x7e) {
+                  non_ascii = true;
+                  break;
+                }
+              }
+              // APPLE80211_CIPHER_PMK (6) carries a 32-byte binary PBKDF2-SHA1 PMK computed
+              // by wifid: preserve all 32 bytes (including any trailing 0x00 byte) as 64 hex
+              // characters so Android wpa_supplicant invokes setPsk(byte[32]).
+              if (klen == 32 && (kcipher == 6 || non_ascii)) {
+                static constexpr char kHex[] = "0123456789abcdef";
+                for (uint32_t i = 0; i < 32; ++i) {
+                  psk[i * 2] = static_cast<uint8_t>(kHex[raw_key[i] >> 4]);
+                  psk[i * 2 + 1] = static_cast<uint8_t>(kHex[raw_key[i] & 0x0f]);
+                }
+                psk_len = 64;
+                auth_upper |= kAssocArgRawHexPmk;
+              } else {
+                auth_upper &= ~kAssocArgRawHexPmk;
+                memcpy(psk, raw_key, klen);
+                while (klen > 0 && psk[klen - 1] == 0) --klen;
+                psk_len = static_cast<uint16_t>(klen);
+              }
             }
           }
         }
@@ -962,6 +997,8 @@ Sys handle_set_a80211(const A80211Req& req) {
             use_bridge = true;
             g_shared->assoc_pending = true;
             g_shared->last_assoc_result = 0;
+            g_shared->pending_assoc_ssid_len = ssid_len;
+            memcpy(g_shared->pending_assoc_ssid, ssid, ssid_len);
             g_shared->pending_assoc_seq =
                 enqueue_command_locked(kCmdAssociate, auth_upper, ssid, ssid_len, bssid, psk, psk_len);
           }
@@ -1155,6 +1192,15 @@ void report(const Report& r) {
     }
 
     g_shared->report = r;
+    if (r.has_hw_mac) {
+      bool non_zero = false;
+      for (int i = 0; i < 6; ++i)
+        if (r.hw_mac[i] != 0) non_zero = true;
+      if (non_zero) {
+        memcpy(g_shared->mac, r.hw_mac, 6);
+        g_shared->has_mac = true;
+      }
+    }
     g_shared->effective_ipv4_addr = eff_addr;
     g_shared->effective_ipv4_mask = eff_mask;
     g_shared->has_report = true;
@@ -1162,18 +1208,32 @@ void report(const Report& r) {
 
     // Complete any pending guest ASSOCIATE command once the host reports its outcome.
     bool completed_assoc_fail = false;
+    bool pushed_assoc_done = false;
     if (g_shared->assoc_pending) {
-      if (r.assoc_seq != 0 && r.assoc_seq >= g_shared->pending_assoc_seq && r.assoc_result != 0) {
-        g_shared->assoc_pending = false;
-        g_shared->last_assoc_result = r.assoc_result;
-        if (r.assoc_result >= 2 && !now_eff.associated) {
-          push_assoc_done_locked(r.assoc_result);
-          completed_assoc_fail = true;
-          notify_events = true;
-        }
-      } else if (now_eff.powered && now_eff.associated) {
+      const uint32_t cur_slen = std::min<uint32_t>(now_eff.ssid_len, 32);
+      const bool target_ssid_matched =
+          now_eff.powered && now_eff.associated &&
+          cur_slen == g_shared->pending_assoc_ssid_len &&
+          (cur_slen == 0 || memcmp(now_eff.ssid, g_shared->pending_assoc_ssid, cur_slen) == 0);
+      if (target_ssid_matched) {
         g_shared->assoc_pending = false;
         g_shared->last_assoc_result = 1;
+        push_assoc_done_locked(1);
+        pushed_assoc_done = true;
+        notify_events = true;
+      } else if (r.assoc_seq != 0 && r.assoc_seq >= g_shared->pending_assoc_seq && r.assoc_result != 0) {
+        g_shared->assoc_pending = false;
+        g_shared->last_assoc_result = r.assoc_result;
+        if (r.assoc_result == 1) {
+          push_assoc_done_locked(1);
+          pushed_assoc_done = true;
+          notify_events = true;
+        } else if (r.assoc_result >= 2) {
+          push_assoc_done_locked(r.assoc_result);
+          completed_assoc_fail = true;
+          pushed_assoc_done = true;
+          notify_events = true;
+        }
       }
     } else if (now_eff.powered && now_eff.associated) {
       g_shared->last_assoc_result = 1;
@@ -1201,7 +1261,7 @@ void report(const Report& r) {
         lc.snr = static_cast<uint16_t>(std::max(0, lc.rssi + 95));
         push_80211_event_locked(kEvtSsidChanged);
         push_80211_event_locked(kEvtBssidChanged);
-        if (now_assoc && !completed_assoc_fail) push_assoc_done_locked(1);
+        if (now_assoc && !completed_assoc_fail && !pushed_assoc_done) push_assoc_done_locked(1);
         push_80211_event_locked(kEvtLinkChanged, &lc, sizeof lc);
         notify_events = true;
       }

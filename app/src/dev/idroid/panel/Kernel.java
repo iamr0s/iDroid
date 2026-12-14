@@ -60,7 +60,7 @@ final class Kernel {
             if (cur.ios()) {
                 WifiLink.start(c);
                 HostBluetooth.start(c);
-                UsbMuxLink.start(c);
+                if (UsbMuxLink.isPreferenceEnabled(c)) UsbMuxLink.start(c);
                 HostVideoEncoder.getInstance().start();
                 AudioLink.ensureNativeStarted(c);
             }
@@ -92,14 +92,19 @@ final class Kernel {
         if (device.ios()) {
             WifiLink.start(c);
             HostBluetooth.start(c);
-            UsbMuxLink.start(c);
+            boolean usbEnabled = UsbMuxLink.isPreferenceEnabled(c);
+            if (usbEnabled) UsbMuxLink.start(c);
             HostVideoEncoder.getInstance().start();
             AudioLink.ensureNativeStarted(c);
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
-            cmd.add("--usbmux-socket");
-            cmd.add(UsbMuxLink.socketPath(c).getPath());
-            String btMac = HostPrivilege.resolveBluetoothMac(c, null);
+            cmd.add("--bt-socket");
+            cmd.add(HostBluetooth.socketPath(c).getPath());
+            if (usbEnabled) {
+                cmd.add("--usbmux-socket");
+                cmd.add(UsbMuxLink.socketPath(c).getPath());
+            }
+            String btMac = HostPrivilege.peekFastBluetoothMac(c);
             if (HostPrivilege.isValidHardwareMac(btMac) && !extra.contains("--bt-mac")) {
                 cmd.add("--bt-mac");
                 cmd.add(btMac);
@@ -109,7 +114,6 @@ final class Kernel {
         boolean camera = device != Device.PHONE || c.getSharedPreferences("panel", Context.MODE_PRIVATE)
                 .getBoolean(CameraLink.ENABLED, true);
         GuestFiles.install(c, new File(home, "root"), camera);
-        if (device.ios()) HostBluetooth.start(c);
         // Hardware rendering, where the GPU's host starts.
         PhoneDisplay display = null;
         String macPanelSpec = null;

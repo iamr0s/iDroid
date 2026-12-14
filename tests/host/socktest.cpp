@@ -27,6 +27,7 @@
 
 #include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/commpage.h"
+#include "../../kernel/darwin.h"
 #include "../../kernel/identity.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
@@ -403,6 +404,88 @@ int main() {
     ssize_t s4 = send(ctl, "x", 1, MSG_DONTWAIT | MSG_NOSIGNAL);
     check("Exec closes ntstat peer", s4 < 0 && errno == ECONNREFUSED);
     close(ctl);
+  }
+
+  // Verify --bt-socket transparent path redirection outside root/private/var/run and
+  // unprivileged IPPROTO_ICMP DGRAM socket + IP_HDRINCL / IP_RECVTTL options.
+  {
+    const char* tmp_base = getenv("TMPDIR");
+    if (!tmp_base || !*tmp_base) tmp_base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+    std::string bt_host_sock = std::string(tmp_base) + "/idroid-bt-outside-" + std::to_string(getpid()) + ".sock";
+    unlink(bt_host_sock.c_str());
+    trap::set_bt_socket(bt_host_sock.c_str());
+
+    r = call(B_socket, {1 /*AF_UNIX*/, SOCK_STREAM, 0});
+    int bt_srv = static_cast<int>(r.v0);
+    check("socket(AF_UNIX) for bt_socket", r.err == 0 && bt_srv >= 0);
+
+    uint8_t sun[106] = {};
+    const char kGuestBtPath[] = "/private/var/run/idroid-bt.sock";
+    sun[0] = static_cast<uint8_t>(2 + sizeof(kGuestBtPath));
+    sun[1] = 1;  // AF_UNIX
+    memcpy(sun + 2, kGuestBtPath, sizeof(kGuestBtPath));
+    memcpy(gmem + kAddr, sun, sizeof sun);
+
+    r = call(B_bind, {static_cast<uint64_t>(bt_srv), G(kAddr), sizeof sun});
+    if (r.err == darwin::EACCES_) {
+      // Android's adb shell SELinux domain forbids creating filesystem sock_file nodes in
+      // /data/local/tmp (unlike the app's own data dir). Prove redirection deterministically:
+      // ENOENT when absent vs ECONNREFUSED when a regular file exists at bt_host_sock.
+      r = call(B_socket, {1 /*AF_UNIX*/, SOCK_STREAM, 0});
+      int bt_cli = static_cast<int>(r.v0);
+      r = call(B_connect, {static_cast<uint64_t>(bt_cli), G(kAddr), sizeof sun});
+      check("connect(/private/var/run/idroid-bt.sock) returns ENOENT when --bt-socket absent",
+            r.err == darwin::ENOENT_);
+      int marker = open(bt_host_sock.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+      if (marker >= 0) close(marker);
+      r = call(B_connect, {static_cast<uint64_t>(bt_cli), G(kAddr), sizeof sun});
+      check("connect(/private/var/run/idroid-bt.sock) redirects to --bt-socket outside root",
+            r.err == darwin::ECONNREFUSED_);
+      close(bt_cli);
+      close(bt_srv);
+      unlink(bt_host_sock.c_str());
+    } else {
+      check("bind(/private/var/run/idroid-bt.sock) redirects to --bt-socket",
+            r.err == 0 && access(bt_host_sock.c_str(), F_OK) == 0);
+      r = call(B_listen, {static_cast<uint64_t>(bt_srv), 4});
+      check("listen(bt_srv)", r.err == 0);
+
+      r = call(B_socket, {1 /*AF_UNIX*/, SOCK_STREAM, 0});
+      int bt_cli = static_cast<int>(r.v0);
+      r = call(B_connect, {static_cast<uint64_t>(bt_cli), G(kAddr), sizeof sun});
+      check("connect(/private/var/run/idroid-bt.sock) reaches redirected --bt-socket", r.err == 0);
+      close(bt_cli);
+      close(bt_srv);
+      unlink(bt_host_sock.c_str());
+    }
+
+    r = call(B_socket, {2 /*AF_INET*/, SOCK_DGRAM, 1 /*IPPROTO_ICMP*/});
+    int icmp_fd = static_cast<int>(r.v0);
+    check("socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)", r.err == 0 && icmp_fd >= 0);
+    *P<int32_t>(kData) = 1;
+    r = call(B_setsockopt, {static_cast<uint64_t>(icmp_fd), 0 /*IPPROTO_IP*/, 2 /*Darwin IP_HDRINCL*/, G(kData), 4});
+    check("setsockopt(IP_HDRINCL) on ICMP socket", r.err == 0);
+    r = call(B_setsockopt, {static_cast<uint64_t>(icmp_fd), 0 /*IPPROTO_IP*/, 24 /*Darwin IP_RECVTTL*/, G(kData), 4});
+    check("setsockopt(IP_RECVTTL) on ICMP socket", r.err == 0);
+
+    // Loopback ICMP Echo ping -> verify 20-byte IPv4 header prepend + guest echo ID preservation.
+    uint8_t echo[12] = {8 /*ICMP_ECHO*/, 0, 0, 0, 0x42, 0x99 /*id*/, 0x00, 0x07 /*seq*/, 'P', 'I', 'N', 'G'};
+    memcpy(gmem + kData, echo, sizeof echo);
+    darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));
+    r = call(B_sendto, {static_cast<uint64_t>(icmp_fd), G(kData), sizeof echo, 0, G(kAddr), 16});
+    check("ICMP echo sendto(127.0.0.1)", r.err == 0 && r.v0 == sizeof echo);
+
+    if (readable(icmp_fd, 500)) {
+      memset(gmem + kData, 0, 64);
+      *P<uint32_t>(kLen) = 16;
+      r = call(B_recvfrom, {static_cast<uint64_t>(icmp_fd), G(kData), 64, 0, G(kPeer), G(kLen)});
+      check("ICMP echo reply prepends 20-byte IPv4 header and preserves guest echo ID 0x4299",
+            r.err == 0 && r.v0 == 20 + sizeof echo &&
+                gmem[kData] == 0x45 && gmem[kData + 9] == 1 /*IPPROTO_ICMP*/ &&
+                gmem[kData + 20] == 0 /*ICMP_ECHOREPLY*/ &&
+                gmem[kData + 24] == 0x42 && gmem[kData + 25] == 0x99);
+    }
+    close(icmp_fd);
   }
 
   if (failures) {

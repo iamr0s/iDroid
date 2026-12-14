@@ -37,6 +37,7 @@
 #include "battery.h"
 #include "log.h"
 #include "pidfd.h"
+#include "sensors.h"
 #include "shm.h"
 #include "torch.h"
 #include "wifi.h"
@@ -68,7 +69,29 @@ uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
 std::atomic<void (*)()> g_scanout_unlock{nullptr};
 bool g_power = true;
-uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its samples, 0 none (under g_lock)
+uint32_t g_sensor_us[kSensors + 1] = {};  // fallback when init() was not called (unit tests)
+struct SharedSensorRates {
+  std::atomic<uint32_t> us[kSensors + 1];
+  std::atomic<uint32_t> gen{0};
+};
+SharedSensorRates* g_shared_sensors = nullptr;
+
+uint32_t desired_sensor_us(int s) {
+  if (g_shared_sensors) return g_shared_sensors->us[s].load(std::memory_order_acquire);
+  return g_sensor_us[s];
+}
+
+void* sensor_watch_main(void*) {
+  if (!g_shared_sensors) return nullptr;
+  uint32_t seen = g_shared_sensors->gen.load(std::memory_order_acquire);
+  for (;;) {
+    shm::wait(&g_shared_sensors->gen, seen, -1);
+    seen = g_shared_sensors->gen.load(std::memory_order_acquire);
+    pthread_mutex_lock(&g_lock);
+    pthread_cond_broadcast(&g_cond);
+    pthread_mutex_unlock(&g_lock);
+  }
+}
 // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
   int fd;
@@ -276,7 +299,7 @@ void* serve_client(void* arg) {
   uint32_t sent_sensor_us[kSensors + 1] = {};  // a new client samples nothing
   auto sensor_changed = [&]() {
     for (int s = 1; s <= kSensors; ++s)
-      if (sent_sensor_us[s] != g_sensor_us[s]) return s;
+      if (sent_sensor_us[s] != desired_sensor_us(s)) return s;
     return 0;
   };
   while (true) {
@@ -293,10 +316,11 @@ void* serve_client(void* arg) {
       hdr[1] = g_power;
       hdr[2] = static_cast<uint32_t>(g_refresh_hz);
     } else if (sensor) {
-      sent_sensor_us[sensor] = g_sensor_us[sensor];
+      const uint32_t target_us = desired_sensor_us(sensor);
+      sent_sensor_us[sensor] = target_us;
       hdr[0] = kSensorRateMagic;
       hdr[1] = static_cast<uint32_t>(sensor);
-      hdr[2] = g_sensor_us[sensor];
+      hdr[2] = target_us;
     }
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
@@ -361,6 +385,11 @@ void* listen_main(void*) {
     return nullptr;
   }
   logf("ikernel: panel link on %s:%d", bind_label, g_port);
+  if (g_shared_sensors) {
+    pthread_t watcher;
+    if (create_host_thread(&watcher, nullptr, sensor_watch_main, nullptr) == 0)
+      pthread_detach(watcher);
+  }
   while (true) {
     int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
@@ -380,7 +409,8 @@ void* listen_main(void*) {
 
 // ---- the battery ----
 
-constexpr uint32_t kBatteryMagic = 0x54424449;  // 'IDBT'
+constexpr uint32_t kBatteryMagic = 0x54424449;   // 'IDBT'
+constexpr uint32_t kLocationMagic = 0x434c4449;  // 'IDLC' (kernel/sensors.h)
 std::mutex g_battery_fds_lock;
 int g_battery_listener = -1;
 int g_battery_client = -1;
@@ -420,21 +450,35 @@ void* battery_main(void*) {
     ucred peer{};
     socklen_t len = sizeof peer;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
-      uint8_t record[4 + sizeof(battery::Report)];
-      size_t have = 0;
+      // Each record is its magic, then a body whose size the magic gives.
+      static_assert(sizeof(sensors::Report) >= sizeof(battery::Report));
+      uint8_t record[4 + sizeof(sensors::Report)];
+      size_t have = 0, need = 4;
       while (true) {
-        ssize_t r = recv(fd, record + have, sizeof record - have, 0);
+        ssize_t r = recv(fd, record + have, need - have, 0);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         have += static_cast<size_t>(r);
-        if (have < sizeof record) continue;
-        have = 0;
+        if (have < need) continue;
         uint32_t magic;
         memcpy(&magic, record, 4);
-        if (magic != kBatteryMagic) break;
-        battery::Report reading;
-        memcpy(&reading, record + 4, sizeof reading);
-        if (valid_battery_report(reading)) battery::report(reading);
+        if (need == 4) {
+          if (magic == kBatteryMagic) need += sizeof(battery::Report);
+          else if (magic == kLocationMagic) need += sizeof(sensors::Report);
+          else break;
+          continue;
+        }
+        have = 0;
+        need = 4;
+        if (magic == kBatteryMagic) {
+          battery::Report reading;
+          memcpy(&reading, record + 4, sizeof reading);
+          if (valid_battery_report(reading)) battery::report(reading);
+        } else {
+          sensors::Report report;
+          memcpy(&report, record + 4, sizeof report);
+          sensors::report_location(report);
+        }
       }
     }
     std::lock_guard<std::mutex> hold(g_battery_fds_lock);
@@ -1740,6 +1784,12 @@ void torch_after_fork(bool child) {
   g_torch_fds_lock.unlock();
 }
 
+void init() {
+  if (!g_shared_sensors) {
+    g_shared_sensors = new (shm::alloc(sizeof(SharedSensorRates))) SharedSensorRates();
+  }
+}
+
 void set_input_sink(InputSink sink) { g_sink.store(sink); }
 
 void power(bool on) {
@@ -1750,6 +1800,18 @@ void power(bool on) {
 }
 
 void sensor_interval(Sensor sensor, uint32_t us) {
+  if (sensor < 1 || sensor > kSensors) return;
+  if (g_shared_sensors) {
+    uint32_t prev = g_shared_sensors->us[sensor].exchange(us, std::memory_order_acq_rel);
+    if (prev != us) {
+      g_shared_sensors->gen.fetch_add(1, std::memory_order_release);
+      shm::futex_wake_all(&g_shared_sensors->gen);
+      pthread_mutex_lock(&g_lock);
+      pthread_cond_broadcast(&g_cond);
+      pthread_mutex_unlock(&g_lock);
+    }
+    return;
+  }
   pthread_mutex_lock(&g_lock);
   g_sensor_us[sensor] = us;
   pthread_cond_broadcast(&g_cond);

@@ -290,23 +290,35 @@ final class GuestFiles {
         }
     }
 
-    private static final String CARPLAY_BT_STAMP = "carplay-bt-v29\n";
+    private static final String CARPLAY_BT_STAMP = "carplay-bt-v30\n";
     private static final String[] PRUNED_NOISY_DAEMON_KEYS = {
+            "/System/Library/LaunchDaemons/com.apple.ctkd.plist",
+            "/System/Library/LaunchDaemons/com.apple.deviceaccessd.plist",
             "/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist",
             "/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
             "/System/Library/LaunchDaemons/com.apple.ftp-proxy-embedded.plist",
             "/System/Library/LaunchDaemons/com.apple.PerfPowerServicesExtended.plist",
             "/System/Library/LaunchDaemons/com.apple.perfpowermetricd.plist",
             "/System/Library/LaunchDaemons/com.apple.progressd.plist",
+            "/System/Library/LaunchDaemons/com.apple.routined.plist",
     };
     private static final String[] DISABLED_DAEMON_LABELS = {
+            "com.apple.AccessibilityUIServer",
+            "com.apple.assistant_cdmd",
             "com.apple.bluetoothd",
+            "com.apple.ctkd",
+            "com.apple.deviceaccessd",
+            "com.apple.diagnosticd",
             "com.apple.fairplayd.A2",
             "com.apple.fairplayd.H2",
             "com.apple.ftp-proxy-embedded",
+            "com.apple.intelligencecontextd",
+            "com.apple.metrickitd",
             "com.apple.PerfPowerServicesExtended",
             "com.apple.perfpowermetricd",
             "com.apple.progressd",
+            "com.apple.promotedcontentd",
+            "com.apple.routined",
     };
     // Only layer the CarPlay / iAP2 daemons that upstream fwprep disabled; leave all daemons
     // already managed by fwprep (launchdReenabledLabels, launchdCoreKeepLabels, chronod, linkd,
@@ -315,53 +327,19 @@ final class GuestFiles {
             "/System/Library/LaunchDaemons/com.apple.accessoryd.plist",
             "/System/Library/LaunchDaemons/com.apple.caraccessoryd.plist",
             "/System/Library/LaunchDaemons/com.apple.carkitd.plist",
-            "/System/Library/LaunchDaemons/com.apple.ctkd.plist",
-            "/System/Library/LaunchDaemons/com.apple.deviceaccessd.plist",
             "/System/Library/LaunchDaemons/com.apple.iapd.plist",
             "/System/Library/LaunchDaemons/com.apple.rapportd.plist",
-            "/System/Library/LaunchDaemons/com.apple.routined.plist",
-            "/System/Library/LaunchAgents/com.apple.routined.plist",
     };
     private static final String[] REENABLED_CARPLAY_LABELS = {
-            "com.apple.AccessibilityUIServer",
             "com.apple.accessoryd",
-            "com.apple.amsaccountsd",
-            "com.apple.appstored",
-            "com.apple.assistant_cdmd",
-            "com.apple.assistantd",
             "com.apple.caraccessoryd",
             "com.apple.carkitd",
-            "com.apple.chronod",
-            "com.apple.ctkd",
-            "com.apple.dasd",
-            "com.apple.deviceaccessd",
-            "com.apple.diagnosticd",
-            "com.apple.donotdisturbd",
-            "com.apple.duetexpertd",
-            "com.apple.generativeexperiencesd",
             "com.apple.iapd",
-            "com.apple.intelligencecontextd",
-            "com.apple.intelligentroutingd",
-            "com.apple.itunesstored",
-            "com.apple.jetpackassetd",
-            "com.apple.linkd",
-            "com.apple.liveactivitiesd",
-            "com.apple.locationd",
-            "com.apple.metrickitd",
-            "com.apple.mobile.lockdown",
-            "com.apple.mobileassetd",
-            "com.apple.nanoregistryd",
-            "com.apple.nanoregistrylaunchd",
-            "com.apple.photoanalysisd",
-            "com.apple.promotedcontentd",
             "com.apple.rapportd",
-            "com.apple.routined",
-            "com.apple.sharingd",
-            "com.apple.siriactionsd",
-            "com.apple.videocodecd",
             "com.apple.mDNSResponder.reloaded",
             "dev.idroid.bt",
             "dev.idroid.dns",
+            "dev.idroid.location",
     };
     private static final String[] DEFAULT_BT_MACH_SERVICES = {
             "com.apple.server.bluetooth.general.xpc",
@@ -390,7 +368,6 @@ final class GuestFiles {
             File overlayStamp = new File(root, "System/Library/xpc/.launchd.carplay");
             if (overlayStamp.exists() && CARPLAY_BT_STAMP.equals(
                     new String(readAll(overlayStamp), java.nio.charset.StandardCharsets.ISO_8859_1))) {
-                patchAllDisabledPlists(new File(root, "private/var/db/com.apple.xpc.launchd"));
                 return;
             }
             Object parsed = BPlist.parse(readAll(cache));
@@ -425,14 +402,13 @@ final class GuestFiles {
                     java.util.Map<String, Object> job = new java.util.LinkedHashMap<>((java.util.Map<String, Object>) rawJob);
                     job.remove("RunAtLoad");
                     job.remove("KeepAlive");
-                    if (key.endsWith("/com.apple.ctkd.plist")
-                            || key.endsWith("/com.apple.deviceaccessd.plist")
-                            || key.endsWith("/com.apple.rapportd.plist")
-                            || key.endsWith("/com.apple.routined.plist")) {
-                        job.remove("LaunchEvents");
-                    }
+                    job.remove("LaunchEvents");
                     lds.put(key, job);
                 }
+            }
+            Object lasRaw = doc.get("LaunchAgents");
+            if (lasRaw instanceof java.util.Map) {
+                ((java.util.Map<String, Object>) lasRaw).remove("/System/Library/LaunchAgents/com.apple.routined.plist");
             }
 
             java.util.Map<String, Object> btServices = new java.util.LinkedHashMap<>();
@@ -472,6 +448,22 @@ final class GuestFiles {
                 lds.put("/System/Library/LaunchDaemons/dev.idroid.dns.plist", dnsJob);
             } else {
                 lds.remove("/System/Library/LaunchDaemons/dev.idroid.dns.plist");
+            }
+            File locBin = new File(root, "usr/libexec/idroid-location");
+            if (locBin.isFile()) {
+                java.util.Map<String, Object> locJob = new java.util.LinkedHashMap<>();
+                locJob.put("Label", "dev.idroid.location");
+                locJob.put("ProgramArguments", new java.util.ArrayList<Object>(
+                        Arrays.asList("/usr/libexec/idroid-location")));
+                locJob.put("UserName", "root");
+                locJob.put("RunAtLoad", Boolean.TRUE);
+                java.util.Map<String, Object> keepAlive = new java.util.LinkedHashMap<>();
+                keepAlive.put("SuccessfulExit", Boolean.FALSE);
+                locJob.put("KeepAlive", keepAlive);
+                locJob.put("ProcessType", "Background");
+                lds.put("/System/Library/LaunchDaemons/dev.idroid.location.plist", locJob);
+            } else {
+                lds.remove("/System/Library/LaunchDaemons/dev.idroid.location.plist");
             }
             String mdnsKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist";
             Object mdnsRaw = lds.get(mdnsKey);
@@ -608,10 +600,25 @@ final class GuestFiles {
         }
     }
 
-    @SuppressWarnings("unchecked")
     private static void syncNetworkServices(File root) {
-        File prefs = new File(root, "private/var/preferences/SystemConfiguration/preferences.plist");
+        // Sync both SystemConfiguration preference stores: on some Data roots,
+        // /Library/Preferences/SystemConfiguration/preferences.plist is a separate file from
+        // /private/var/preferences/SystemConfiguration/preferences.plist, and configd IPMonitor
+        // reads ServiceOrder from /Library/Preferences/... first.
+        syncOnePreferencesPlist(new File(root, "private/var/preferences/SystemConfiguration/preferences.plist"));
+        syncOnePreferencesPlist(new File(root, "Library/Preferences/SystemConfiguration/preferences.plist"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void syncOnePreferencesPlist(File prefs) {
         if (!prefs.isFile()) return;
+        try {
+            if (android.system.Os.lstat(prefs.getPath()).st_mode != 0
+                    && android.system.OsConstants.S_ISLNK(android.system.Os.lstat(prefs.getPath()).st_mode)) {
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
         try {
             Object parsed = BPlist.parseAny(readAll(prefs));
             if (!(parsed instanceof java.util.Map)) return;

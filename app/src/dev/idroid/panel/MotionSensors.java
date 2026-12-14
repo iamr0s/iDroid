@@ -52,8 +52,11 @@ final class MotionSensors implements SensorEventListener {
         manager = (SensorManager) context.getSystemService(Context.SENSOR_SERVICE);
         sensors[ACCELEROMETER] = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         sensors[GYRO] = first(Sensor.TYPE_GYROSCOPE_UNCALIBRATED, Sensor.TYPE_GYROSCOPE);
-        sensors[MAGNETOMETER] = first(Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED, Sensor.TYPE_MAGNETIC_FIELD);
-        rotation = manager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
+        // Prefer calibrated TYPE_MAGNETIC_FIELD so iOS locationd / CLHeading receives hard-iron
+        // compensated microteslas immediately without 150-250 uT raw PCB bias.
+        sensors[MAGNETOMETER] = first(Sensor.TYPE_MAGNETIC_FIELD, Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED);
+        // Prefer 9-axis north-referenced TYPE_ROTATION_VECTOR so CoreMotion attitude aligns to Magnetic North.
+        rotation = first(Sensor.TYPE_ROTATION_VECTOR, Sensor.TYPE_GAME_ROTATION_VECTOR);
         rate = manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
         userAcceleration = manager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
         gravity = sensors[ACCELEROMETER];
@@ -105,7 +108,7 @@ final class MotionSensors implements SensorEventListener {
         thread.quitSafely();
     }
 
-    private int displayRotation() {
+    private Display currentDisplay() {
         Display d = null;
         if (Build.VERSION.SDK_INT >= 30) {
             try {
@@ -118,7 +121,23 @@ final class MotionSensors implements SensorEventListener {
             WindowManager wm = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
             if (wm != null) d = wm.getDefaultDisplay();
         }
+        return d;
+    }
+
+    private int displayRotation() {
+        Display d = currentDisplay();
         return d != null ? d.getRotation() : Surface.ROTATION_0;
+    }
+
+    private int portraitSensorRotation() {
+        Display d = currentDisplay();
+        if (d != null) {
+            Display.Mode mode = d.getMode();
+            if (mode != null && mode.getPhysicalWidth() > mode.getPhysicalHeight()) {
+                return Surface.ROTATION_270;
+            }
+        }
+        return Surface.ROTATION_0;
     }
 
     @Override
@@ -127,13 +146,21 @@ final class MotionSensors implements SensorEventListener {
         // Sensor events are stamped on elapsedRealtimeNanos' clock, the link's is the
         // monotonic one (System.nanoTime), which stops while the phone sleeps.
         long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
-        int rot = displayRotation();
-        float sx = MotionAxes.remapX(rot, v[0], v[1]);
-        float sy = MotionAxes.remapY(rot, v[0], v[1]);
+        int rot = portraitSensorRotation();
         Sensor s = e.sensor;
-        if (s == sensors[ACCELEROMETER]) link.sensor(nanos, ACCELEROMETER, -sx / G, -sy / G, -v[2] / G);
-        else if (s == sensors[GYRO]) link.sensor(nanos, GYRO, sx, sy, v[2]);
-        else if (s == sensors[MAGNETOMETER]) link.sensor(nanos, MAGNETOMETER, sx, sy, v[2]);
+        float vx = v[0];
+        float vy = v[1];
+        float vz = v[2];
+        if (s == sensors[MAGNETOMETER] && s.getType() == Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED && v.length >= 6) {
+            vx -= v[3];
+            vy -= v[4];
+            vz -= v[5];
+        }
+        float sx = MotionAxes.remapX(rot, vx, vy);
+        float sy = MotionAxes.remapY(rot, vx, vy);
+        if (s == sensors[ACCELEROMETER]) link.sensor(nanos, ACCELEROMETER, -sx / G, -sy / G, -vz / G);
+        else if (s == sensors[GYRO]) link.sensor(nanos, GYRO, sx, sy, vz);
+        else if (s == sensors[MAGNETOMETER]) link.sensor(nanos, MAGNETOMETER, sx, sy, vz);
     }
 
     @Override
@@ -163,7 +190,7 @@ final class MotionSensors implements SensorEventListener {
                 accelerationTime = e.timestamp;
                 return;
             }
-            int rot = displayRotation();
+            int rot = portraitSensorRotation();
             SensorManager.getQuaternionFromVector(quaternion, e.values);  // w, x, y, z
             float[] m = new float[10];
             MotionAxes.remapQuaternion(rot, quaternion, m);

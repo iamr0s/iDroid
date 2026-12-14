@@ -2437,8 +2437,25 @@ void motion_properties(int node, const Request& rq) {
   if (!interval || interval->t != Value::kNumber) return;
   const MotionSensor* m = motion_sensor_of(node);
   if (!m) return;
-  ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)interval->integer());
-  hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->integer()));
+  const uint64_t us = interval->integer();
+  {
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    Value nv;
+    nv.t = Value::kNumber;
+    nv.num = us;
+    nv.bits = 64;
+    bool updated = false;
+    for (auto& kv : g_nodes[node].props.dict) {
+      if (kv.first == "ReportInterval") {
+        kv.second = nv;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) g_nodes[node].props.dict.push_back({"ReportInterval", nv});
+  }
+  ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)us);
+  hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(us));
 }
 
 // Lock held. Motion from another connection must not release buttons held by this one.
@@ -2661,7 +2678,11 @@ void input_from_host(const hostlink::Input& in) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
       HidService* d = hid_service_for(m.page, m.usage);
-      if (!d) return;
+      if (!d) {
+        const int n = hid_node_of(m.page, m.usage);
+        if (n < 0) return;
+        d = hid_service(n);
+      }
       if (m.sensor == hostlink::kOrientation) {
         orientation_from_host(*d, static_cast<uint32_t>(in.x), in.time_ns);
         return;

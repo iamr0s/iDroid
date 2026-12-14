@@ -59,6 +59,7 @@ final class PanelLink {
     private final Object queueLock = new Object();
     private final PanelOutbox outbox = new PanelOutbox();
     private volatile boolean running = true;
+    private volatile boolean headless;
     private boolean started;
     private int port = PORT;
     private volatile Socket socket;
@@ -70,6 +71,10 @@ final class PanelLink {
     PanelLink(Listener listener, android.content.Context context) {
         this.listener = listener;
         this.context = context;
+    }
+
+    void setHeadless(boolean headless) {
+        this.headless = headless;
     }
 
     synchronized void start(int port) {
@@ -224,7 +229,7 @@ final class PanelLink {
                     }
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
-                if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
+                if (DisplayLink.LOADED || headless) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
                 listener.onConnection(this, true);
                 notified = true;

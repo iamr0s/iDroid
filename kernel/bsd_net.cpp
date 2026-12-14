@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/errqueue.h>
 #include <linux/tcp.h>
 #include <net/if.h>
 #include <sys/eventfd.h>
@@ -61,6 +62,296 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 constexpr uint32_t kInterfaceIndex = 4;     // en0 (802.11 Wi-Fi when wifi::enabled(), else single NIC)
 constexpr uint32_t kWanInterfaceIndex = 5;  // en1 (built-in virtual Ethernet WAN when wifi::enabled())
 constexpr int kIpOutIf = 0x25e0;
+
+char g_bt_socket[path::kMax] = {};
+
+// Tracks Darwin IPPROTO_ICMP sockets backed by unprivileged Linux SOCK_DGRAM ping sockets.
+// Linux strips the 20-byte IPv4 header on receive and rewrites the ICMP Echo identifier to its
+// local port, whereas Darwin's SimplePing and traceroute libraries validate the 20-byte IPv4
+// header, the caller's original 16-bit ICMP identifier, and the RFC 1071 ICMP checksum.
+struct IcmpSocket {
+  int fd = -1;
+  uint16_t guest_id = 0;     // network byte order bytes as sent by guest
+  uint16_t last_seq = 0;     // network byte order bytes as sent by guest
+  uint32_t last_dst_ip = 0;  // network byte order IPv4 destination
+  bool hdrincl = false;
+};
+std::mutex g_icmp_lock;
+std::vector<IcmpSocket> g_icmp_sockets;
+std::atomic<bool> g_has_icmp{false};
+
+bool is_icmp_v4_fd(int fd) {
+  if (!g_has_icmp.load(std::memory_order_acquire) || fd < 0) return false;
+  std::lock_guard<std::mutex> hold(g_icmp_lock);
+  for (const auto& s : g_icmp_sockets)
+    if (s.fd == fd) return true;
+  return false;
+}
+
+void icmp_register(int fd) {
+  if (fd < 0) return;
+  std::lock_guard<std::mutex> hold(g_icmp_lock);
+  for (auto& s : g_icmp_sockets) {
+    if (s.fd == fd) {
+      s = {fd, 0, 0, 0, false};
+      return;
+    }
+  }
+  g_icmp_sockets.push_back({fd, 0, 0, 0, false});
+  g_has_icmp.store(true, std::memory_order_release);
+}
+
+void icmp_close(int fd) {
+  if (!g_has_icmp.load(std::memory_order_acquire) || fd < 0) return;
+  std::lock_guard<std::mutex> hold(g_icmp_lock);
+  std::erase_if(g_icmp_sockets, [fd](const IcmpSocket& s) { return s.fd == fd; });
+  if (g_icmp_sockets.empty()) g_has_icmp.store(false, std::memory_order_release);
+}
+
+void icmp_duplicate(int from, int to) {
+  if (!g_has_icmp.load(std::memory_order_acquire) || from == to || from < 0 || to < 0) return;
+  std::lock_guard<std::mutex> hold(g_icmp_lock);
+  IcmpSocket copy{};
+  bool found = false;
+  for (const auto& s : g_icmp_sockets) {
+    if (s.fd == from) {
+      copy = s;
+      copy.fd = to;
+      found = true;
+      break;
+    }
+  }
+  if (!found) return;
+  for (auto& s : g_icmp_sockets) {
+    if (s.fd == to) {
+      s = copy;
+      return;
+    }
+  }
+  g_icmp_sockets.push_back(copy);
+}
+
+void icmp_set_hdrincl(int fd, bool on) {
+  if (!g_has_icmp.load(std::memory_order_acquire)) return;
+  std::lock_guard<std::mutex> hold(g_icmp_lock);
+  for (auto& s : g_icmp_sockets)
+    if (s.fd == fd) s.hdrincl = on;
+}
+
+bool icmp_get_hdrincl(int fd) {
+  if (!g_has_icmp.load(std::memory_order_acquire)) return false;
+  std::lock_guard<std::mutex> hold(g_icmp_lock);
+  for (const auto& s : g_icmp_sockets)
+    if (s.fd == fd) return s.hdrincl;
+  return false;
+}
+
+uint16_t rfc1071_checksum(const uint8_t* data, size_t len) {
+  uint32_t sum = 0;
+  size_t i = 0;
+  for (; i + 1 < len; i += 2) {
+    uint16_t word = 0;
+    memcpy(&word, data + i, 2);
+    sum += word;
+  }
+  if (i < len) {
+    uint16_t tail = data[i];
+    sum += tail;
+  }
+  while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
+  return static_cast<uint16_t>(~sum);
+}
+
+void write_ipv4_hdr(uint8_t* hdr, uint16_t total_len, uint8_t ttl, uint32_t src_be, uint32_t dst_be) {
+  memset(hdr, 0, 20);
+  hdr[0] = 0x45;
+  uint16_t tot_be = htons(total_len);
+  memcpy(hdr + 2, &tot_be, 2);
+  hdr[8] = ttl ? ttl : 64;
+  hdr[9] = IPPROTO_ICMP;
+  memcpy(hdr + 12, &src_be, 4);
+  memcpy(hdr + 16, &dst_be, 4);
+  uint16_t csum = rfc1071_checksum(hdr, 20);
+  memcpy(hdr + 10, &csum, 2);
+}
+
+ssize_t icmp_send_packet(int fd, const uint8_t* buf, size_t len, int flags,
+                         const sockaddr* dst, socklen_t dst_len) {
+  const uint8_t* payload = buf;
+  size_t plen = len;
+  bool stripped_ip = false;
+  if (plen >= 28 && (payload[0] & 0xf0) == 0x40) {
+    size_t ihl = static_cast<size_t>(payload[0] & 0x0f) * 4;
+    if (ihl >= 20 && ihl + 8 <= plen && payload[9] == IPPROTO_ICMP) {
+      payload += ihl;
+      plen -= ihl;
+      stripped_ip = true;
+    }
+  }
+  uint32_t dst_ip = 0;
+  if (dst && dst_len >= sizeof(sockaddr_in) && dst->sa_family == AF_INET) {
+    dst_ip = reinterpret_cast<const sockaddr_in*>(dst)->sin_addr.s_addr;
+  } else {
+    sockaddr_in peer{};
+    socklen_t pl = sizeof peer;
+    if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &pl) == 0 && peer.sin_family == AF_INET)
+      dst_ip = peer.sin_addr.s_addr;
+  }
+  if (plen >= 8) {
+    uint16_t gid = 0, gseq = 0;
+    memcpy(&gid, payload + 4, 2);
+    memcpy(&gseq, payload + 6, 2);
+    std::lock_guard<std::mutex> hold(g_icmp_lock);
+    for (auto& s : g_icmp_sockets) {
+      if (s.fd == fd) {
+        s.guest_id = gid;
+        s.last_seq = gseq;
+        if (dst_ip) s.last_dst_ip = dst_ip;
+        break;
+      }
+    }
+  }
+  ssize_t r = sendto(fd, payload, plen, flags, dst, dst_len);
+  if (r >= 0 && stripped_ip) return static_cast<ssize_t>(len);
+  return r;
+}
+
+ssize_t icmp_recv_packet(int fd, uint8_t* dst_buf, size_t dst_cap, int flags,
+                         sockaddr_storage* peer_out, socklen_t* peer_len_out) {
+  uint16_t guest_id = 0, last_seq = 0;
+  uint32_t last_dst_ip = 0;
+  {
+    std::lock_guard<std::mutex> hold(g_icmp_lock);
+    for (const auto& s : g_icmp_sockets) {
+      if (s.fd == fd) {
+        guest_id = s.guest_id;
+        last_seq = s.last_seq;
+        last_dst_ip = s.last_dst_ip;
+        break;
+      }
+    }
+  }
+
+  uint8_t raw[2048];
+  sockaddr_storage src_sa{};
+  iovec iov{raw, sizeof raw};
+  alignas(cmsghdr) uint8_t cbuf[128] = {};
+  msghdr msg{};
+  msg.msg_name = &src_sa;
+  msg.msg_namelen = sizeof src_sa;
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = cbuf;
+  msg.msg_controllen = sizeof cbuf;
+
+  ssize_t r = recvmsg(fd, &msg, flags);
+  int saved_err = r < 0 ? errno : 0;
+  // When IP_RECVERR is enabled, an intermediate router's ICMP Time Exceeded sits in MSG_ERRQUEUE
+  // and may also leave a pending socket error on normal recvmsg; check MSG_ERRQUEUE first.
+  if (r < 0) {
+    sockaddr_storage err_sa{};
+    uint8_t err_payload[256];
+    iovec eiov{err_payload, sizeof err_payload};
+    alignas(cmsghdr) uint8_t ecbuf[256] = {};
+    msghdr emsg{};
+    emsg.msg_name = &err_sa;
+    emsg.msg_namelen = sizeof err_sa;
+    emsg.msg_iov = &eiov;
+    emsg.msg_iovlen = 1;
+    emsg.msg_control = ecbuf;
+    emsg.msg_controllen = sizeof ecbuf;
+    ssize_t er = recvmsg(fd, &emsg, MSG_ERRQUEUE | MSG_DONTWAIT | ((flags & MSG_PEEK) ? MSG_PEEK : 0));
+    if (er >= 0) {
+      for (cmsghdr* c = CMSG_FIRSTHDR(&emsg); c; c = CMSG_NXTHDR(&emsg, c)) {
+        if (c->cmsg_level == SOL_IP && c->cmsg_type == IP_RECVERR &&
+            c->cmsg_len >= CMSG_LEN(sizeof(sock_extended_err))) {
+          const auto* ee = reinterpret_cast<const sock_extended_err*>(CMSG_DATA(c));
+          if (ee->ee_origin == SO_EE_ORIGIN_ICMP) {
+            const sockaddr* off = SO_EE_OFFENDER(ee);
+            uint32_t off_ip = 0;
+            if (off && off->sa_family == AF_INET) {
+              const auto* sin = reinterpret_cast<const sockaddr_in*>(off);
+              off_ip = sin->sin_addr.s_addr;
+              if (peer_out && peer_len_out) {
+                memset(peer_out, 0, sizeof *peer_out);
+                memcpy(peer_out, sin, sizeof *sin);
+                *peer_len_out = sizeof *sin;
+              }
+            }
+            uint32_t local_ip = net_ipv4_source();
+            if (!local_ip) local_ip = htonl(0x7f000001u);
+            uint8_t pkt[56] = {};
+            write_ipv4_hdr(pkt, 56, 64, off_ip, local_ip);
+            pkt[20] = ee->ee_type;
+            pkt[21] = ee->ee_code;
+            write_ipv4_hdr(pkt + 28, 28, 1, local_ip, last_dst_ip ? last_dst_ip : off_ip);
+            pkt[48] = 8;  // original ICMP Echo Request
+            pkt[49] = 0;
+            memcpy(pkt + 52, &guest_id, 2);
+            memcpy(pkt + 54, &last_seq, 2);
+            uint16_t inner_csum = rfc1071_checksum(pkt + 48, 8);
+            memcpy(pkt + 50, &inner_csum, 2);
+            uint16_t outer_csum = rfc1071_checksum(pkt + 20, 36);
+            memcpy(pkt + 22, &outer_csum, 2);
+            size_t copy_n = std::min<size_t>(dst_cap, sizeof pkt);
+            if (copy_n && dst_buf) memcpy(dst_buf, pkt, copy_n);
+            return static_cast<ssize_t>(copy_n);
+          }
+        }
+      }
+    }
+    // If normal recvmsg only returned the transient error from IP_RECVERR, retry once for any
+    // queued Echo Reply behind it.
+    if (saved_err == EHOSTUNREACH || saved_err == ENETUNREACH || saved_err == ETIMEDOUT ||
+        saved_err == ECONNREFUSED || saved_err == EPROTO) {
+      msg.msg_namelen = sizeof src_sa;
+      msg.msg_controllen = sizeof cbuf;
+      r = recvmsg(fd, &msg, flags);
+      if (r < 0) saved_err = errno;
+    }
+    if (r < 0) {
+      errno = saved_err;
+      return -1;
+    }
+  }
+
+  uint8_t ttl = 64;
+  for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+    if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TTL && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+      int t = 0;
+      memcpy(&t, CMSG_DATA(c), sizeof t);
+      if (t > 0 && t <= 255) ttl = static_cast<uint8_t>(t);
+    }
+  }
+  if (r >= 8) {
+    memcpy(raw + 4, &guest_id, 2);
+    raw[2] = 0;
+    raw[3] = 0;
+    uint16_t csum = rfc1071_checksum(raw, static_cast<size_t>(r));
+    memcpy(raw + 2, &csum, 2);
+  }
+  uint32_t src_ip = 0;
+  if (src_sa.ss_family == AF_INET) {
+    src_ip = reinterpret_cast<const sockaddr_in&>(src_sa).sin_addr.s_addr;
+    if (peer_out && peer_len_out) {
+      memcpy(peer_out, &src_sa, sizeof(sockaddr_in));
+      *peer_len_out = sizeof(sockaddr_in);
+    }
+  }
+  uint32_t local_ip = (ntohl(src_ip) >> 24) == 127 ? htonl(0x7f000001u) : net_ipv4_source();
+  if (!local_ip) local_ip = htonl(0x7f000001u);
+
+  uint8_t ip_hdr[20];
+  write_ipv4_hdr(ip_hdr, static_cast<uint16_t>(20 + r), ttl, src_ip, local_ip);
+  const size_t total = 20 + static_cast<size_t>(r);
+  const size_t copy_h = std::min<size_t>(dst_cap, 20);
+  if (copy_h && dst_buf) memcpy(dst_buf, ip_hdr, copy_h);
+  if (dst_cap > 20 && dst_buf) {
+    const size_t copy_b = std::min<size_t>(dst_cap - 20, static_cast<size_t>(r));
+    memcpy(dst_buf + 20, raw, copy_b);
+  }
+  return static_cast<ssize_t>(std::min<size_t>(dst_cap, total));
+}
 
 uint32_t wan_ifindex() { return wifi::enabled() ? kWanInterfaceIndex : kInterfaceIndex; }
 bool valid_guest_ifindex(uint32_t idx) {
@@ -996,10 +1287,21 @@ struct Address {
     char name[kDarwinUnixPath + 1];
     memcpy(name, guest, n);
     name[n] = 0;
-    char ignored[path::kMax], resolved[path::kMax];
-    if (int e = path::resolve(name, !for_bind, ignored, resolved)) return e;
-    std::string host(path::root(), path::root_len());
-    host += resolved;
+    std::string host;
+    if (g_bt_socket[0] != '\0' &&
+        (strcmp(name, "/private/var/run/idroid-bt.sock") == 0 ||
+         strcmp(name, "/var/run/idroid-bt.sock") == 0)) {
+      host = g_bt_socket;
+    } else {
+      char ignored[path::kMax], resolved[path::kMax] = {};
+      if (int e = path::resolve(name, !for_bind, ignored, resolved)) return e;
+      if (g_bt_socket[0] != '\0' && strcmp(resolved, "/private/var/run/idroid-bt.sock") == 0) {
+        host = g_bt_socket;
+      } else {
+        host.assign(path::root(), path::root_len());
+        host += resolved;
+      }
+    }
     if (host.size() < sizeof un.sun_path) {
       memcpy(un.sun_path, host.c_str(), host.size() + 1);
       len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + host.size() + 1);
@@ -1056,7 +1358,11 @@ struct Address {
     size_t have = len > offsetof(sockaddr_un, sun_path) ? len - offsetof(sockaddr_un, sun_path) : 0;
     std::string_view host(un.sun_path, strnlen(un.sun_path, have));
     std::string_view root(path::root(), path::root_len());
-    if (!host.empty() && host.starts_with(root) &&
+    if (!host.empty() && g_bt_socket[0] != '\0' && host == g_bt_socket) {
+      static constexpr std::string_view kBtGuest = "/private/var/run/idroid-bt.sock";
+      memcpy(out + 2, kBtGuest.data(), kBtGuest.size());
+      n = static_cast<uint32_t>(2 + kBtGuest.size() + 1);
+    } else if (!host.empty() && host.starts_with(root) &&
         (host.size() == root.size() || host[root.size()] == '/')) {
       std::string_view guest = host.substr(root.size());
       if (guest.empty()) guest = "/";
@@ -1400,6 +1706,19 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       }
       return net_ctl_write(fd, flat.data(), flat.size());
     }
+    if (is_icmp_v4_fd(fd)) {
+      std::vector<uint8_t> flat;
+      for (int32_t i = 0; i < h.count; ++i) {
+        if (h.iov[i].iov_len > 65536 - flat.size()) return Sys::fail(d::EINVAL_);
+        const auto* p = static_cast<const uint8_t*>(h.iov[i].iov_base);
+        flat.insert(flat.end(), p, p + h.iov[i].iov_len);
+      }
+      if (h.name && !lo_routed(peer)) maybe_bind_wifi_if(fd, peer.ptr());
+      int sflags = flags | MSG_NOSIGNAL;
+      ssize_t sr = icmp_send_packet(fd, flat.data(), flat.size(), sflags,
+                                    h.name ? peer.ptr() : nullptr, h.name ? peer.len : 0);
+      return host(sr);
+    }
     if (h.control && h.control_len) {
       if (int e = control_to_host(h.control, h.control_len, control)) return Sys::fail(e);
       msg.msg_control = control.empty() ? nullptr : control.data();
@@ -1413,6 +1732,35 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     long r = sendmsg(fd, &msg, sflags);
     if (r < 0 && !h.name && net_lo_reconnect(fd)) r = sendmsg(fd, &msg, sflags);
     return lo_sent(peer, dgram, r, size);
+  }
+  if (is_icmp_v4_fd(fd)) {
+    size_t total_cap = 0;
+    for (int32_t i = 0; i < h.count; ++i) total_cap += h.iov[i].iov_len;
+    std::vector<uint8_t> flat(std::min<size_t>(total_cap, 2068u));
+    sockaddr_storage icmp_peer{};
+    socklen_t icmp_peer_len = 0;
+    ssize_t ir = icmp_recv_packet(fd, flat.data(), flat.size(), flags, &icmp_peer, &icmp_peer_len);
+    if (ir < 0) return Sys::fail(d::err(errno));
+    size_t rem = static_cast<size_t>(ir), off = 0;
+    for (int32_t i = 0; i < h.count && rem > 0; ++i) {
+      if (!h.iov[i].iov_len) continue;
+      uint64_t base = reinterpret_cast<uint64_t>(h.iov[i].iov_base);
+      size_t chunk = std::min(rem, h.iov[i].iov_len);
+      if (!copy_out(base, flat.data() + off, chunk)) {
+        memobj::prepare_write(base, chunk);
+        if (!copy_out(base, flat.data() + off, chunk)) return Sys::fail(d::EFAULT_);
+      }
+      off += chunk;
+      rem -= chunk;
+    }
+    if (h.name && icmp_peer_len > 0) {
+      memcpy(&peer.storage, &icmp_peer, icmp_peer_len);
+      peer.len = icmp_peer_len;
+      peer.write(gp<void>(h.name), &h.name_len);
+    }
+    h.control_len = 0;
+    h.flags = 0;
+    return Sys::ok(off);
   }
   uint32_t control_room = h.control ? h.control_len : 0;
   if (control_room) {
@@ -1447,6 +1795,22 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
 }
 
 Sys open_socket(int domain, int type, int protocol) {
+  if (domain == 2 && (type == SOCK_DGRAM || type == SOCK_RAW) && protocol == IPPROTO_ICMP) {
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    if (fd >= 0) {
+      int one = 1;
+      setsockopt(fd, IPPROTO_IP, IP_RECVTTL, &one, sizeof one);
+      setsockopt(fd, IPPROTO_IP, IP_RECVERR, &one, sizeof one);
+      set_inert_ctl(fd, false);
+      icmp_register(fd);
+    }
+    return host(fd);
+  }
+  if (domain == 30 && (type == SOCK_DGRAM || type == SOCK_RAW) && protocol == IPPROTO_ICMPV6) {
+    int fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
+    if (fd >= 0) set_inert_ctl(fd, false);
+    return host(fd);
+  }
   if (domain == 2 || domain == 30) {
     if ((type != SOCK_STREAM && type != SOCK_DGRAM) ||
         (protocol && protocol != IPPROTO_TCP && protocol != IPPROTO_UDP))
@@ -1820,8 +2184,18 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
   } else if (level == IPPROTO_IP) {
     switch (opt) {
+      case 2: {  // Darwin IP_HDRINCL
+        if (!get) {
+          int val = 0;
+          if (a[4] >= 4 && copy_in(&val, a[3], 4)) icmp_set_hdrincl(fd, val != 0);
+          return Sys::ok();
+        }
+        int val = icmp_get_hdrincl(fd) ? 1 : 0;
+        return option_result(a, val);
+      }
       case 3: opt = IP_TOS; break;
       case 4: opt = IP_TTL; break;
+      case 24: opt = IP_RECVTTL; break;
       case 9: {  // Darwin IP_MULTICAST_IF -> Linux IP_MULTICAST_IF (32) on Wi-Fi
         if (get) { policy = true; break; }
         bind_fd_to_wifi_network(fd);
@@ -2578,9 +2952,19 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
   return Sys::fail(d::EBADF_);
 }
 
+void set_bt_socket(const char* host_path) {
+  if (!host_path) return;
+  snprintf(g_bt_socket, sizeof g_bt_socket, "%s", host_path);
+}
+
+bool icmp_poll_err_is_readable(int fd) {
+  return is_icmp_v4_fd(fd);
+}
+
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
   ctl_close(fd);
+  icmp_close(fd);
   wifi::on_fd_closed(fd);
   if (!g_has_necp) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
@@ -2600,6 +2984,7 @@ void net_fd_closed(int fd) {
 }
 
 void necp_duplicated(int from, int to, bool clofork, bool fileport) {
+  icmp_duplicate(from, to);
   if (!g_has_necp || from == to) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (auto* desc = necp_descriptor(from)) desc->fds.push_back({to, clofork, fileport});
@@ -2841,12 +3226,29 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       Address addr;
       ssize_t r;
       if (recv) {
-        auto receive = [&] {
-          return recvfrom(fd, gp<void>(a[1]), a[2], message_flags(a[3]),
-                          dst ? addr.ptr() : nullptr, dst ? &addr.len : nullptr);
-        };
-        r = receive();
-        if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2])) r = receive();
+        if (is_icmp_v4_fd(fd)) {
+          if (a[2] && !vm::range_in_guest(a[1], a[2])) {
+            *out = Sys::fail(d::EFAULT_);
+            return true;
+          }
+          if (a[2]) memobj::prepare_write(a[1], a[2]);
+          sockaddr_storage icmp_peer{};
+          socklen_t icmp_peer_len = 0;
+          r = icmp_recv_packet(fd, a[2] ? gp<uint8_t>(a[1]) : nullptr, a[2],
+                               message_flags(a[3]), dst ? &icmp_peer : nullptr,
+                               dst ? &icmp_peer_len : nullptr);
+          if (r >= 0 && dst && icmp_peer_len > 0) {
+            memcpy(&addr.storage, &icmp_peer, icmp_peer_len);
+            addr.len = icmp_peer_len;
+          }
+        } else {
+          auto receive = [&] {
+            return recvfrom(fd, gp<void>(a[1]), a[2], message_flags(a[3]),
+                            dst ? addr.ptr() : nullptr, dst ? &addr.len : nullptr);
+          };
+          r = receive();
+          if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2])) r = receive();
+        }
       } else {
         r = n == B_getpeername ? getpeername(fd, addr.ptr(), &addr.len)
                               : getsockname(fd, addr.ptr(), &addr.len);
@@ -2872,6 +3274,15 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!e && a[4]) {
         e = lo_route(fd, addr, false, &done);
         if (!e && !lo_routed(addr)) maybe_bind_wifi_if(fd, addr.ptr());
+      }
+      if (!e && is_icmp_v4_fd(fd)) {
+        if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
+        if (a[2] && !vm::range_in_guest(a[1], a[2])) { *out = Sys::fail(d::EFAULT_); return true; }
+        int sflags = MSG_NOSIGNAL | message_flags(a[3]);
+        ssize_t sr = icmp_send_packet(fd, gp<const uint8_t>(a[1]), a[2], sflags,
+                                      a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0);
+        *out = host(sr);
+        return true;
       }
       bool dgram = !e && local_dgram(fd);
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);

@@ -61,6 +61,12 @@
 // charge left in mAh and the charge cycles (-1 each: not known). The first process (launchd)
 // serves it from the start: a process reads whether there is a battery once (MobileGestalt's
 // gas-gauge-battery, from BatteryInstalled), so the first reading must come before them.
+// The same link carries 48-byte location fixes (kernel/sensors.h) when they update:
+//   u32 'IDLC', f64 latitude, f64 longitude (degrees, WGS 84), f32 altitude (m, NaN: not
+//   known), f32 horizontal accuracy (m), f32 vertical accuracy, f32 speed (m/s),
+//   f32 course (degrees; each of the last three < 0: not known), i64 when Android made
+//   the fix (ns of CLOCK_BOOTTIME, Location.getElapsedRealtimeNanos).
+// An ikernel that does not know a record's magic ends the connection; the app connects again.
 //
 // The camera LED torch uses a second Unix socket in the Android app's private directory
 // (--torch-socket, served from the first process). Client (Android's TorchLink) to server,
@@ -94,6 +100,10 @@ struct Input {
   uint64_t time_ns;  // touch, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);
+
+// Allocates shared sensor-rate table before the first fork so child processes (e.g. locationd)
+// immediately wake the panel server (backboardd) when setting ReportInterval.
+void init();
 
 // Starts serving (once per process). Input goes to the sink, on the link's thread.
 void start();

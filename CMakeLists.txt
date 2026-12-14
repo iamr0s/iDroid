@@ -46,6 +46,7 @@ add_executable(ikernel
   kernel/memobj.cpp
   kernel/iokit.cpp
   kernel/battery.cpp
+  kernel/sensors.cpp
   kernel/torch.cpp
   kernel/usbmux.cpp
   kernel/wifi.cpp

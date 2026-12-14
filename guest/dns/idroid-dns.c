@@ -403,8 +403,10 @@ static int serve_queries(void) {
 typedef void* (*fn_cfstr_create_t)(void*, const char*, uint32_t);
 typedef void* (*fn_cfarr_create_t)(void*, const void**, long, const void*);
 typedef long (*fn_cfarr_count_t)(void*);
+typedef const void* (*fn_cfarr_val_t)(void*, long);
 typedef void* (*fn_cfdict_create_t)(void*, const void**, const void**, long, const void*, const void*);
 typedef const void* (*fn_cfdict_get_t)(void*, const void*);
+typedef uint8_t (*fn_cfequal_t)(const void*, const void*);
 typedef void (*fn_cfrel_t)(void*);
 typedef void* (*fn_sc_create_t)(void*, void*, void (*)(void*, void*, void*), void*);
 typedef void* (*fn_sc_copy_t)(void*, void*);
@@ -446,6 +448,9 @@ static struct {
   void* global_ipv4_key;
   void* global_dns_key;
   void* servers_key;
+  void* pif_key;
+  void* loopback_str;
+  void* if_name_str;
   const void* cf_true;
   const void* arr_cbs;
   const void* dict_kcbs;
@@ -453,8 +458,10 @@ static struct {
   fn_cfstr_create_t cfstr;
   fn_cfarr_create_t cfarr;
   fn_cfarr_count_t cfarr_count;
+  fn_cfarr_val_t cfarr_val;
   fn_cfdict_create_t cfdict;
   fn_cfdict_get_t cfdict_get;
+  fn_cfequal_t cfequal;
   fn_cfrel_t cfrel;
   fn_sc_create_t sc_create;
   fn_sc_copy_t sc_copy;
@@ -573,23 +580,41 @@ static int ensure_store(void) {
   return 1;
 }
 
+static int dns_dict_points_to_loopback(void* dict) {
+  if (!dict) return 0;
+  const void* arr = g_sc.cfdict_get(dict, g_sc.servers_key);
+  if (!arr || g_sc.cfarr_count((void*)arr) <= 0) return 0;
+  if (!g_sc.cfarr_val || !g_sc.cfequal || !g_sc.loopback_str) return 1;
+  const void* first = g_sc.cfarr_val((void*)arr, 0);
+  return (first && g_sc.cfequal(first, g_sc.loopback_str)) ? 1 : 0;
+}
+
 static int service_still_published(void) {
   void* dns = g_sc.sc_copy(g_sc.store, g_sc.svc_dns_key);
   if (!dns) return 0;
-  const void* arr = g_sc.cfdict_get(dns, g_sc.servers_key);
-  int ok = (arr && g_sc.cfarr_count((void*)arr) > 0) ? 1 : 0;
+  int ok = dns_dict_points_to_loopback(dns);
   g_sc.cfrel(dns);
   if (!ok) return 0;
+
   void* ipv4 = g_sc.sc_copy(g_sc.store, g_sc.svc_ipv4_key);
   if (!ipv4) return 0;
   g_sc.cfrel(ipv4);
+
   void* gdns = g_sc.sc_copy(g_sc.store, g_sc.global_dns_key);
   if (!gdns) return 0;
+  int g_dns_ok = dns_dict_points_to_loopback(gdns);
   g_sc.cfrel(gdns);
+  if (!g_dns_ok) return 0;
+
   void* gipv4 = g_sc.sc_copy(g_sc.store, g_sc.global_ipv4_key);
   if (!gipv4) return 0;
+  int g_ipv4_ok = 1;
+  if (g_sc.pif_key && g_sc.if_name_str && g_sc.cfequal) {
+    const void* pif = g_sc.cfdict_get(gipv4, g_sc.pif_key);
+    g_ipv4_ok = (pif && g_sc.cfequal(pif, g_sc.if_name_str)) ? 1 : 0;
+  }
   g_sc.cfrel(gipv4);
-  return 1;
+  return g_ipv4_ok;
 }
 
 static void ensure_resolv_files(void) {
@@ -910,7 +935,9 @@ static void start_service_publisher(void) {
     g_sc.dict_kcbs = dlsym(h_cf, "kCFTypeDictionaryKeyCallBacks");
     g_sc.dict_vcbs = dlsym(h_cf, "kCFTypeDictionaryValueCallBacks");
     g_sc.cfarr_count = (fn_cfarr_count_t)dlsym(h_cf, "CFArrayGetCount");
+    g_sc.cfarr_val = (fn_cfarr_val_t)dlsym(h_cf, "CFArrayGetValueAtIndex");
     g_sc.cfdict_get = (fn_cfdict_get_t)dlsym(h_cf, "CFDictionaryGetValue");
+    g_sc.cfequal = (fn_cfequal_t)dlsym(h_cf, "CFEqual");
     g_sc.cfrel = (fn_cfrel_t)dlsym(h_cf, "CFRelease");
     const void** cf_true_ptr = (const void**)dlsym(h_cf, "kCFBooleanTrue");
     g_sc.cf_true = cf_true_ptr ? *cf_true_ptr : NULL;
@@ -945,6 +972,9 @@ static void start_service_publisher(void) {
     g_sc.global_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Global/IPv4", kUtf8);
     g_sc.global_dns_key = g_sc.cfstr(NULL, "State:/Network/Global/DNS", kUtf8);
     g_sc.servers_key = g_sc.cfstr(NULL, "ServerAddresses", kUtf8);
+    g_sc.pif_key = g_sc.cfstr(NULL, "PrimaryInterface", kUtf8);
+    g_sc.loopback_str = g_sc.cfstr(NULL, "127.0.0.1", kUtf8);
+    g_sc.if_name_str = g_sc.cfstr(NULL, g_sc.if_name, kUtf8);
 
     if (!g_sc.store_name || !g_sc.svc_ipv4_key || !g_sc.svc_dns_key ||
         !g_sc.global_ipv4_key || !g_sc.global_dns_key || !g_sc.servers_key) {

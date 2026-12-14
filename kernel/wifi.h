@@ -51,9 +51,15 @@ struct Report {
   uint32_t host_ifindex;  // host Linux Wi-Fi interface index (e.g. wlan0), 0 if unknown
   int32_t assoc_result;   // 0 = idle/in-progress, 1 = associated, 2 = failed
   uint32_t assoc_seq;     // sequence of last completed ASSOCIATE command, 0 if none
-  uint8_t reserved[8];
+  uint8_t has_hw_mac;     // 1 = hw_mac[6] carries active host wlan0 STA MAC
+  uint8_t hw_mac[6];      // active host wlan0 STA MAC for Wireless CarPlay en0 alignment
+  uint8_t reserved[1];
 };
 static_assert(sizeof(Report) == 112);
+
+// Flag set on Command::arg (ASSOCIATE) when Command::psk holds a 64-hex-char raw 32-byte PMK
+// (derived via PBKDF2-SHA1 by iOS wifid) rather than a raw ASCII passphrase.
+inline constexpr uint32_t kAssocArgRawHexPmk = 0x80000000u;
 
 // One nearby AP in an 'IDWS' scan batch (u32 'IDWS', u32 scan_seq, u32 count, ScanEntry[count]).
 struct ScanEntry {

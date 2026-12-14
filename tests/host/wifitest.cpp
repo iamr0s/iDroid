@@ -28,6 +28,7 @@
 #include "../../kernel/battery.h"
 #include "../../kernel/darwin.h"
 #include "../../kernel/hostlink.h"
+#include "../../kernel/sensors.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/torch.h"
 #include "../../kernel/trap.h"
@@ -62,6 +63,10 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(voi
 namespace battery {
 void report(const Report&) {}
 }  // namespace battery
+
+namespace sensors {
+void report_location(const Report&) {}
+}  // namespace sensors
 
 namespace torch {
 void set_bridge_enabled() {}
@@ -566,6 +571,16 @@ void test_scans_commands_and_ipv6() {
   check(a80211_get(390, sr.data(), static_cast<uint32_t>(sr.size())).err == darwin::EIO_,
         "BATCH_SCAN_RESULT (390) returns EIO");
 
+  // 1b. Subsequent SCAN_REQ (10) when scan table is already populated emits immediate 0ms SCAN_DONE
+  //     and debounces redundant host kCmdScan within 4000 ms.
+  check(!a80211_set(10, nullptr, 0).err, "cached SCAN_REQ accepted");
+  bool saw_instant_scan_done = false;
+  while (recv_kev(fd_80211, &msg, 50)) {
+    if (msg.event_code == 10) saw_instant_scan_done = true;
+  }
+  check(saw_instant_scan_done, "cached SCAN_REQ emits immediate 0ms SCAN_DONE");
+  check(!recv_cmd(pair[1], &cmd, 50), "cached SCAN_REQ debounces redundant host kCmdScan");
+
   // 2. SIOCSA80211(22) DISASSOCIATE + SIOCSA80211(20) ASSOCIATE (wrong password -> result 2, then join + fe80::).
   check(!a80211_set(22, nullptr, 0).err, "DISASSOCIATE accepted");
   check(recv_cmd(pair[1], &cmd) && cmd.op == wifi::kCmdDisassociate,
@@ -624,6 +639,44 @@ void test_scans_commands_and_ipv6() {
   check(recv_kev(fd_inet6, &msg, 400) && msg.kev_class == 1 && msg.kev_subclass == 6 &&
             msg.event_code == 4 && msg.total_size == 192,
         "KEV_INET6_NEW_LL_ADDR delivered with 192-byte packet");
+
+  // 2b. Verify 32-byte binary PBKDF2-SHA1 PMK (APPLE80211_CIPHER_PMK = 6, with trailing 0x00 bytes)
+  //     is encoded as 64 hex chars with kAssocArgRawHexPmk and active wlan0 hw_mac syncs wifi::mac().
+  std::vector<uint8_t> pmk_req(0x290, 0);
+  uint32_t auth_wpa2 = 8, vlen = 7, pmk_len = 32, pmk_cipher = 6;
+  const uint8_t raw_pmk[32] = {
+      0xde, 0xad, 0xbe, 0xef, 0x00, 0x11, 0x22, 0x33,
+      0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+      0xcc, 0xdd, 0xee, 0xff, 0x01, 0x23, 0x45, 0x67,
+      0x89, 0xab, 0xcd, 0xef, 0x10, 0x20, 0x00, 0x00,
+  };
+  memcpy(pmk_req.data() + 0x00, &ver1, 4);
+  memcpy(pmk_req.data() + 0x0c, &auth_wpa2, 4);
+  memcpy(pmk_req.data() + 0x10, &vlen, 4);
+  memcpy(pmk_req.data() + 0x14, "VoIP::1", 7);
+  memcpy(pmk_req.data() + 0x3c, &kver, 4);
+  memcpy(pmk_req.data() + 0x40, &pmk_len, 4);
+  memcpy(pmk_req.data() + 0x44, &pmk_cipher, 4);
+  memcpy(pmk_req.data() + 0x4c, raw_pmk, 32);
+  check(!a80211_set(20, pmk_req.data(), static_cast<uint32_t>(pmk_req.size())).err,
+        "ASSOCIATE with 32-byte binary PMK accepted");
+  check(recv_cmd(pair[1], &cmd) && cmd.op == wifi::kCmdAssociate &&
+            (cmd.arg & wifi::kAssocArgRawHexPmk) != 0 &&
+            (cmd.arg & ~wifi::kAssocArgRawHexPmk) == 8 &&
+            cmd.ssid_len == 7 && memcmp(cmd.ssid, "VoIP::1", 7) == 0 &&
+            cmd.psk_len == 64 &&
+            memcmp(cmd.psk, "deadbeef00112233445566778899aabbccddeeff0123456789abcdef10200000", 64) == 0,
+        "32-byte binary PMK (including trailing 0x00) encodes cleanly to 64-hex with kAssocArgRawHexPmk");
+
+  wifi::Report mac_rep = make_report("VoIP::1", wifi::kSecWpa2Psk, 5220, htonl(0xc0a80664u));
+  mac_rep.has_hw_mac = 1;
+  const uint8_t kHostWlanMac[6] = {0x3c, 0x28, 0x6d, 0x11, 0x22, 0x33};
+  memcpy(mac_rep.hw_mac, kHostWlanMac, 6);
+  mac_rep.assoc_result = 1;
+  mac_rep.assoc_seq = cmd.seq;
+  check(send_framed_report(pair[1], mac_rep), "send report with host wlan0 hw_mac");
+  usleep(50000);
+  check(memcmp(wifi::mac(), kHostWlanMac, 6) == 0, "wifi::mac() tracks active host wlan0 STA MAC");
 
   // 3. SIOCSA80211(19) POWER OFF forwards kCmdSetPower(0).
   uint32_t pwr_off[3] = {1, 1, 0};

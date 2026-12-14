@@ -941,6 +941,14 @@ int apply(int kq, const Kev& c) {
         unwatch_edge(k);
         epoll_arm(i);
       }
+    } else if ((c.filter == EVFILT_READ || c.filter == EVFILT_WRITE) &&
+               k.edge_fd >= 0 && k.edge_token != 0 &&
+               !waiting_socket(static_cast<int>(k.kev.ident))) {
+      // Re-adding an existing EV_CLEAR filter re-evaluates readiness in XNU (f_touch).
+      epoll_event ev{};
+      ev.events = epoll_events(k) | EPOLLET;
+      ev.data.u64 = k.edge_token;
+      epoll_ctl(g_epoll, EPOLL_CTL_MOD, k.edge_fd, &ev);
     }
     k.kev.udata = c.udata;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & EV_EOF) | c.flags);
@@ -1035,6 +1043,8 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
           int listening = 0;
           socklen_t len = sizeof listening;
           avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+        } else if (avail == 0 && trap::icmp_poll_err_is_readable(fd)) {
+          avail = 56;
         }
       } else {
         // XNU filt_sowrite_common reports free send-buffer space (sbspace); libdispatch

@@ -241,6 +241,7 @@ typedef struct {
 } RelayPair;
 
 static dispatch_queue_t g_bt_q;
+static dispatch_queue_t g_host_rpc_q;
 static pthread_mutex_t g_cmd_lock;
 static BtDev g_devs[MAX_BT_DEVS];
 static int g_ndevs = 0;
@@ -256,6 +257,7 @@ static volatile int g_sub_connected = 0;
 static uint64_t g_last_state_sync_ms = 0;
 static uint64_t g_last_devs_sync_ms = 0;
 static uint64_t g_last_scan_rpc_ms = 0;
+static volatile uint64_t g_last_connect_fail_ms = 0;
 
 static void maybe_start_carplay_bridge(const BtDev* d);
 static void maybe_start_carplay_bridge_ex(const BtDev* d, bool force);
@@ -318,8 +320,10 @@ static int connect_host_bt(void) {
   memcpy(sun.sun_path, HOST_BT_SOCK_PATH, plen + 1);
   if (connect(fd, (struct sockaddr*)&sun, (uint32_t)sizeof sun) != 0) {
     close(fd);
+    g_last_connect_fail_ms = now_mono_ms();
     return -1;
   }
+  g_last_connect_fail_ms = 0;
   return fd;
 }
 
@@ -382,6 +386,19 @@ static BtPeer* get_or_add_peer(xpc_connection_t conn, bool create) {
 
 static int host_cmd_one_line(const char* cmd, char* out, size_t cap);
 
+static void host_cmd_fire_async(const char* cmd) {
+  if (!cmd || !g_host_rpc_q) return;
+  size_t len = strlen(cmd) + 1;
+  char* copy = (char*)malloc(len);
+  if (!copy) return;
+  memcpy(copy, cmd, len);
+  dispatch_async(g_host_rpc_q, ^{
+    char resp[128];
+    host_cmd_one_line(copy, resp, sizeof resp);
+    free(copy);
+  });
+}
+
 static void stop_host_scan_if_idle(void) {
   int any_scanning = 0;
   for (int i = 0; i < g_npeers; ++i) {
@@ -392,8 +409,7 @@ static void stop_host_scan_if_idle(void) {
   if (!any_scanning && g_scanning) {
     g_scanning = 0;
     g_last_scan_rpc_ms = 0;
-    char resp[128];
-    host_cmd_one_line("SCAN_STOP", resp, sizeof resp);
+    host_cmd_fire_async("SCAN_STOP");
   }
 }
 
@@ -696,62 +712,87 @@ static void refresh_state_from_host_ex(bool force) {
 }
 
 static void refresh_state_from_host(void) {
-  refresh_state_from_host_ex(false);
-}
-
-static void refresh_devices_from_host_ex(bool force) {
+  // Never block XPC replies on g_bt_q: subscribe_thread_main maintains real-time state.
+  if (g_sub_connected) return;
   uint64_t now = now_mono_ms();
-  if (!force) {
-    if (g_sub_connected) return;
-    if (now > 0 && g_last_devs_sync_ms > 0 && (now - g_last_devs_sync_ms) < 3000ULL) return;
+  uint64_t fail_ms = g_last_connect_fail_ms;
+  if (fail_ms > 0 && now >= fail_ms && (now - fail_ms) < 1500ULL) return;
+  if (now > 0 && g_last_state_sync_ms > 0 && (now - g_last_state_sync_ms) < 3000ULL) return;
+  g_last_state_sync_ms = now;
+  if (g_host_rpc_q) {
+    dispatch_async(g_host_rpc_q, ^{
+      refresh_state_from_host_ex(true);
+    });
   }
-  pthread_mutex_lock(&g_cmd_lock);
-  int fd = connect_host_bt();
-  if (fd < 0) {
-    pthread_mutex_unlock(&g_cmd_lock);
-    return;
-  }
-  (void)send(fd, "DEVICES\n", 8, 0);
-  static char buf[16384];
-  size_t total = 0;
-  ssize_t r;
-  while (total + 1 < sizeof buf && (r = recv(fd, buf + total, sizeof buf - 1 - total, 0)) > 0) {
-    total += (size_t)r;
-    buf[total] = '\0';
-    if (strstr(buf, "OK DEVICES") || strstr(buf, "ERR ")) break;
-  }
-  close(fd);
-  pthread_mutex_unlock(&g_cmd_lock);
-
-  char* p = buf;
-  while (*p) {
-    char* nl = strchr(p, '\n');
-    if (nl) *nl = '\0';
-    size_t l = strlen(p);
-    if (l > 0 && p[l - 1] == '\r') p[l - 1] = '\0';
-    if (strncmp(p, "DEV ", 4) == 0) {
-      parse_dev_line(p + 4, false);
-    }
-    if (!nl) break;
-    p = nl + 1;
-  }
-  g_last_devs_sync_ms = now_mono_ms();
 }
 
 static void refresh_devices_from_host(void) {
-  refresh_devices_from_host_ex(false);
+  // Never block XPC replies on g_bt_q: subscribe_thread_main streams real-time EVENT_DEV updates.
+  if (g_sub_connected) return;
+  uint64_t now = now_mono_ms();
+  uint64_t fail_ms = g_last_connect_fail_ms;
+  if (fail_ms > 0 && now >= fail_ms && (now - fail_ms) < 1500ULL) return;
+  if (now > 0 && g_last_devs_sync_ms > 0 && (now - g_last_devs_sync_ms) < 3000ULL) return;
+  g_last_devs_sync_ms = now;
+  if (g_host_rpc_q) {
+    dispatch_async(g_host_rpc_q, ^{
+      pthread_mutex_lock(&g_cmd_lock);
+      int fd = connect_host_bt();
+      if (fd < 0) {
+        pthread_mutex_unlock(&g_cmd_lock);
+        return;
+      }
+      (void)send(fd, "DEVICES\n", 8, 0);
+      char* buf = (char*)malloc(16384);
+      if (!buf) {
+        close(fd);
+        pthread_mutex_unlock(&g_cmd_lock);
+        return;
+      }
+      size_t total = 0;
+      ssize_t r;
+      while (total + 1 < 16384 && (r = recv(fd, buf + total, 16384 - 1 - total, 0)) > 0) {
+        total += (size_t)r;
+        buf[total] = '\0';
+        if (strstr(buf, "OK DEVICES") || strstr(buf, "ERR ")) break;
+      }
+      buf[total] = '\0';
+      close(fd);
+      pthread_mutex_unlock(&g_cmd_lock);
+
+      dispatch_async(g_bt_q, ^{
+        char* p = buf;
+        while (*p) {
+          char* nl = strchr(p, '\n');
+          if (nl) *nl = '\0';
+          size_t l = strlen(p);
+          if (l > 0 && p[l - 1] == '\r') p[l - 1] = '\0';
+          if (strncmp(p, "DEV ", 4) == 0) {
+            parse_dev_line(p + 4, true);
+          }
+          if (!nl) break;
+          p = nl + 1;
+        }
+        g_last_devs_sync_ms = now_mono_ms();
+        free(buf);
+      });
+    });
+  }
 }
 
 static void* subscribe_thread_main(void* arg) {
   (void)arg;
   char rx[4096];
+  unsigned int retry_us = 150000;
   for (;;) {
     int fd = connect_host_bt();
     if (fd < 0) {
       g_sub_connected = 0;
-      sleep(2);
+      usleep(retry_us);
+      if (retry_us < 1000000) retry_us += 150000;
       continue;
     }
+    retry_us = 150000;
     (void)send(fd, "SUBSCRIBE\n", 10, 0);
     size_t used = 0;
     for (;;) {
@@ -853,7 +894,7 @@ static void* subscribe_thread_main(void* arg) {
     }
     g_sub_connected = 0;
     close(fd);
-    sleep(1);
+    usleep(200000);
   }
   return NULL;
 }
@@ -1579,8 +1620,7 @@ static void handle_mobile_bluetooth_msg(xpc_connection_t peer, xpc_object_t req,
   } else if (strcmp(msg_id, "kCBMsgIdLocalDeviceSetModulePowerMsg") == 0) {
     uint64_t mode = args ? xpc_dictionary_get_uint64(args, "kCBMsgArgBTPowerMode") : BT_TRUE;
     int want_on = (((uint32_t)mode == 0xFFFFFFFFu) || mode == 1ULL) ? 1 : 0;
-    char resp[128];
-    host_cmd_one_line(want_on ? "SET_POWER 1" : "SET_POWER 0", resp, sizeof resp);
+    host_cmd_fire_async(want_on ? "SET_POWER 1" : "SET_POWER 0");
     g_bt_enabled = want_on;
     if (!want_on) {
       stop_all_carplay_bridges();
@@ -1608,7 +1648,7 @@ static void handle_mobile_bluetooth_msg(xpc_connection_t peer, xpc_object_t req,
       xpc_release(arr);
     }
   } else if (strcmp(msg_id, "kCBMsgIdLocalDeviceGetAddressStringMsg") == 0) {
-    if (strncmp(g_local_mac, "02:00:00:00:00:", 15) == 0) refresh_state_from_host_ex(true);
+    if (strncmp(g_local_mac, "02:00:00:00:00:", 15) == 0) refresh_state_from_host();
     if (reply) {
       xpc_dictionary_set_uint64(reply, "kCBMsgArgResult", 0);
       xpc_dictionary_set_string(reply, "kCBMsgArgAddressString", g_local_mac);
@@ -1639,8 +1679,7 @@ static void handle_mobile_bluetooth_msg(xpc_connection_t peer, xpc_object_t req,
     }
     g_discoverable = want_disc;
     if (g_bt_enabled) {
-      char resp[128];
-      host_cmd_one_line(want_disc ? "SET_DISCOVERABLE 1 180" : "SET_DISCOVERABLE 0 0", resp, sizeof resp);
+      host_cmd_fire_async(want_disc ? "SET_DISCOVERABLE 1 180" : "SET_DISCOVERABLE 0 0");
     }
     if (reply) {
       xpc_dictionary_set_uint64(reply, "kCBMsgArgResult", 0);
@@ -1754,8 +1793,7 @@ static void handle_mobile_bluetooth_msg(xpc_connection_t peer, xpc_object_t req,
     uint64_t now_scan = now_mono_ms();
     if (!g_last_scan_rpc_ms || (now_scan > g_last_scan_rpc_ms && (now_scan - g_last_scan_rpc_ms) >= 8000ULL)) {
       g_last_scan_rpc_ms = now_scan;
-      char resp[128];
-      host_cmd_one_line("SCAN_START", resp, sizeof resp);
+      host_cmd_fire_async("SCAN_START");
     }
     refresh_devices_from_host();
     if (reply) xpc_dictionary_set_uint64(reply, "kCBMsgArgResult", 0);
@@ -2312,8 +2350,7 @@ int main(void) {
   pthread_mutex_init(&g_cmd_lock, NULL);
   pthread_mutex_init(&g_cp_lock, NULL);
   g_bt_q = dispatch_queue_create("dev.idroid.bt.queue", NULL);
-  refresh_state_from_host_ex(true);
-  refresh_devices_from_host_ex(true);
+  g_host_rpc_q = dispatch_queue_create("dev.idroid.bt.rpc", NULL);
 
   pthread_t sub_th;
   if (pthread_create(&sub_th, NULL, subscribe_thread_main, NULL) == 0) {

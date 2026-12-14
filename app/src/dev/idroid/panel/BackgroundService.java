@@ -9,8 +9,12 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
+
+import java.nio.ByteBuffer;
 
 /**
  * Keeps the app's process, and with it iOS, running while the app is not on the screen: a
@@ -25,6 +29,36 @@ public final class BackgroundService extends Service {
     private static final int NOTIFICATION = 2;
 
     private static volatile BackgroundService running;
+    private static volatile boolean panelVisible;
+    private PanelLink headlessLink;
+
+    private static final PanelLink.Listener NOOP_PANEL = new PanelLink.Listener() {
+        @Override public void onFrame(int width, int height, ByteBuffer pixels) {}
+        @Override public void onPower(boolean on) {}
+        @Override public void onRefreshRate(int hz) {}
+        @Override public void onConnection(PanelLink source, boolean connected) {}
+    };
+
+    static void setPanelVisible(Context c, boolean visible) {
+        panelVisible = visible;
+        BackgroundService s = running;
+        if (s != null) s.syncHeadless();
+    }
+
+    private synchronized void syncHeadless() {
+        boolean want = running == this && !panelVisible && Device.current(this).ios() && Kernel.panelPort > 0;
+        if (want) {
+            if (headlessLink == null) {
+                PanelLink l = new PanelLink(NOOP_PANEL, this);
+                l.setHeadless(true);
+                l.start(Kernel.panelPort);
+                headlessLink = l;
+            }
+        } else if (headlessLink != null) {
+            headlessLink.stop();
+            headlessLink = null;
+        }
+    }
 
     static void start(Context c) {
         try {
@@ -57,7 +91,20 @@ public final class BackgroundService extends Service {
                 .setContentIntent(open)
                 .setOngoing(true)
                 .build();
-        startForeground(NOTIFICATION, n);
+        boolean startedFg = false;
+        if (Build.VERSION.SDK_INT >= 29 && LocationLink.granted(this)) {
+            try {
+                startForeground(NOTIFICATION, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+                startedFg = true;
+            } catch (RuntimeException e) {
+                Log.w("iDroid", "cannot promote BackgroundService to location FGS", e);
+            }
+        }
+        if (!startedFg) startForeground(NOTIFICATION, n);
+        if (Device.current(this).ios()) {
+            LocationLink.start(this);
+            syncHeadless();
+        }
         // Not restarted by the system: a new process has no system running until a boot.
         return START_NOT_STICKY;
     }
@@ -65,6 +112,13 @@ public final class BackgroundService extends Service {
     @Override
     public void onDestroy() {
         if (running == this) running = null;
+        synchronized (this) {
+            if (headlessLink != null) {
+                headlessLink.stop();
+                headlessLink = null;
+            }
+        }
+        LocationLink.stop(this);
         super.onDestroy();
     }
 

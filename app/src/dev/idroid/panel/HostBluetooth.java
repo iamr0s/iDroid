@@ -105,7 +105,15 @@ final class HostBluetooth {
     private static HostBluetooth instance;
 
     static File socketPath(Context c) {
-        return new File(Kernel.home(c), "root/private/var/run/idroid-bt.sock");
+        return new File(Kernel.home(c), "bt.sock");
+    }
+
+    static void cancelDiscoveryIfActive() {
+        HostBluetooth cur;
+        synchronized (HostBluetooth.class) {
+            cur = instance;
+        }
+        if (cur != null) cur.stopDiscoveryAndBle();
     }
 
     static synchronized HostBluetooth getInstance(Context context) {
@@ -359,38 +367,35 @@ final class HostBluetooth {
 
     void begin() {
         File targetPath = socketPath(context);
-        File rootDir = new File(Kernel.home(context), "root");
         final int gen;
         LocalServerSocket boundServer = null;
         Thread t = null;
         synchronized (serverLock) {
-            if (running && targetPath.equals(boundSocketFile) && (!rootDir.exists() || (targetPath.exists() && server != null))) {
+            if (running && targetPath.equals(boundSocketFile) && targetPath.exists() && server != null) {
                 return;
             }
             closeUnixServerLocked();
             running = true;
             gen = ++sessionGen;
-            if (rootDir.exists()) {
-                File parent = targetPath.getParentFile();
-                if (parent != null) parent.mkdirs();
-                targetPath.delete();
-                LocalSocket owner = new LocalSocket(LocalSocket.SOCKET_STREAM);
-                try {
-                    owner.bind(new LocalSocketAddress(targetPath.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
-                    Os.listen(owner.getFileDescriptor(), 32);
-                    boundServer = new LocalServerSocket(owner.getFileDescriptor());
-                    listenOwner = owner;
-                    server = boundServer;
-                    boundSocketFile = targetPath;
-                    final LocalServerSocket acceptServer = boundServer;
-                    t = new Thread(() -> acceptLoop(targetPath, acceptServer, gen), "bt-unix-bridge");
-                    acceptThread = t;
-                } catch (Exception e) {
-                    Log.w(TAG, "Cannot bind idroid-bt.sock at " + targetPath, e);
-                    closeQuietly(owner);
-                    boundSocketFile = null;
-                }
-            } else {
+            File parent = targetPath.getParentFile();
+            if (parent != null) parent.mkdirs();
+            targetPath.delete();
+            new File(Kernel.home(context), "root/private/var/run/idroid-bt.sock").delete();
+            LocalSocket owner = new LocalSocket(LocalSocket.SOCKET_STREAM);
+            try {
+                owner.bind(new LocalSocketAddress(targetPath.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
+                try { Os.chmod(targetPath.getPath(), 0600); } catch (Throwable ignored) { }
+                Os.listen(owner.getFileDescriptor(), 32);
+                boundServer = new LocalServerSocket(owner.getFileDescriptor());
+                listenOwner = owner;
+                server = boundServer;
+                boundSocketFile = targetPath;
+                final LocalServerSocket acceptServer = boundServer;
+                t = new Thread(() -> acceptLoop(targetPath, acceptServer, gen), "bt-unix-bridge");
+                acceptThread = t;
+            } catch (Exception e) {
+                Log.w(TAG, "Cannot bind bt.sock at " + targetPath, e);
+                closeQuietly(owner);
                 boundSocketFile = null;
             }
         }
@@ -1001,7 +1006,7 @@ final class HostBluetooth {
             subscribers.add(out);
             refreshBondedDevices();
             out.send("OK SUBSCRIBE");
-            String localMac = HostPrivilege.resolveBluetoothMac(context, adapter);
+            String localMac = HostPrivilege.peekFastBluetoothMac(context);
             if (HostPrivilege.isValidHardwareMac(localMac)) {
                 out.send("EVENT_LOCAL_ADDR " + localMac);
             }
@@ -1062,9 +1067,6 @@ final class HostBluetooth {
             }
             out.send("OK DEVICES");
         } else if ("SCAN_START".equals(cmd)) {
-            if (HostPrivilege.isAvailable()) {
-                HostPrivilege.grantRuntimePermissions(context);
-            }
             refreshBondedDevices();
             if (hasScanPermission() || HostPrivilege.isAvailable()) {
                 long now = SystemClock.elapsedRealtime();

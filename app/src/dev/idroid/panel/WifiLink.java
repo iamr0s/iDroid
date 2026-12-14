@@ -75,6 +75,7 @@ final class WifiLink {
     private static final int CMD_SCAN = 2;
     private static final int CMD_ASSOCIATE = 3;
     private static final int CMD_DISASSOCIATE = 4;
+    private static final int ASSOC_ARG_RAW_HEX_PMK = 0x80000000;
 
     private static final byte SEC_UNKNOWN = 0;
     private static final byte SEC_OPEN = 1;
@@ -120,6 +121,7 @@ final class WifiLink {
     private ConnectivityManager.NetworkCallback networkCallback;
     private ConnectivityManager.NetworkCallback specifierCallback;
     private BroadcastReceiver receiver;
+    private WifiManager.MulticastLock multicastLock;
 
     private WifiLink(Context c) {
         app = c;
@@ -320,6 +322,7 @@ final class WifiLink {
             } catch (IllegalArgumentException ignored) {
             }
         }
+        updateMulticastLock(null, false);
         closeQuietly(s);
         if (bss != null) {
             try {
@@ -600,6 +603,50 @@ final class WifiLink {
         return SEC_OPEN;
     }
 
+    private void updateMulticastLock(WifiManager wm, boolean wantHeld) {
+        synchronized (lock) {
+            if (wantHeld) {
+                if (multicastLock == null && wm != null) {
+                    try {
+                        WifiManager.MulticastLock ml = wm.createMulticastLock("idroid-mdns");
+                        if (ml != null) {
+                            ml.setReferenceCounted(false);
+                            multicastLock = ml;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (multicastLock != null && !multicastLock.isHeld()) {
+                    try {
+                        multicastLock.acquire();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } else if (multicastLock != null && multicastLock.isHeld()) {
+                try {
+                    multicastLock.release();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static byte[] validHwMac(byte[] raw) {
+        if (raw == null || raw.length != 6) return null;
+        boolean allZero = true;
+        for (byte b : raw) {
+            if (b != 0) {
+                allZero = false;
+                break;
+            }
+        }
+        if (allZero) return null;
+        if (raw[0] == 0x02 && raw[1] == 0 && raw[2] == 0 && raw[3] == 0 && raw[4] == 0 && raw[5] == 0) {
+            return null;
+        }
+        return raw;
+    }
+
     private void publish() {
         ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
         WifiManager wm = app.getSystemService(WifiManager.class);
@@ -641,6 +688,7 @@ final class WifiLink {
 
         boolean associated = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
         if (associated) powered = true;
+        updateMulticastLock(wm, associated);
 
         int rssi = -52;
         int freq = 5180;
@@ -648,6 +696,7 @@ final class WifiLink {
         byte security = SEC_UNKNOWN;
         byte[] ssidBytes = FALLBACK_SSID;
         byte[] bssidBytes = FALLBACK_BSSID;
+        byte[] hwMac = null;
         String liveSsid = "";
 
         WifiInfo info = currentWifiInfo(caps);
@@ -667,6 +716,10 @@ final class WifiLink {
             }
             byte[] parsedBssid = parseMac(info.getBSSID());
             if (parsedBssid != null) bssidBytes = parsedBssid;
+            try {
+                hwMac = parseMac(info.getMacAddress());
+            } catch (SecurityException ignored) {
+            }
         }
 
         if (associated && pendSeq != 0 && (wantSsid.isEmpty() || wantSsid.equals(liveSsid))) {
@@ -695,7 +748,10 @@ final class WifiLink {
             if (ifName != null && !ifName.isEmpty()) {
                 try {
                     NetworkInterface nif = NetworkInterface.getByName(ifName);
-                    if (nif != null) hostIfIndex = nif.getIndex();
+                    if (nif != null) {
+                        hostIfIndex = nif.getIndex();
+                        if (hwMac == null) hwMac = validHwMac(nif.getHardwareAddress());
+                    }
                 } catch (Exception ignored) {
                 }
             }
@@ -748,7 +804,9 @@ final class WifiLink {
         b.putInt(associated ? hostIfIndex : 0);
         b.putInt(assocResult);
         b.putInt(assocSeq);
-        b.put(new byte[8]);
+        b.put((byte) (hwMac != null ? 1 : 0));
+        b.put(hwMac != null ? hwMac : new byte[6], 0, 6);
+        b.put((byte) 0);
 
         synchronized (lock) {
             if (!started) return;
@@ -951,9 +1009,6 @@ final class WifiLink {
                 break;
             }
             case CMD_SCAN: {
-                if (HostPrivilege.isAvailable()) {
-                    HostPrivilege.grantRuntimePermissions(app);
-                }
                 boolean startedScan = HostPrivilege.startWifiScan();
                 if (!startedScan) {
                     WifiManager wm = app.getSystemService(WifiManager.class);
@@ -975,7 +1030,10 @@ final class WifiLink {
             case CMD_ASSOCIATE: {
                 String ssid = ssidLen > 0 ? new String(ssidArr, 0, ssidLen, StandardCharsets.UTF_8) : "";
                 String bssid = formatMac(bssidArr);
-                String psk = pskLen > 0 ? new String(pskArr, 0, pskLen, StandardCharsets.UTF_8) : "";
+                boolean rawHexPmk = (arg & ASSOC_ARG_RAW_HEX_PMK) != 0;
+                String psk = pskLen > 0
+                        ? new String(pskArr, 0, pskLen, rawHexPmk ? StandardCharsets.US_ASCII : StandardCharsets.UTF_8)
+                        : "";
                 associateInternal(seq, ssid, bssid, psk, arg, false);
                 break;
             }
@@ -1016,6 +1074,9 @@ final class WifiLink {
     private void associateInternal(int cmdSeq, String ssid, String bssid, String psk,
                                    int authUpper, boolean forCarPlay) {
         if (ssid == null || ssid.isEmpty()) return;
+        HostBluetooth.cancelDiscoveryIfActive();
+        final boolean rawHexPmk = (authUpper & ASSOC_ARG_RAW_HEX_PMK) != 0;
+        final int cleanAuthUpper = authUpper & ~ASSOC_ARG_RAW_HEX_PMK;
         final String explicitBssid = (bssid != null && !bssid.isEmpty() && !"00:00:00:00:00:00".equals(bssid))
                 ? bssid : null;
         ScanResult best = null;
@@ -1049,9 +1110,9 @@ final class WifiLink {
         // Apple's APPLE80211_AUTHTYPE_UPPER bit 64 (0x40) is WPA2_PSK_SHA256 (802.11w PMF), NOT WPA3-SAE!
         // Only select pure SAE when the AP advertises SAE without PSK (no WPA2/WPA3 transition) or when
         // hidden and authUpper explicitly requests SAE (0x1000 / 0x10000) without WPA/WPA2 PSK (0x18).
-        final boolean pureSae = seenInScan
+        final boolean pureSae = !rawHexPmk && (seenInScan
                 ? isPureSaeCapabilities(best.capabilities)
-                : ((authUpper & 0x11000) != 0 && (authUpper & 0x18) == 0);
+                : ((cleanAuthUpper & 0x11000) != 0 && (cleanAuthUpper & 0x18) == 0));
         final boolean hidden = !seenInScan;
         final boolean allowAutojoin = !forCarPlay;
 
@@ -1072,7 +1133,7 @@ final class WifiLink {
         if (HostPrivilege.isAvailable()) {
             HostPrivilege.setWifiEnabled(true);
             boolean dispatched = HostPrivilege.connectWifiPrimaryAsync(
-                    ssid, psk, pureSae, hidden, allowAutojoin,
+                    ssid, psk, rawHexPmk, pureSae, hidden, allowAutojoin,
                     new HostPrivilege.ConnectCallback() {
                         @Override
                         public void onAccepted() {
@@ -1087,8 +1148,8 @@ final class WifiLink {
 
                         @Override
                         public void onFailure(int reason) {
-                            Log.w(TAG, "Privileged Wi-Fi connect failed reason=" + reason + ", trying specifier fallback");
-                            if (!requestSpecifierFallback(cmdSeq, ssid, explicitBssid, psk, pureSae)) {
+                            Log.w(TAG, "Privileged Wi-Fi connect failed reason=" + reason);
+                            if (rawHexPmk || !requestSpecifierFallback(cmdSeq, ssid, explicitBssid, psk, pureSae)) {
                                 markAssocFailed(cmdSeq);
                             }
                         }
@@ -1096,7 +1157,7 @@ final class WifiLink {
             if (dispatched) return;
         }
 
-        if (!requestSpecifierFallback(cmdSeq, ssid, explicitBssid, psk, pureSae)) {
+        if (rawHexPmk || !requestSpecifierFallback(cmdSeq, ssid, explicitBssid, psk, pureSae)) {
             markAssocFailed(cmdSeq);
         }
     }

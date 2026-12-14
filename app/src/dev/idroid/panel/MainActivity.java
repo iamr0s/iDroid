@@ -129,6 +129,7 @@ public final class MainActivity extends Activity {
             WifiLink.stop();
             HostBluetooth.stop();
             UsbMuxLink.stop();
+            LocationLink.stop(this);
             HostVideoEncoder.getInstance().stop();
         }
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
@@ -180,6 +181,7 @@ public final class MainActivity extends Activity {
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);
+        if (device.ios()) LocationLink.ask(this);
         if (device.ios()) homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
         if (watch) setContentView(withWatchCase(panel));
         else if (mac) {
@@ -672,6 +674,7 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         final android.content.Context app = getApplicationContext();
+        BackgroundService.setPanelVisible(this, true);
         final PanelLink startLink = link;
         // Seed the phone's ringer position before starting the boot thread so
         // PanelLink's connect handshake never sends its default (ring=true) ahead
@@ -717,6 +720,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         if (macExternal != null) macExternal.start();
+        if (Device.current(this).ios()) LocationLink.start(this);
     }
 
     /**
@@ -787,6 +791,8 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        else if (request == LocationLink.REQUEST && Device.current(this).ios())
+            LocationLink.start(this);
     }
 
     /** Seeds macOS with Android's current media volume whenever the volume link connects. */
@@ -825,6 +831,8 @@ public final class MainActivity extends Activity {
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(releaseModifiersIfUnfocused);
         if (macControls != null) macControls.releaseAllModifiers();
+        BackgroundService.setPanelVisible(this, false);
+        if (!Device.current(this).ios()) LocationLink.stop(this);
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);

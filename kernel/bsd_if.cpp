@@ -36,9 +36,12 @@ struct NetIfInfo {
 };
 
 int en0_flags(const NetIfInfo& info) {
-  bool up = info.addr != 0;
-  if (!up && wifi::enabled()) up = wifi::powered();
-  return up ? 0x8863 : 0x8822;
+  if (wifi::enabled()) {
+    const bool assoc = info.addr != 0 || wifi::associated();
+    if (assoc) return 0x8863;  // IFF_UP | IFF_BROADCAST | IFF_SMART | IFF_RUNNING | IFF_SIMPLEX | IFF_MULTICAST
+    return wifi::powered() ? 0x8823 : 0x8822;  // Powered without carrier: IFF_UP without IFF_RUNNING
+  }
+  return info.addr != 0 ? 0x8863 : 0x8822;
 }
 
 // en1 is the dedicated virtual Ethernet WAN adapter when Wi-Fi (en0) is enabled.
@@ -231,7 +234,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
   const NetIfInfo en0 = en0_if_info();
   const NetIfInfo en1 = dual ? wan_if_info() : NetIfInfo{};
   static constexpr uint8_t kDefaultEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
-  const uint8_t* en0_mac = iokit::has_bt_mac() ? iokit::bt_mac() : (dual ? wifi::kEn0Mac : kDefaultEn0Mac);
+  const uint8_t* en0_mac = dual ? wifi::mac() : (iokit::has_bt_mac() ? iokit::bt_mac() : kDefaultEn0Mac);
   const uint8_t en1_mac[6] = {static_cast<uint8_t>((en0_mac[0] | 0x02u) & 0xfeu),
                               en0_mac[1], en0_mac[2], en0_mac[3], en0_mac[4],
                               static_cast<uint8_t>(en0_mac[5] ^ 0x01u)};
