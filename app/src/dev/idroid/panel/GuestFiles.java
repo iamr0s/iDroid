@@ -47,10 +47,15 @@ final class GuestFiles {
             return;
         }
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-        copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        int daemonsUpdated = copy(c, "assets/daemons/", new File(root, "usr/libexec"));
         installDataAssets(c, "assets/metallib/", new File(root, "usr/share/idroid/metallib"));
+        if (daemonsUpdated > 0) {
+            new File(root, "System/Library/xpc/.launchd.carplay").delete();
+        }
         daemonJobs(c, root);
         applyCarPlayAndBluetoothOverlay(root);
+        syncNetworkServices(root);
+        ensureResolvConf(root);
         shallowFramebuffer(root);
         carplayDisplayPrefs(root);
         enableWifi5GhzAutoJoin(root);
@@ -193,22 +198,75 @@ final class GuestFiles {
      * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
      * present) and changes nothing where it is current, so it runs before every boot.
      */
+    private static void ensureResolvConf(File root) {
+        String content = "nameserver 127.0.0.1\n";
+        File runResolv = new File(root, "private/var/run/resolv.conf");
+        try {
+            File parent = runResolv.getParentFile();
+            if (parent != null && !parent.isDirectory()) parent.mkdirs();
+            if (runResolv.isFile()
+                    && content.equals(new String(readAll(runResolv), java.nio.charset.StandardCharsets.UTF_8))) {
+                return;
+            }
+            File tmp = new File(runResolv.getPath() + ".new");
+            try (OutputStream out = new FileOutputStream(tmp)) {
+                out.write(content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            tmp.setReadable(true, false);
+            tmp.renameTo(runResolv);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot write resolv.conf", e);
+        }
+    }
+
+    private static boolean hasCurrentCarPlayStamp(File root) {
+        File overlayStamp = new File(root, "System/Library/xpc/.launchd.carplay");
+        if (!overlayStamp.isFile()) return false;
+        try {
+            return CARPLAY_BT_STAMP.equals(
+                    new String(readAll(overlayStamp), java.nio.charset.StandardCharsets.ISO_8859_1));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     private static void daemonJobs(Context c, File root) {
-        if (!new File(root, "System/Library/xpc/launchd.plist").exists()
-                && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return;
+        File launchdCache = new File(root, "System/Library/xpc/launchd.plist");
+        File launchdOrig = new File(root, "System/Library/xpc/launchd.plist.orig");
+        if (!launchdCache.exists() && !launchdOrig.exists()) return;
+        File prunedStamp = new File(root, "System/Library/xpc/.launchd.pruned");
+        if (hasCurrentCarPlayStamp(root) && launchdCache.isFile() && prunedStamp.isFile()) {
+            return;
+        }
         try {
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
                 Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
                 return;
             }
-            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
-                    .redirectErrorStream(true)
-                    .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
-                    .start();
-            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
-            new File(root, "System/Library/xpc/.launchd.carplay").delete();
+            // When our overlay stamp changes and launchd.plist.orig is present, clear .launchd.pruned
+            // so fwprep rebuilds launchd.plist cleanly from launchd.plist.orig with its exact baseline.
+            if (!hasCurrentCarPlayStamp(root) && launchdOrig.isFile()) {
+                prunedStamp.delete();
+            }
+            File dnsBin = new File(root, "usr/libexec/idroid-dns");
+            File dnsHold = new File(root, "usr/libexec/.idroid-dns.hold");
+            boolean heldDns = dnsBin.isFile() && dnsBin.renameTo(dnsHold);
+            long beforeMtime = launchdCache.lastModified();
+            long beforeLen = launchdCache.length();
+            try {
+                Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
+                        .redirectErrorStream(true)
+                        .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
+                        .start();
+                if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+                else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+            } finally {
+                if (heldDns) dnsHold.renameTo(dnsBin);
+            }
+            if (launchdCache.lastModified() != beforeMtime || launchdCache.length() != beforeLen) {
+                new File(root, "System/Library/xpc/.launchd.carplay").delete();
+            }
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);
         } catch (InterruptedException e) {
@@ -216,7 +274,7 @@ final class GuestFiles {
         }
     }
 
-    private static final String CARPLAY_BT_STAMP = "carplay-bt-v24\n";
+    private static final String CARPLAY_BT_STAMP = "carplay-bt-v28\n";
     private static final String[] PRUNED_NOISY_DAEMON_KEYS = {
             "/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist",
             "/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
@@ -234,64 +292,60 @@ final class GuestFiles {
             "com.apple.perfpowermetricd",
             "com.apple.progressd",
     };
+    // Only layer the CarPlay / iAP2 daemons that upstream fwprep disabled; leave all daemons
+    // already managed by fwprep (launchdReenabledLabels, launchdCoreKeepLabels, chronod, linkd,
+    // nanoregistryd, tccd, etc.) untouched as fwprep configured them (MachServices-only on-demand).
     private static final String[] REENABLED_CARPLAY_KEYS = {
             "/System/Library/LaunchDaemons/com.apple.accessoryd.plist",
-            "/System/Library/LaunchDaemons/com.apple.amsaccountsd.plist",
-            "/System/Library/LaunchDaemons/com.apple.appstored.plist",
-            "/System/Library/LaunchDaemons/com.apple.biomed.plist",
             "/System/Library/LaunchDaemons/com.apple.caraccessoryd.plist",
             "/System/Library/LaunchDaemons/com.apple.carkitd.plist",
-            "/System/Library/LaunchDaemons/com.apple.chronod.plist",
             "/System/Library/LaunchDaemons/com.apple.ctkd.plist",
             "/System/Library/LaunchDaemons/com.apple.deviceaccessd.plist",
-            "/System/Library/LaunchDaemons/com.apple.donotdisturbd.plist",
-            "/System/Library/LaunchDaemons/com.apple.duetexpertd.plist",
             "/System/Library/LaunchDaemons/com.apple.iapd.plist",
-            "/System/Library/LaunchDaemons/com.apple.itunesstored.plist",
-            "/System/Library/LaunchDaemons/com.apple.jetpackassetd.plist",
-            "/System/Library/LaunchDaemons/com.apple.linkd.plist",
-            "/System/Library/LaunchDaemons/com.apple.liveactivitiesd.plist",
-            "/System/Library/LaunchDaemons/com.apple.locationd.plist",
-            "/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist",
-            "/System/Library/LaunchDaemons/com.apple.mobileassetd.plist",
-            "/System/Library/LaunchDaemons/com.apple.photoanalysisd.plist",
             "/System/Library/LaunchDaemons/com.apple.rapportd.plist",
             "/System/Library/LaunchDaemons/com.apple.routined.plist",
-            "/System/Library/LaunchDaemons/com.apple.sharingd.plist",
-            "/System/Library/LaunchDaemons/com.apple.siriactionsd.plist",
+            "/System/Library/LaunchAgents/com.apple.routined.plist",
     };
     private static final String[] REENABLED_CARPLAY_LABELS = {
             "com.apple.AccessibilityUIServer",
             "com.apple.accessoryd",
             "com.apple.amsaccountsd",
             "com.apple.appstored",
+            "com.apple.assistant_cdmd",
             "com.apple.assistantd",
-            "com.apple.biomed",
             "com.apple.caraccessoryd",
             "com.apple.carkitd",
             "com.apple.chronod",
             "com.apple.ctkd",
             "com.apple.dasd",
             "com.apple.deviceaccessd",
+            "com.apple.diagnosticd",
             "com.apple.donotdisturbd",
             "com.apple.duetexpertd",
+            "com.apple.generativeexperiencesd",
             "com.apple.iapd",
+            "com.apple.intelligencecontextd",
+            "com.apple.intelligentroutingd",
             "com.apple.itunesstored",
             "com.apple.jetpackassetd",
             "com.apple.linkd",
             "com.apple.liveactivitiesd",
             "com.apple.locationd",
+            "com.apple.metrickitd",
             "com.apple.mobile.lockdown",
             "com.apple.mobileassetd",
             "com.apple.nanoregistryd",
             "com.apple.nanoregistrylaunchd",
             "com.apple.photoanalysisd",
+            "com.apple.promotedcontentd",
             "com.apple.rapportd",
             "com.apple.routined",
             "com.apple.sharingd",
             "com.apple.siriactionsd",
             "com.apple.videocodecd",
             "com.apple.mDNSResponder.reloaded",
+            "dev.idroid.bt",
+            "dev.idroid.dns",
     };
     private static final String[] DEFAULT_BT_MACH_SERVICES = {
             "com.apple.server.bluetooth.general.xpc",
@@ -353,9 +407,12 @@ final class GuestFiles {
                 }
                 if (rawJob instanceof java.util.Map) {
                     java.util.Map<String, Object> job = new java.util.LinkedHashMap<>((java.util.Map<String, Object>) rawJob);
-                    if (!key.endsWith("/com.apple.chronod.plist")) job.remove("RunAtLoad");
+                    job.remove("RunAtLoad");
                     job.remove("KeepAlive");
-                    if (key.endsWith("/com.apple.biomed.plist") || key.endsWith("/com.apple.siriactionsd.plist")) {
+                    if (key.endsWith("/com.apple.ctkd.plist")
+                            || key.endsWith("/com.apple.deviceaccessd.plist")
+                            || key.endsWith("/com.apple.rapportd.plist")
+                            || key.endsWith("/com.apple.routined.plist")) {
                         job.remove("LaunchEvents");
                     }
                     lds.put(key, job);
@@ -384,10 +441,23 @@ final class GuestFiles {
             btJob.put("MachServices", btServices);
             lds.put("/System/Library/LaunchDaemons/dev.idroid.bt.plist", btJob);
 
-            // Hand com.apple.dnssd.service back to native mDNSResponder so Bonjour
-            // (_carplay-ctrl._tcp / _airplay._tcp) works natively while idroid-bt serves 127.0.0.1:53 -> net.idroid.resolve4.
-            lds.remove("/System/Library/LaunchDaemons/dev.idroid.dns.plist");
-            new File(root, "usr/libexec/idroid-dns").delete();
+            // Keep com.apple.dnssd.service on native mDNSResponder so Bonjour
+            // (_carplay-ctrl._tcp / _airplay._tcp) works natively on en0, while idroid-dns
+            // (--no-dnssd) serves 127.0.0.1:53 -> net.idroid.resolve4 and publishes en1 WAN.
+            new File(root, "System/Library/LaunchDaemons/dev.idroid.dns.plist").delete();
+            File dnsBin = new File(root, "usr/libexec/idroid-dns");
+            if (dnsBin.isFile()) {
+                java.util.Map<String, Object> dnsJob = new java.util.LinkedHashMap<>();
+                dnsJob.put("Label", "dev.idroid.dns");
+                dnsJob.put("ProgramArguments", new java.util.ArrayList<Object>(
+                        Arrays.asList("/usr/libexec/idroid-dns", "--no-dnssd")));
+                dnsJob.put("UserName", "mobile");
+                dnsJob.put("RunAtLoad", Boolean.TRUE);
+                dnsJob.put("KeepAlive", Boolean.TRUE);
+                lds.put("/System/Library/LaunchDaemons/dev.idroid.dns.plist", dnsJob);
+            } else {
+                lds.remove("/System/Library/LaunchDaemons/dev.idroid.dns.plist");
+            }
             String mdnsKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist";
             Object mdnsRaw = lds.get(mdnsKey);
             if (!(mdnsRaw instanceof java.util.Map) && origLds != null) mdnsRaw = origLds.get(mdnsKey);
@@ -524,13 +594,135 @@ final class GuestFiles {
     }
 
     @SuppressWarnings("unchecked")
+    private static void syncNetworkServices(File root) {
+        File prefs = new File(root, "private/var/preferences/SystemConfiguration/preferences.plist");
+        if (!prefs.isFile()) return;
+        try {
+            Object parsed = BPlist.parseAny(readAll(prefs));
+            if (!(parsed instanceof java.util.Map)) return;
+            java.util.Map<String, Object> doc = (java.util.Map<String, Object>) parsed;
+            Object csObj = doc.get("CurrentSet");
+            if (!(csObj instanceof String)) return;
+            String curSet = (String) csObj;
+            if (!curSet.startsWith("/Sets/")) return;
+            String setId = curSet.substring("/Sets/".length());
+            if (setId.isEmpty()) return;
+            Object setsObj = doc.get("Sets");
+            if (!(setsObj instanceof java.util.Map)) return;
+            Object setObj = ((java.util.Map<String, Object>) setsObj).get(setId);
+            if (!(setObj instanceof java.util.Map)) return;
+            java.util.Map<String, Object> set = (java.util.Map<String, Object>) setObj;
+
+            boolean changed = false;
+            java.util.Map<String, Object> services = (doc.get("NetworkServices") instanceof java.util.Map)
+                    ? (java.util.Map<String, Object>) doc.get("NetworkServices") : null;
+            if (services == null) {
+                services = new java.util.LinkedHashMap<>();
+                doc.put("NetworkServices", services);
+                changed = true;
+            }
+            java.util.Map<String, Object> netMap = (set.get("Network") instanceof java.util.Map)
+                    ? (java.util.Map<String, Object>) set.get("Network") : null;
+            if (netMap == null) {
+                netMap = new java.util.LinkedHashMap<>();
+                set.put("Network", netMap);
+                changed = true;
+            }
+
+            changed |= ensureOneNetService(services, netMap, "dev.idroid.en1", "en1", "Ethernet", "Ethernet");
+            changed |= ensureOneNetService(services, netMap, "dev.idroid.en0", "en0", "AirPort", "Wi-Fi");
+
+            java.util.Map<String, Object> global = (netMap.get("Global") instanceof java.util.Map)
+                    ? (java.util.Map<String, Object>) netMap.get("Global") : null;
+            if (global == null) {
+                global = new java.util.LinkedHashMap<>();
+                netMap.put("Global", global);
+                changed = true;
+            }
+            java.util.Map<String, Object> ipv4 = (global.get("IPv4") instanceof java.util.Map)
+                    ? (java.util.Map<String, Object>) global.get("IPv4") : null;
+            if (ipv4 == null) {
+                ipv4 = new java.util.LinkedHashMap<>();
+                global.put("IPv4", ipv4);
+                changed = true;
+            }
+            java.util.List<Object> curOrder = (ipv4.get("ServiceOrder") instanceof java.util.List)
+                    ? (java.util.List<Object>) ipv4.get("ServiceOrder")
+                    : java.util.Collections.emptyList();
+            java.util.List<Object> newOrder = new java.util.ArrayList<>(curOrder.size() + 2);
+            newOrder.add("dev.idroid.en1");
+            newOrder.add("dev.idroid.en0");
+            for (Object item : curOrder) {
+                if ("dev.idroid.en1".equals(item) || "dev.idroid.en0".equals(item)) continue;
+                newOrder.add(item);
+            }
+            if (!newOrder.equals(curOrder)) {
+                ipv4.put("ServiceOrder", newOrder);
+                changed = true;
+            }
+            if (!changed) return;
+            byte[] out = BPlist.write(doc);
+            File tmp = new File(prefs.getPath() + ".new");
+            try (OutputStream os = new FileOutputStream(tmp)) { os.write(out); }
+            tmp.setReadable(true, false);
+            if (!tmp.renameTo(prefs)) throw new IOException("cannot replace preferences.plist");
+        } catch (Throwable t) {
+            Log.w(TAG, "cannot sync en1/en0 network services in preferences.plist", t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean ensureOneNetService(java.util.Map<String, Object> services,
+                                               java.util.Map<String, Object> netMap,
+                                               String svcId, String devName, String hw, String userLabel) {
+        boolean changed = false;
+        java.util.Map<String, Object> svc = (services.get(svcId) instanceof java.util.Map)
+                ? (java.util.Map<String, Object>) services.get(svcId) : null;
+        if (svc == null) {
+            svc = new java.util.LinkedHashMap<>();
+            services.put(svcId, svc);
+            changed = true;
+        }
+        java.util.Map<String, Object> iface = (svc.get("Interface") instanceof java.util.Map)
+                ? (java.util.Map<String, Object>) svc.get("Interface") : null;
+        if (iface == null) {
+            iface = new java.util.LinkedHashMap<>();
+            svc.put("Interface", iface);
+            changed = true;
+        }
+        if (!devName.equals(iface.get("DeviceName"))) { iface.put("DeviceName", devName); changed = true; }
+        if (!hw.equals(iface.get("Hardware"))) { iface.put("Hardware", hw); changed = true; }
+        if (!"Ethernet".equals(iface.get("Type"))) { iface.put("Type", "Ethernet"); changed = true; }
+        if (!svc.containsKey("UserDefinedName")) { svc.put("UserDefinedName", userLabel); changed = true; }
+        if (!iface.containsKey("UserDefinedName")) { iface.put("UserDefinedName", userLabel); changed = true; }
+
+        java.util.Map<String, Object> setSvc = (netMap.get("Service") instanceof java.util.Map)
+                ? (java.util.Map<String, Object>) netMap.get("Service") : null;
+        if (setSvc == null) {
+            setSvc = new java.util.LinkedHashMap<>();
+            netMap.put("Service", setSvc);
+            changed = true;
+        }
+        String linkPath = "/NetworkServices/" + svcId;
+        Object existingLink = setSvc.get(svcId);
+        boolean linkOk = (existingLink instanceof java.util.Map)
+                && linkPath.equals(((java.util.Map<String, Object>) existingLink).get("__LINK__"));
+        if (!linkOk) {
+            java.util.Map<String, Object> wantLink = new java.util.LinkedHashMap<>();
+            wantLink.put("__LINK__", linkPath);
+            setSvc.put(svcId, wantLink);
+            changed = true;
+        }
+        return changed;
+    }
+
+    @SuppressWarnings("unchecked")
     private static void enableWifi5GhzAutoJoin(File root) {
         File f = new File(root, "private/var/preferences/SystemConfiguration/com.apple.wifi.plist");
         if (!f.isFile()) return;
         try {
             byte[] raw = readAll(f);
-            if (!BPlist.isBinaryPlist(raw)) return;
-            Object parsed = BPlist.parse(raw);
+            Object parsed = BPlist.parseAny(raw);
             if (!(parsed instanceof java.util.Map)) return;
             java.util.Map<String, Object> map = (java.util.Map<String, Object>) parsed;
             if (Boolean.TRUE.equals(map.get("Enable5GhzAutoJoinScan"))) return;

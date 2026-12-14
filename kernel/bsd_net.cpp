@@ -58,8 +58,14 @@ template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
-constexpr uint32_t kInterfaceIndex = 4;
+constexpr uint32_t kInterfaceIndex = 4;     // en0 (802.11 Wi-Fi when wifi::enabled(), else single NIC)
+constexpr uint32_t kWanInterfaceIndex = 5;  // en1 (built-in virtual Ethernet WAN when wifi::enabled())
 constexpr int kIpOutIf = 0x25e0;
+
+uint32_t wan_ifindex() { return wifi::enabled() ? kWanInterfaceIndex : kInterfaceIndex; }
+bool valid_guest_ifindex(uint32_t idx) {
+  return idx == kInterfaceIndex || (wifi::enabled() && idx == kWanInterfaceIndex);
+}
 
 bool is_lan_server_daemon() {
   std::string_view exe(idroid::g_exe_path);
@@ -483,7 +489,7 @@ void fill_tcp_desc(TcpDesc& d, const proc::NetSnapshot& s) {
   d.eupid = d.upid;
   d.start_timestamp = proc::start_abstime_of(s.pid);
   d.timestamp = now;
-  d.ifindex = kInterfaceIndex;
+  d.ifindex = wan_ifindex();
   d.state = 0;  // unspecified aggregate state
   d.pid = static_cast<uint32_t>(s.pid);
   d.epid = d.pid;
@@ -504,7 +510,7 @@ void fill_udp_desc(UdpDesc& d, const proc::NetSnapshot& s) {
   d.timestamp = now;
   fill_sockaddr_in(d.local, 0, 0);
   fill_sockaddr_in(d.remote, 0, 0);
-  d.ifindex = kInterfaceIndex;
+  d.ifindex = wan_ifindex();
   d.pid = static_cast<uint32_t>(s.pid);
   snprintf(d.pname, sizeof d.pname, "%s", s.comm);
   d.epid = d.pid;
@@ -1689,7 +1695,7 @@ Sys tcp_info_option(int fd, const uint64_t* a, bool public_info) {
   sockaddr_storage peer{};
   len = sizeof peer;
   if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len))
-    info.last_interface = loopback(peer) ? 1 : kInterfaceIndex;
+    info.last_interface = loopback(peer) ? 1 : (wifi::enabled() && peer_on_wifi_lan(peer) ? kInterfaceIndex : wan_ifindex());
   return option_result(a, info);
 }
 
@@ -2034,7 +2040,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       // Network.framework associates a connected socket with its NECP path.
       sockaddr_storage peer{};
       socklen_t size = sizeof peer;
-      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
+      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size))
+        value = loopback(peer) ? 1 : static_cast<int>(wifi::enabled() && peer_on_wifi_lan(peer) ? kInterfaceIndex : wan_ifindex());
       else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
     } else {
       if (getsockopt(fd, level, opt, &value, len) < 0) return Sys::fail(d::err(errno));
@@ -2199,9 +2206,10 @@ size_t necp_result(const uint8_t* id, bool up, uint8_t* out) {
   put(1, id, 16);             // CLIENT_ID
   put32(2, 1);                // POLICY_RESULT: pass
   if (up) {
-    put32(5, kInterfaceIndex);  // INTERFACE_INDEX
-    put32(10, 1500);            // EFFECTIVE_MTU
-    const uint32_t iface[2] = {1, kInterfaceIndex};  // INTERFACE: generation, index
+    const uint32_t idx = wan_ifindex();
+    put32(5, idx);   // INTERFACE_INDEX
+    put32(10, 1500); // EFFECTIVE_MTU
+    const uint32_t iface[2] = {1, idx};  // INTERFACE: generation, index
     put(8, iface, sizeof iface);
   }
   return n;
@@ -2231,6 +2239,7 @@ Sys necp_action(const uint64_t* a) {
     memcpy(&req_index, id, sizeof req_index);
     Interface iface{};
     if (req_index == kInterfaceIndex) iface = {"en0", kInterfaceIndex, 1, 3, 0, 0x1400, 1500};
+    else if (req_index == kWanInterfaceIndex && wifi::enabled()) iface = {"en1", kWanInterfaceIndex, 1, 2, 0, 0x1400, 1500};
     else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
     else return Sys::fail(d::ENOENT_);
     memset(buf, 0, size);
@@ -2498,6 +2507,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 }  // namespace
 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
+bool net_peer_on_wifi_lan(const sockaddr_storage& addr) { return peer_on_wifi_lan(addr); }
 
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;
@@ -2769,7 +2779,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if ((ep.srcif && !valid_guest_ifindex(ep.srcif)) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (ep.srcif == kInterfaceIndex && wifi::enabled()) bind_fd_to_wifi_network(fd);
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
       // WebKit retries QUIC path migration indefinitely without NECP flow

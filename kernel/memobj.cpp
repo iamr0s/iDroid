@@ -41,13 +41,14 @@ namespace {
 // time to time and the unmapped ones freed (collect()).
 struct Entry {
   bool used;
-  bool immutable;  // true => CoW snapshot (VM_COPY / vm_copy); clients always map MAP_PRIVATE
-  int32_t owner;   // host pid of the process that made it
-  int32_t ports;   // kernel-object ports naming it (and 1 while it is being made)
-  int32_t backing; // > 0: sub-range view into g->entries[backing] (+1 in backing.ports); 0: owns mem-<i>
-  uint64_t base;   // byte offset into backing's file (0 when backing == 0)
+  bool immutable;    // true => CoW/read-only snapshot; clients always map MAP_PRIVATE
+  bool file_mapped;  // true => mem-<i> has been mmap-retained in at least one process VMA
+  int32_t owner;     // host pid of the process that made it
+  int32_t ports;     // kernel-object ports naming it (and 1 while it is being made)
+  int32_t backing;   // > 0: sub-range view into g->entries[backing] (+1 in backing.ports); 0: owns mem-<i>
+  uint64_t base;     // byte offset into backing's file (0 when backing == 0)
   uint64_t size;
-  Ledger ledger;   // what mach_memory_entry_ownership may give away (memobj.h)
+  Ledger ledger;     // what mach_memory_entry_ownership may give away (memobj.h)
 };
 
 constexpr int kEntries = 4096;
@@ -299,9 +300,38 @@ void free_entry(int i) {
     unlink(p);
   }
   g->entries[i].used = false;
+  g->entries[i].file_mapped = false;
   g->entries[i].backing = 0;
   g->entries[i].base = 0;
   g->used--;
+}
+
+void mark_file_mapped(int file_id) {
+  if (g && file_id > 0 && file_id < kEntries)
+    __atomic_store_n(&g->entries[file_id].file_mapped, true, __ATOMIC_RELEASE);
+}
+
+// O(kEntries) fast reclamation for unreferenced entries whose backing file was never mmap-retained
+// in any process VMA (e.g. small immutable Mach-O header snapshots materialized into anonymous
+// pages), avoiding global /proc/<pid>/maps scans across all guest processes. Lock held.
+int reclaim_unmapped_fast_locked() {
+  int freed = 0;
+  for (int i = 1; i < kEntries; ++i) {
+    if (g->entries[i].used && g->entries[i].backing > 0 &&
+        __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
+      free_entry(i);
+      ++freed;
+    }
+  }
+  for (int i = 1; i < kEntries; ++i) {
+    if (g->entries[i].used && g->entries[i].backing == 0 &&
+        __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0 &&
+        !__atomic_load_n(&g->entries[i].file_mapped, __ATOMIC_ACQUIRE)) {
+      free_entry(i);
+      ++freed;
+    }
+  }
+  return freed;
 }
 
 // Frees the entries that no port names and no process maps. Lock held.
@@ -377,9 +407,10 @@ void reclaim_dead_remote() {
   }
 }
 
-// Private/immutable fallback when Android SELinux denies PROT_EXEC on an app_data_file
-// backing file (/.ikernel-shm/mem-*). Restricted strictly to private (copy or immutable)
-// mappings so mutable shared mappings never silently lose alias coherence.
+// Materializes a private/immutable memory-entry slice into anonymous pages (either for small
+// immutable snapshots so adjacent VMAs merge and release the mem-* slot immediately, or when
+// Android SELinux denies PROT_EXEC on /.ikernel-shm/mem-*). Restricted strictly to private
+// (copy or immutable) mappings so mutable shared mappings never lose alias coherence.
 bool map_private_exec_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offset, int prot) {
   void* staging = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (staging == MAP_FAILED) return false;
@@ -394,7 +425,8 @@ bool map_private_exec_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offs
     }
     done += static_cast<uint64_t>(got);
   }
-  __builtin___clear_cache(static_cast<char*>(staging), static_cast<char*>(staging) + len);
+  if (prot & PROT_EXEC)
+    __builtin___clear_cache(static_cast<char*>(staging), static_cast<char*>(staging) + len);
   if (mprotect(staging, len, prot) != 0) {
     munmap(staging, len);
     return false;
@@ -410,7 +442,8 @@ bool map_private_exec_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offs
     remove_overlap_locked(addr, addr + len);
   }
   bump_maps_gen();
-  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  if (prot & PROT_EXEC)
+    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
   return true;
 }
 
@@ -429,6 +462,7 @@ bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offse
     vm::mark(addr, len, true);
     return true;
   }
+  mark_file_mapped(eid);
   void* r = mmap(reinterpret_cast<void*>(addr), len, prot,
                  (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd,
                  static_cast<off_t>(offset));
@@ -487,13 +521,14 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
   int idx;
   {
     shm::Hold h(g->lock);
+    reclaim_unmapped_fast_locked();
     if (g->collect_at == 0) g->collect_at = 1024;
     if (g->used >= g->collect_at) collect();
     idx = -1;
     for (int pass = 0; pass < 2 && idx < 0; ++pass) {
       for (int i = 1; i < kEntries; ++i)
         if (!g->entries[i].used) {
-          g->entries[i] = {true, immutable, static_cast<int32_t>(getpid()), 1, 0, 0, len, ledger};
+          g->entries[i] = {true, immutable, false, static_cast<int32_t>(getpid()), 1, 0, 0, len, ledger};
           idx = i;
           break;
         }
@@ -571,17 +606,44 @@ void visit_maps(uint64_t addr, Visit visit) {
   bool done = false;
   ssize_t got;
   auto parse_line = [&]() {
-    g_maps_line[ll] = 0;
+    const size_t n = ll;
+    g_maps_line[n] = 0;
     ll = 0;
-    unsigned long long lo = 0, hi = 0, off = 0;
-    char perms[8] = {};
-    int pos = 0;
-    if (sscanf(g_maps_line, "%llx-%llx %7s %llx %*s %*s%n", &lo, &hi, perms, &off, &pos) < 4)
-      return;
+    size_t p = 0;
+    auto parse_hex = [&](uint64_t* out) -> bool {
+      uint64_t v = 0;
+      size_t start = p;
+      while (p < n) {
+        unsigned char c = static_cast<unsigned char>(g_maps_line[p]);
+        unsigned d = (c >= '0' && c <= '9') ? (c - '0')
+                   : (c >= 'a' && c <= 'f') ? (c - 'a' + 10)
+                   : (c >= 'A' && c <= 'F') ? (c - 'A' + 10) : 16;
+        if (d >= 16) break;
+        v = (v << 4) | d;
+        ++p;
+      }
+      *out = v;
+      return p > start;
+    };
+    uint64_t lo = 0, hi = 0, off = 0;
+    if (!parse_hex(&lo) || p >= n || g_maps_line[p++] != '-' || !parse_hex(&hi)) return;
     if (hi <= addr) return;
-    int prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
-               (perms[2] == 'x' ? PROT_EXEC : 0);
-    done = !visit(lo, hi, off, prot, perms[3] == 's', g_maps_line + pos);
+    if (p + 5 > n || g_maps_line[p++] != ' ') return;
+    int prot = (g_maps_line[p] == 'r' ? PROT_READ : 0) |
+               (g_maps_line[p + 1] == 'w' ? PROT_WRITE : 0) |
+               (g_maps_line[p + 2] == 'x' ? PROT_EXEC : 0);
+    bool shared = (g_maps_line[p + 3] == 's');
+    p += 4;
+    while (p < n && g_maps_line[p] != ' ') ++p;
+    if (p >= n) return;
+    ++p;
+    if (!parse_hex(&off)) return;
+    // Skip dev and inode fields to reach pathname tail.
+    for (int field = 0; field < 2; ++field) {
+      while (p < n && g_maps_line[p] == ' ') ++p;
+      while (p < n && g_maps_line[p] != ' ') ++p;
+    }
+    done = !visit(lo, hi, off, prot, shared, g_maps_line + p);
   };
   while (!done && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0) {
     for (ssize_t i = 0; i < got && !done; ++i) {
@@ -911,6 +973,7 @@ void commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_pro
     bump_maps_gen();
     return;
   }
+  mark_file_mapped(idx);
   g_local[slot].entry_id = idx;
   g_local[slot].file_off = 0;
   g_local[slot].immutable = true;
@@ -952,13 +1015,14 @@ int new_view(int backing_id, uint64_t base_off, uint64_t len, int imm_filter) {
   }
   // Pin root_id before collect() may run so it cannot be reclaimed underneath us.
   __atomic_add_fetch(&g->entries[root_id].ports, 1, __ATOMIC_ACQ_REL);
+  reclaim_unmapped_fast_locked();
   if (g->collect_at == 0) g->collect_at = 1024;
   if (g->used >= g->collect_at) collect();
   int idx = -1;
   for (int pass = 0; pass < 2 && idx < 0; ++pass) {
     for (int i = 1; i < kEntries; ++i)
       if (!g->entries[i].used) {
-        g->entries[i] = {true, root.immutable, static_cast<int32_t>(getpid()), 1, root_id, root_off, len,
+        g->entries[i] = {true, root.immutable, false, static_cast<int32_t>(getpid()), 1, root_id, root_off, len,
                          root.ledger};
         idx = i;
         break;
@@ -1423,6 +1487,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
           LocalMap dm{dst, dst + size, idx, 0, dst_prot, true, false, true};
           if (insert_slot_locked(dm)) {
             vm::note_ro_cache_write(dst, size);
+            mark_file_mapped(idx);
             void* r = mmap(reinterpret_cast<void*>(dst), size, snap_prot, MAP_PRIVATE | MAP_FIXED, fd, 0);
             if (r != MAP_FAILED) {
               dst_ok = true;
@@ -1477,7 +1542,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     LocalMap lm;
     if (find_local_covering(addr, len, &lm)) {
       uint64_t sub_off = lm.file_off + (addr - lm.lo);
-      if (want_copy && lm.cow_ro && lm.immutable) {
+      if ((want_copy || !(permission & PROT_WRITE)) && lm.cow_ro && lm.immutable) {
         int idx = new_view(lm.entry_id, sub_off, len, /*imm_filter=*/1);
         if (idx > 0) {
           *size = len;
@@ -1516,94 +1581,113 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     }
   }
 
+  struct ShareSlice {
+    uint64_t lo;
+    uint64_t hi;
+    int prot;
+  };
+  std::vector<ShareSlice> slices;
+  bool any_exec_slice = false;
+  bool need_exec_rw = false;
+  bool eff_immutable = !named_create && want_copy;
+
+  if (!named_create && !want_copy) {
+    prepare_write(addr, len);
+    uint64_t cursor = addr;
+    const uint64_t end = addr + len;
+    bool covered = true;
+    bool any_writable_slice = false;
+    bool all_ro_image_files = true;
+    visit_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t, int host_prot, bool shared, const char* raw_path) {
+      if (lo > cursor) {
+        covered = false;
+        return false;
+      }
+      if (hi <= cursor) return true;
+      const uint64_t s_hi = std::min(hi, end);
+      if (host_prot == PROT_NONE) {
+        for (uint64_t p = cursor; p < s_hi; p += vm::kPage) {
+          if (vm::is_free(p, vm::kPage)) {
+            covered = false;
+            return false;
+          }
+        }
+      }
+      const int vprot = logical_prot(cursor, host_prot);
+      if (vprot & PROT_WRITE) any_writable_slice = true;
+      while (*raw_path == ' ') ++raw_path;
+      const bool is_ro_image = !shared && !(vprot & PROT_WRITE) && raw_path[0] == '/' &&
+                               strncmp(raw_path, "/dev/", 5) != 0 &&
+                               strncmp(raw_path, "/memfd:", 7) != 0 &&
+                               strncmp(raw_path, "/dmabuf", 7) != 0 &&
+                               strstr(raw_path, "/.ikernel-shm/") == nullptr;
+      if (!is_ro_image) all_ro_image_files = false;
+
+      const bool is_exec = (vprot & PROT_EXEC) != 0;
+      const int sprot = is_exec ? (vprot | PROT_READ) : (PROT_READ | PROT_WRITE);
+      if (is_exec) {
+        any_exec_slice = true;
+        if (sprot & PROT_WRITE) need_exec_rw = true;
+      }
+      if (!slices.empty() && slices.back().hi == cursor && slices.back().prot == sprot) {
+        slices.back().hi = s_hi;
+      } else {
+        slices.push_back({cursor, s_hi, sprot});
+      }
+      cursor = s_hi;
+      return cursor < end;
+    });
+    if (!covered || cursor < end || slices.empty()) {
+      return 1;  // KERN_INVALID_ADDRESS
+    }
+    // Read-only Mach-O / dyld_shared_cache image segments (max_protection lacks VM_PROT_WRITE
+    // in XNU) and read-only entry requests over read-only VMAs can never be mutated through a
+    // shared alias: treat them as immutable snapshots so we never split or overwrite the
+    // caller's live __TEXT / dyld_shared_cache VMA with thousands of MAP_SHARED mem-* files.
+    if (all_ro_image_files || (!any_writable_slice && !(permission & PROT_WRITE))) {
+      eff_immutable = true;
+    }
+  }
+
   int idx = -1;
   const Ledger ledger = !named_create                    ? Ledger::kNone
                         : (permission & 0x040000 /*PURGABLE*/) ? Ledger::kPurgeable
                         : (permission & 0x002000 /*LEDGER_TAGGED*/) ? Ledger::kTagged
                                                                     : Ledger::kNone;
-  int fd = new_backing(len, &idx, /*immutable=*/!named_create && want_copy, ledger);
+  int fd = new_backing(len, &idx, /*immutable=*/eff_immutable, ledger);
   if (fd < 0) return 6;  // KERN_RESOURCE_SHORTAGE
 
   if (!named_create) {
-    struct ShareSlice {
-      uint64_t lo;
-      uint64_t hi;
-      int prot;
-    };
-    std::vector<ShareSlice> slices;
-    bool any_exec_slice = false;
-    bool need_exec_rw = false;
-    if (!want_copy) {
-      prepare_write(addr, len);
-      uint64_t cursor = addr;
-      const uint64_t end = addr + len;
-      bool covered = true;
-      visit_maps(addr, [&](uint64_t lo, uint64_t hi, uint64_t, int host_prot, bool, const char*) {
-        if (lo > cursor) {
-          covered = false;
-          return false;
+    if (!eff_immutable && any_exec_slice) {
+      // Probe shared executable mapping support on fd before modifying any caller VMA so
+      // SELinux EACCES fails cleanly without partially replacing a multi-VMA range.
+      bool allow_exec_rw = false;
+      if (need_exec_rw) {
+        void* p = mmap(nullptr, vm::kPage, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED, fd, 0);
+        if (p != MAP_FAILED) {
+          munmap(p, vm::kPage);
+          allow_exec_rw = true;
         }
-        if (hi <= cursor) return true;
-        const uint64_t s_hi = std::min(hi, end);
-        if (host_prot == PROT_NONE) {
-          for (uint64_t p = cursor; p < s_hi; p += vm::kPage) {
-            if (vm::is_free(p, vm::kPage)) {
-              covered = false;
-              return false;
-            }
-          }
-        }
-        const int vprot = logical_prot(cursor, host_prot);
-        const bool is_exec = (vprot & PROT_EXEC) != 0;
-        const int sprot = is_exec ? (vprot | PROT_READ) : (PROT_READ | PROT_WRITE);
-        if (is_exec) {
-          any_exec_slice = true;
-          if (sprot & PROT_WRITE) need_exec_rw = true;
-        }
-        if (!slices.empty() && slices.back().hi == cursor && slices.back().prot == sprot) {
-          slices.back().hi = s_hi;
+      }
+      bool allow_exec_rx = allow_exec_rw;
+      int probe_err = 0;
+      if (!allow_exec_rx) {
+        void* p = mmap(nullptr, vm::kPage, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+        if (p != MAP_FAILED) {
+          munmap(p, vm::kPage);
+          allow_exec_rx = true;
         } else {
-          slices.push_back({cursor, s_hi, sprot});
+          probe_err = errno;
         }
-        cursor = s_hi;
-        return cursor < end;
-      });
-      if (!covered || cursor < end || slices.empty()) {
+      }
+      if (!allow_exec_rx) {
         close(fd);
         port_gone(static_cast<uint64_t>(idx));
-        return 1;  // KERN_INVALID_ADDRESS
+        return probe_err == EACCES ? 2 : 1;
       }
-      if (any_exec_slice) {
-        // Probe shared executable mapping support on fd before modifying any caller VMA so
-        // SELinux EACCES fails cleanly without partially replacing a multi-VMA range.
-        bool allow_exec_rw = false;
-        if (need_exec_rw) {
-          void* p = mmap(nullptr, vm::kPage, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED, fd, 0);
-          if (p != MAP_FAILED) {
-            munmap(p, vm::kPage);
-            allow_exec_rw = true;
-          }
-        }
-        bool allow_exec_rx = allow_exec_rw;
-        int probe_err = 0;
-        if (!allow_exec_rx) {
-          void* p = mmap(nullptr, vm::kPage, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
-          if (p != MAP_FAILED) {
-            munmap(p, vm::kPage);
-            allow_exec_rx = true;
-          } else {
-            probe_err = errno;
-          }
-        }
-        if (!allow_exec_rx) {
-          close(fd);
-          port_gone(static_cast<uint64_t>(idx));
-          return probe_err == EACCES ? 2 : 1;
-        }
-        if (!allow_exec_rw) {
-          for (auto& s : slices) {
-            if (s.prot & PROT_EXEC) s.prot &= ~PROT_WRITE;
-          }
+      if (!allow_exec_rw) {
+        for (auto& s : slices) {
+          if (s.prot & PROT_EXEC) s.prot &= ~PROT_WRITE;
         }
       }
     }
@@ -1631,11 +1715,12 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     safe_copy_from_guest(tmp, addr, len, idx);
     munmap(tmp, len);
 
-    if (want_copy) {
+    if (eff_immutable) {
       if (guarded) commit_cow_guard(addr, len, idx, fd, orig_prot);
     } else {
       // Shared extract (VM_SHARE or plain named entry): replace each VMA slice of the owner's
       // range with MAP_SHARED onto fd at its relative offset, preserving per-VMA PROT_EXEC.
+      mark_file_mapped(idx);
       for (const auto& s : slices) {
         void* sr = mmap(reinterpret_cast<void*>(s.lo), s.hi - s.lo, s.prot,
                         MAP_SHARED | MAP_FIXED, fd, static_cast<off_t>(s.lo - addr));
@@ -1740,17 +1825,22 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   // clean RX pages); materialize copy=true executable snapshots into anonymous pages up front,
   // and also fall back to anonymous pages when SELinux refuses MAP_PRIVATE PROT_EXEC on
   // immutable app_data_file entries with EACCES.
-  if (copy && !e.immutable && (prot & PROT_EXEC)) {
+  // Materialize small immutable snapshots (len < kCowMinSize, e.g. thousands of 16 KiB Mach-O
+  // header mirrors mapped by CrashReporter / anti-tamper SDKs) and mutable copy=true executable
+  // snapshots directly into anonymous pages so adjacent VMAs merge cleanly, SELinux never audits
+  // app_data_file execute, and the mem-* entry slot is freed in O(1) upon port_deallocate.
+  if ((e.immutable && !track_cow) || (copy && !e.immutable && (prot & PROT_EXEC))) {
     if (tracked) on_unmap(addr, len);
     bool ok = map_private_exec_from_fd(fd, addr, len, file_off, prot);
     close(fd);
     if (!ok) {
       vm::release(addr, len);
-      return 2;  // KERN_PROTECTION_FAILURE
+      return (prot & PROT_EXEC) ? 2 : 3;
     }
     *addr_io = addr;
     return 0;
   }
+  mark_file_mapped(file_id);
   void* r = mmap(reinterpret_cast<void*>(addr), len, map_prot,
                  (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd, static_cast<off_t>(file_off));
   if (r == MAP_FAILED) {

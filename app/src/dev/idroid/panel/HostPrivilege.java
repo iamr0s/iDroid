@@ -120,6 +120,7 @@ final class HostPrivilege {
     private static final AtomicBoolean syncingPrivilege = new AtomicBoolean(false);
     private static final AtomicBoolean rootStarting = new AtomicBoolean(false);
     private static final AtomicBoolean shizukuUserSvcBinding = new AtomicBoolean(false);
+    private static final AtomicBoolean shizukuAutoPrompted = new AtomicBoolean(false);
     private static final AtomicBoolean liveMacVerified = new AtomicBoolean(false);
     private static final ConcurrentHashMap<String, Method> methodCache = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, List<String>> cachedPackagesByUid = new ConcurrentHashMap<>();
@@ -152,7 +153,23 @@ final class HostPrivilege {
     private static final Shizuku.OnRequestPermissionResultListener PERM_RESULT = (requestCode, grantResult) -> {
         if (grantResult == PackageManager.PERMISSION_GRANTED) {
             onPrivilegeReady();
+            if (!pendingRootCallbacks.isEmpty()) {
+                if (shizukuUid() == 0) {
+                    bindShizukuRootUserService();
+                } else if (currentMode == Mode.AUTO || currentMode == Mode.ROOT) {
+                    ensureDirectRootAsync(null);
+                } else {
+                    failPendingRootCallbacks("shizuku_adb_not_root");
+                }
+            }
         } else {
+            if (!pendingRootCallbacks.isEmpty()) {
+                if (currentMode == Mode.AUTO || currentMode == Mode.ROOT) {
+                    ensureDirectRootAsync(null);
+                } else {
+                    failPendingRootCallbacks("shizuku_permission_denied");
+                }
+            }
             notifyListeners();
         }
     };
@@ -226,9 +243,22 @@ final class HostPrivilege {
         if (mode == Mode.OFF || mode == Mode.SHIZUKU) {
             stopDirectRootDaemon();
         }
+        shizukuAutoPrompted.set(false);
         cachedPackagesByUid.clear();
         activateConfiguredBackend(interactivePrompt);
         notifyListeners();
+    }
+
+    static void maybeAutoRequestShizuku() {
+        Mode m = currentMode;
+        if ((m == Mode.AUTO || m == Mode.SHIZUKU) && isShizukuRunning() && !isShizukuGranted()) {
+            if (shizukuAutoPrompted.compareAndSet(false, true)) {
+                try {
+                    Shizuku.requestPermission(REQUEST_CODE_SHIZUKU);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
     }
 
     static void activateConfiguredBackend(boolean interactivePrompt) {
@@ -333,7 +363,12 @@ final class HostPrivilege {
     static boolean hasRootCapability() {
         Tier t = activeTier();
         if (t == Tier.DIRECT_ROOT || t == Tier.SHIZUKU_ROOT) return true;
-        return currentMode != Mode.OFF && currentMode != Mode.SHIZUKU && hasSuBinary();
+        if ((currentMode == Mode.AUTO || currentMode == Mode.SHIZUKU)
+                && isShizukuRunning() && shizukuUid() == 0) {
+            return true;
+        }
+        // KernelSU / APatch hide /system/bin/su from unprivileged File.exists() until invoked.
+        return currentMode == Mode.ROOT || currentMode == Mode.AUTO;
     }
 
     static int effectiveUid() {
@@ -453,6 +488,49 @@ final class HostPrivilege {
         }
     }
 
+    private static boolean bindShizukuRootUserService() {
+        if (appContext == null) return false;
+        if (!shizukuUserSvcBinding.compareAndSet(false, true)) return true;
+        try {
+            int ver = 1;
+            try {
+                ver = appContext.getPackageManager()
+                        .getPackageInfo(appContext.getPackageName(), 0).versionCode;
+            } catch (Throwable ignored) {
+            }
+            Shizuku.UserServiceArgs args = new Shizuku.UserServiceArgs(
+                    new ComponentName(appContext.getPackageName(), PrivilegeRootServer.class.getName()))
+                    .daemon(false)
+                    .processNameSuffix("priv")
+                    .version(ver);
+            Shizuku.bindUserService(args, new ServiceConnection() {
+                @Override
+                public void onServiceConnected(ComponentName name, IBinder service) {
+                    shizukuUserSvcBinding.set(false);
+                    if (service != null && service.isBinderAlive()) {
+                        shizukuRootUserBinder = service;
+                        for (RootBinderCallback cb : pendingRootCallbacks) {
+                            pendingRootCallbacks.remove(cb);
+                            try { cb.onReady(service); } catch (Throwable ignored) { }
+                        }
+                    } else {
+                        failPendingRootCallbacks("empty_shizuku_user_binder");
+                    }
+                }
+
+                @Override
+                public void onServiceDisconnected(ComponentName name) {
+                    shizukuRootUserBinder = null;
+                }
+            });
+            return true;
+        } catch (Throwable err) {
+            shizukuUserSvcBinding.set(false);
+            Log.w(TAG, "Shizuku bindUserService failed, trying Direct Root if allowed", err);
+            return false;
+        }
+    }
+
     /**
      * Asynchronously obtains a UID-0 {@link PrivilegeRootServer} {@link IBinder} via Direct Root
      * or Shizuku ROOT UserService (zero blocking loops, event-driven callback).
@@ -468,49 +546,23 @@ final class HostPrivilege {
             callback.onReady(shizukuUser);
             return;
         }
-        Tier t = activeTier();
-        if (t == Tier.SHIZUKU_ROOT && appContext != null) {
-            pendingRootCallbacks.add(callback);
-            if (!shizukuUserSvcBinding.compareAndSet(false, true)) return;
-            try {
-                int ver = 1;
+        if ((currentMode == Mode.AUTO || currentMode == Mode.SHIZUKU)
+                && isShizukuRunning() && shizukuUid() == 0 && appContext != null) {
+            if (isShizukuGranted()) {
+                pendingRootCallbacks.add(callback);
+                if (bindShizukuRootUserService()) return;
+                pendingRootCallbacks.remove(callback);
+            } else {
+                pendingRootCallbacks.add(callback);
                 try {
-                    ver = appContext.getPackageManager()
-                            .getPackageInfo(appContext.getPackageName(), 0).versionCode;
+                    Shizuku.requestPermission(REQUEST_CODE_SHIZUKU);
+                    return;
                 } catch (Throwable ignored) {
+                    pendingRootCallbacks.remove(callback);
                 }
-                Shizuku.UserServiceArgs args = new Shizuku.UserServiceArgs(
-                        new ComponentName(appContext.getPackageName(), PrivilegeRootServer.class.getName()))
-                        .daemon(false)
-                        .processNameSuffix("priv")
-                        .version(ver);
-                Shizuku.bindUserService(args, new ServiceConnection() {
-                    @Override
-                    public void onServiceConnected(ComponentName name, IBinder service) {
-                        shizukuUserSvcBinding.set(false);
-                        if (service != null && service.isBinderAlive()) {
-                            shizukuRootUserBinder = service;
-                            for (RootBinderCallback cb : pendingRootCallbacks) {
-                                pendingRootCallbacks.remove(cb);
-                                try { cb.onReady(service); } catch (Throwable ignored) { }
-                            }
-                        } else {
-                            failPendingRootCallbacks("empty_shizuku_user_binder");
-                        }
-                    }
-
-                    @Override
-                    public void onServiceDisconnected(ComponentName name) {
-                        shizukuRootUserBinder = null;
-                    }
-                });
-                return;
-            } catch (Throwable err) {
-                shizukuUserSvcBinding.set(false);
-                Log.w(TAG, "Shizuku bindUserService failed, trying Direct Root if allowed", err);
             }
         }
-        if (currentMode == Mode.ROOT || (currentMode == Mode.AUTO && hasSuBinary())) {
+        if (currentMode == Mode.ROOT || currentMode == Mode.AUTO) {
             ensureDirectRootAsync(callback);
             return;
         }
@@ -864,11 +916,11 @@ final class HostPrivilege {
             } catch (Throwable ignored) {
             }
         }
-        set.add("com.android.shell");
         if (callerUid == 0) {
             set.add("root");
             set.add("android");
         }
+        set.add("com.android.shell");
         List<String> out = new ArrayList<>(set);
         if (resolvedFromPm) {
             cachedPackagesByUid.put(callerUid, out);
@@ -1175,6 +1227,45 @@ final class HostPrivilege {
         return false;
     }
 
+    @SuppressWarnings("unchecked")
+    static List<android.net.wifi.ScanResult> getPrivilegedWifiScanResults() {
+        IBinder wb = wrapService(Context.WIFI_SERVICE);
+        if (wb == null) return null;
+        try {
+            IWifiManager svc = IWifiManager.Stub.asInterface(wb);
+            if (svc == null) return null;
+            IBinder pb = wrapService("package");
+            Method m2 = findMethod(svc.getClass(), "getScanResults", String.class, String.class);
+            Method m2b = findMethod(svc.getClass(), "getScanResults", String.class, Bundle.class);
+            Method m1 = findMethod(svc.getClass(), "getScanResults", String.class);
+            for (String pkg : candidateCallingPackages(effectiveUid(), pb)) {
+                Object res = null;
+                try {
+                    if (m2 != null) res = m2.invoke(svc, pkg, null);
+                    else if (m2b != null) res = m2b.invoke(svc, pkg, null);
+                    else if (m1 != null) res = m1.invoke(svc, pkg);
+                } catch (Throwable ignored) {
+                    try {
+                        if (m1 != null) res = m1.invoke(svc, pkg);
+                    } catch (Throwable ignored2) {
+                    }
+                }
+                if (res instanceof List) {
+                    return (List<android.net.wifi.ScanResult>) res;
+                }
+                if (res != null) {
+                    Method getList = findMethod(res.getClass(), "getList");
+                    if (getList != null) {
+                        Object list = getList.invoke(res);
+                        if (list instanceof List) return (List<android.net.wifi.ScanResult>) list;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
     static WifiInfo getPrivilegedConnectionInfo() {
         IBinder wb = wrapService(Context.WIFI_SERVICE);
         if (wb == null) return null;
@@ -1251,12 +1342,13 @@ final class HostPrivilege {
     }
 
     @SuppressWarnings("deprecation")
-    private static WifiConfiguration buildWifiConfiguration(String ssid, String psk, boolean pureSae, boolean hidden) {
+    private static WifiConfiguration buildWifiConfiguration(String ssid, String psk, boolean pureSae,
+                                                            boolean hidden, boolean allowAutojoin) {
         WifiConfiguration cfg = new WifiConfiguration();
         cfg.SSID = "\"" + ssid + "\"";
         cfg.hiddenSSID = hidden;
         try {
-            cfg.getClass().getField("allowAutojoin").setBoolean(cfg, false);
+            cfg.getClass().getField("allowAutojoin").setBoolean(cfg, allowAutojoin);
         } catch (Throwable ignored) {
         }
         if (psk == null || psk.isEmpty()) {
@@ -1304,7 +1396,7 @@ final class HostPrivilege {
      * {@code setAvoidUnvalidated} or {@code setAcceptUnvalidated}.
      */
     static boolean connectWifiPrimaryAsync(String ssid, String psk, boolean pureSae, boolean hidden,
-                                           ConnectCallback callback) {
+                                           boolean allowAutojoin, ConnectCallback callback) {
         IBinder wb = wrapService(Context.WIFI_SERVICE);
         if (wb == null || ssid == null || ssid.isEmpty()) return false;
         try {
@@ -1314,37 +1406,49 @@ final class HostPrivilege {
             IBinder pb = wrapService("package");
             List<String> pkgs = candidateCallingPackages(callerUid, pb);
             List<AttributionSource> attrs = buildAttributionSources(callerUid, pb);
-            WifiConfiguration cfg = buildWifiConfiguration(ssid, psk, pureSae, hidden);
-
-            for (String pkg : pkgs) {
-                IActionListener listener = new IActionListener.Stub() {
-                    @Override
-                    public void onSuccess() {
-                        if (callback != null) callback.onAccepted();
-                    }
-
-                    @Override
-                    public void onFailure(int reason) {
-                        if (callback != null) callback.onFailure(reason);
-                    }
-                };
-                Bundle extras = new Bundle();
-                if (Build.VERSION.SDK_INT >= 31 && !attrs.isEmpty()) {
-                    AttributionSource matched = attrs.get(0);
-                    for (AttributionSource a : attrs) {
-                        if (pkg.equals(a.getPackageName())) {
-                            matched = a;
-                            break;
-                        }
-                    }
-                    extras.putParcelable(EXTRA_ATTRIBUTION_SOURCE, matched);
-                }
-                if (dispatchWifiConnect(svc, cfg, listener, pkg, extras)) {
-                    return true;
-                }
-            }
+            WifiConfiguration cfg = buildWifiConfiguration(ssid, psk, pureSae, hidden, allowAutojoin);
+            return dispatchConnectWithPkgFallback(svc, cfg, pkgs, attrs, 0, callback);
         } catch (Throwable t) {
             Log.w(TAG, "connectWifiPrimaryAsync failed for " + ssid, t);
+        }
+        return false;
+    }
+
+    private static boolean dispatchConnectWithPkgFallback(IWifiManager svc, WifiConfiguration cfg,
+                                                          List<String> pkgs, List<AttributionSource> attrs,
+                                                          int startIndex, ConnectCallback callback) {
+        for (int i = startIndex; i < pkgs.size(); i++) {
+            final String pkg = pkgs.get(i);
+            final int nextIndex = i + 1;
+            IActionListener listener = new IActionListener.Stub() {
+                @Override
+                public void onSuccess() {
+                    if (callback != null) callback.onAccepted();
+                }
+
+                @Override
+                public void onFailure(int reason) {
+                    if (nextIndex < pkgs.size()
+                            && dispatchConnectWithPkgFallback(svc, cfg, pkgs, attrs, nextIndex, callback)) {
+                        return;
+                    }
+                    if (callback != null) callback.onFailure(reason);
+                }
+            };
+            Bundle extras = new Bundle();
+            if (Build.VERSION.SDK_INT >= 31 && !attrs.isEmpty()) {
+                AttributionSource matched = attrs.get(0);
+                for (AttributionSource a : attrs) {
+                    if (pkg.equals(a.getPackageName())) {
+                        matched = a;
+                        break;
+                    }
+                }
+                extras.putParcelable(EXTRA_ATTRIBUTION_SOURCE, matched);
+            }
+            if (dispatchWifiConnect(svc, cfg, listener, pkg, extras)) {
+                return true;
+            }
         }
         return false;
     }

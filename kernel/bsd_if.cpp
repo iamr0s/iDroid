@@ -35,18 +35,17 @@ struct NetIfInfo {
   bool has_default = false;
 };
 
-bool is_lan_discovery_daemon() {
-  std::string_view exe(idroid::g_exe_path);
-  return exe.ends_with("/mDNSResponder") || exe.ends_with("/airplayd") ||
-         exe.ends_with("/AirPlayXPCHelper") || exe.ends_with("/rapportd") ||
-         exe.ends_with("/sharingd") || exe.ends_with("/carkitd") ||
-         exe.ends_with("/caraccessoryd") || exe.ends_with("/avconferenced");
-}
-
 int en0_flags(const NetIfInfo& info) {
   bool up = info.addr != 0;
   if (!up && wifi::enabled()) up = wifi::powered();
   return up ? 0x8863 : 0x8822;
+}
+
+// en1 is the dedicated virtual Ethernet WAN adapter when Wi-Fi (en0) is enabled.
+// Omit IFF_MULTICAST (0x8000) so mDNSResponder binds Bonjour multicast (224.0.0.251:5353)
+// exclusively to en0 and never sees duplicate LAN interfaces when host WAN is also Wi-Fi.
+int en1_flags(const NetIfInfo& info) {
+  return info.addr != 0 ? 0x0863 : 0x0822;
 }
 
 // Without a panel (shell and local targets), ask Linux for this route. A direct
@@ -107,33 +106,41 @@ uint32_t ipv4_source(uint32_t destination) {
   return ok ? src.sin_addr.s_addr : 0;
 }
 
-NetIfInfo net_if_info() {
+void ensure_ether_gateway(NetIfInfo& info) {
+  if (!info.addr || !info.has_default || info.gateway) return;
+  // Point-to-point TUN VPNs (e.g. FlClash 198.18.0.1/30, WireGuard /32) and 5G 464XLAT CLAT
+  // (192.0.0.4/32) have no L2 router address, whereas iOS configd IPMonitor requires an
+  // on-subnet router != addr on an Ethernet interface to elect Primary IPv4 Service.
+  if (!info.mask || ntohl(info.mask) >= 0xfffffffeu) info.mask = htonl(0xfffffffcu);
+  const uint32_t ip_h = ntohl(info.addr);
+  const uint32_t mask_h = ntohl(info.mask);
+  const uint32_t host_h = ip_h & ~mask_h;
+  info.gateway = htonl((ip_h & mask_h) | (host_h == 1u ? 2u : 1u));
+}
+
+NetIfInfo wifi_if_info() {
   NetIfInfo info;
   uint32_t wifi_ip = 0, wifi_mask = 0, wifi_gw = 0;
-  const bool have_wifi_lan =
-      wifi::host_lan_info(&wifi_ip, &wifi_mask, &wifi_gw, nullptr, nullptr, nullptr) && wifi_ip != 0;
-  if (have_wifi_lan && is_lan_discovery_daemon()) {
+  if (wifi::host_lan_info(&wifi_ip, &wifi_mask, &wifi_gw, nullptr, nullptr, nullptr) && wifi_ip != 0) {
     info.addr = wifi_ip;
     info.mask = wifi_mask ? wifi_mask : htonl(0xffffff00u);
     info.gateway = wifi_gw;
     info.has_default = wifi_gw != 0;
-    return info;
   }
+  return info;
+}
 
+NetIfInfo wan_if_info() {
+  NetIfInfo info;
   const uint32_t dest = htonl(0xc0000201);
   info.addr = ipv4_source(dest);
   if (!info.addr) {
-    if (have_wifi_lan) {
-      info.addr = wifi_ip;
-      info.mask = wifi_mask ? wifi_mask : htonl(0xffffff00u);
-      info.gateway = wifi_gw;
-      info.has_default = wifi_gw != 0;
-    }
+    if (!wifi::enabled()) return wifi_if_info();
     return info;
   }
 
-  // The Android app receives LinkProperties for its default network. Match the
-  // source, even during handover, before taking its prefix or next hop.
+  // The Android app receives LinkProperties for its active networks. Match the
+  // source, even during handover or VPN routing, before taking its prefix or next hop.
   char file[path::kMax + 32];
   snprintf(file, sizeof file, "%s/../network-v4", path::root());
   if (FILE* f = fopen(file, "rb")) {
@@ -144,13 +151,13 @@ NetIfInfo net_if_info() {
       info.gateway = entry[2];
       info.has_default = entry[3] != 0;
       fclose(f);
+      if (wifi::enabled()) ensure_ether_gateway(info);
       return info;
     }
     fclose(f);
   }
-  // A stacked CLAT link can supply IPv4 while LinkProperties lists only
-  // the parent IPv6 link. Match the actual source on Linux in that case
-  // and during handover. Never borrow a different interface's prefix.
+  // A stacked CLAT link or split-route TUN VPN can supply IPv4 when network-v4 only
+  // listed the underlying physical link. Match the actual source on Linux.
   bool found = false;
   ifaddrs* list = nullptr;
   if (!getifaddrs(&list)) {
@@ -165,7 +172,15 @@ NetIfInfo net_if_info() {
   }
   if (!found) return {};
   info.gateway = gateway_to(dest, info.addr, info.has_default);
+  // On Android SELinux blocks AF_NETLINK RTM_GETROUTE for app UIDs, while ipv4_source(dest)
+  // already succeeded via Linux FIB lookup to 192.0.2.1.
+  if (wifi::enabled() && !info.has_default) info.has_default = true;
+  if (wifi::enabled()) ensure_ether_gateway(info);
   return info;
+}
+
+NetIfInfo en0_if_info() {
+  return wifi::enabled() ? wifi_if_info() : wan_if_info();
 }
 
 Sys read_blob(const void* data, uint64_t len, uint64_t oldp, uint64_t oldlenp) {
@@ -212,12 +227,17 @@ void interface_stats(uint8_t* data, bool wide, bool loopback) {
 
 Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
-  const NetIfInfo info = net_if_info();
+  const bool dual = wifi::enabled();
+  const NetIfInfo en0 = en0_if_info();
+  const NetIfInfo en1 = dual ? wan_if_info() : NetIfInfo{};
   static constexpr uint8_t kDefaultEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
-  const uint8_t* en0_mac = iokit::has_bt_mac() ? iokit::bt_mac() : kDefaultEn0Mac;
+  const uint8_t* en0_mac = iokit::has_bt_mac() ? iokit::bt_mac() : (dual ? wifi::kEn0Mac : kDefaultEn0Mac);
+  const uint8_t en1_mac[6] = {static_cast<uint8_t>((en0_mac[0] | 0x02u) & 0xfeu),
+                              en0_mac[1], en0_mac[2], en0_mac[3], en0_mac[4],
+                              static_cast<uint8_t>(en0_mac[5] ^ 0x01u)};
 
   std::vector<uint8_t> out;
-  out.reserve(512);
+  out.reserve(768);
   auto append_if = [&](uint16_t index, const char* ifname, uint8_t iftype, int32_t flags,
                        uint32_t mtu, const uint8_t* mac, uint8_t mac_len, bool has_ipv4,
                        uint32_t ip_be, uint32_t mask_be, bool has_brd) {
@@ -244,7 +264,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
     id[3] = mac_len;                // ifi_addrlen
     id[4] = mac_len ? 14 : 0;       // ifi_hdrlen
     memcpy(id + 8, &mtu, 4);        // ifi_mtu
-    if (index == 1 || index == 4) interface_stats(id, v2, index == 1);
+    if (index == 1 || index == (dual ? 5 : 4)) interface_stats(id, v2, index == 1);
     // sockaddr_dl (AF_LINK = 18), padded to 24 bytes (divisible by both 4 and 8).
     uint8_t* sdl = m + hdr_len;
     size_t nlen = strlen(ifname);
@@ -283,8 +303,8 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
 
   append_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049, 16384, nullptr, 0, true,
             htonl(0x7f000001u), htonl(0xff000000u), false);
-  append_if(4, "en0", 0x06 /* IFT_ETHER */, en0_flags(info), 1500, en0_mac, 6,
-            info.addr != 0, info.addr, info.mask, info.mask != UINT32_MAX);
+  append_if(4, "en0", 0x06 /* IFT_ETHER */, en0_flags(en0), 1500, en0_mac, 6,
+            en0.addr != 0, en0.addr, en0.mask, en0.mask != UINT32_MAX);
 
   bool has_v6_ll = false;
   uint8_t v6_ll[16] = {};
@@ -318,16 +338,30 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
     memcpy(sin6 + 24, &scope_id, 4);
   }
 
+  if (dual) {
+    append_if(5, "en1", 0x06 /* IFT_ETHER */, en1_flags(en1), 1500, en1_mac, 6,
+              en1.addr != 0, en1.addr, en1.mask, en1.mask != UINT32_MAX);
+  }
+
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
 
 // NET_RT_DUMP (op == 1), NET_RT_DUMP2 (op == 7), and NET_RT_FLAGS[_PRIV] (op == 2, 10):
 // Darwin arm64 routing table dump (XNU bsd/net/route.h rt_msghdr / rt_msghdr2, 92 bytes).
-// Emits a default IPv4 route via en0 (index 4) when online so SCNetworkReachability and
-// configd see a default path.
+// Emits a default IPv4 route via en1 (index 5) when Wi-Fi dual-NIC mode is active (or en0
+// index 4 otherwise) so SCNetworkReachability and configd always see a default WAN path.
 Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
-  const NetIfInfo info = net_if_info();
+  const bool dual = wifi::enabled();
+  NetIfInfo info = wan_if_info();
+  uint16_t route_idx = dual ? 5 : 4;
+  if (dual && (!info.addr || !info.has_default)) {
+    NetIfInfo w = wifi_if_info();
+    if (w.addr && w.has_default) {
+      info = w;
+      route_idx = 4;
+    }
+  }
   std::vector<uint8_t> out;
   const int32_t flags = 0x1 | 0x40 | 0x800 | (info.gateway ? 0x2 : 0);  // UP, DONE, STATIC, [GATEWAY]
   const bool want_flags = (op != 2 && op != 10) || (flags & flags_arg) != 0;
@@ -341,7 +375,7 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
     memcpy(m + 0, &msglen16, 2);
     m[2] = 5;                             // RTM_VERSION
     m[3] = v2 ? 0x14 : 0x04;              // RTM_GET2 / RTM_GET
-    uint16_t idx = 4;                     // en0
+    uint16_t idx = route_idx;
     memcpy(m + 4, &idx, 2);
     memcpy(m + 8, &flags, 4);
     int32_t addrs = 0x1 | 0x2 | 0x4;      // RTA_DST | RTA_GATEWAY | RTA_NETMASK
@@ -371,21 +405,25 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
 Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   if (n < 5 || name[2] != 0) return Sys::fail(d::ENOENT_);
+  const bool dual = wifi::enabled();
   // net.link.generic.system.ifcount (IFMIB_SYSTEM=1, IFMIB_IFCOUNT=1): highest if_index.
   if (n == 5 && name[3] == 1 && name[4] == 1) {
-    int32_t ifcount = 4;
+    int32_t ifcount = dual ? 5 : 4;
     return read_blob(&ifcount, sizeof ifcount, oldp, oldlenp);
   }
-  const NetIfInfo info = net_if_info();
+  const NetIfInfo en0 = en0_if_info();
+  const NetIfInfo en1 = dual ? wan_if_info() : NetIfInfo{};
   auto append_mib = [&](std::vector<uint8_t>& dst, int idx) {
     // ifmibdata: 52B header + 128B pack(4) if_data64 = 180B.
     constexpr size_t kSize = 180;
     size_t base = dst.size();
     dst.resize(base + kSize, 0);
     uint8_t* p = dst.data() + base;
-    const char* ifn = (idx == 1) ? "lo0" : "en0";
+    const char* ifn = (idx == 1) ? "lo0" : (idx == 5) ? "en1" : "en0";
     memcpy(p, ifn, strlen(ifn));
-    uint32_t flags = (idx == 1) ? 0x8049u : static_cast<uint32_t>(en0_flags(info));
+    uint32_t flags = (idx == 1) ? 0x8049u
+                     : (idx == 5) ? static_cast<uint32_t>(en1_flags(en1))
+                                  : static_cast<uint32_t>(en0_flags(en0));
     memcpy(p + 20, &flags, 4);
     uint8_t* d = p + 52;
     d[0] = (idx == 1) ? 0x18 : 0x06;  // ifi_type (IFT_LOOP / IFT_ETHER)
@@ -393,10 +431,10 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     d[4] = (idx == 1) ? 0 : 14;       // ifi_hdrlen
     uint32_t mtu = (idx == 1) ? 16384u : 1500u;
     memcpy(d + 8, &mtu, 4);
-    if (idx == 1 || idx == 4) interface_stats(d, true, idx == 1);
+    if (idx == 1 || idx == (dual ? 5 : 4)) interface_stats(d, true, idx == 1);
   };
   if (n == 6 && name[3] == 2 && name[5] == 1) {  // IFMIB_IFDATA, idx, IFDATA_GENERAL
-    if (name[4] != 1 && name[4] != 4) return Sys::fail(d::ENOENT_);
+    if (name[4] != 1 && name[4] != 4 && !(dual && name[4] == 5)) return Sys::fail(d::ENOENT_);
     std::vector<uint8_t> out;
     append_mib(out, name[4]);
     return read_blob(out.data(), out.size(), oldp, oldlenp);
@@ -405,6 +443,7 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     std::vector<uint8_t> out;
     append_mib(out, 1);
     append_mib(out, 4);
+    if (dual) append_mib(out, 5);
     return read_blob(out.data(), out.size(), oldp, oldlenp);
   }
   return Sys::fail(d::ENOENT_);
@@ -447,13 +486,25 @@ Sys interface_list(uint64_t arg) {
   static_assert(sizeof conf == 12);
   if (!copy_in(&conf, arg, sizeof conf)) return Sys::fail(d::EFAULT_);
   if (conf.size < 0) return Sys::fail(d::EINVAL_);
-  NetIfInfo en = net_if_info();
-  uint8_t entries[2][32] = {};
-  memcpy(entries[0], "lo0", 3);
-  put_sin(entries[0] + 16, htonl(0x7f000001));
-  memcpy(entries[1], "en0", 3);
-  put_sin(entries[1] + 16, en.addr);
-  int32_t len = en.addr ? 64 : 32;
+  const bool dual = wifi::enabled();
+  const NetIfInfo en0 = en0_if_info();
+  const NetIfInfo en1 = dual ? wan_if_info() : NetIfInfo{};
+  uint8_t entries[3][32] = {};
+  int count = 0;
+  memcpy(entries[count], "lo0", 3);
+  put_sin(entries[count] + 16, htonl(0x7f000001));
+  ++count;
+  if (en0.addr) {
+    memcpy(entries[count], "en0", 3);
+    put_sin(entries[count] + 16, en0.addr);
+    ++count;
+  }
+  if (dual && en1.addr) {
+    memcpy(entries[count], "en1", 3);
+    put_sin(entries[count] + 16, en1.addr);
+    ++count;
+  }
+  int32_t len = count * 32;
   if (conf.buf) {
     len = std::min(len, conf.size / 32 * 32);
     if (len && !copy_out(conf.buf, entries, len)) return Sys::fail(d::EFAULT_);
@@ -462,6 +513,7 @@ Sys interface_list(uint64_t arg) {
 }
 
 bool net_loopback(const sockaddr_storage& addr);
+bool net_peer_on_wifi_lan(const sockaddr_storage& addr);
 
 // SIOCGCONNINFO64 (XNU bsd/sys/socket_private.h, so_cinforeq64). Only
 // describe established Internet peers. Linux exposes a pending error through
@@ -488,7 +540,7 @@ Sys connection_info(int fd, uint64_t arg) {
   if (poll(&pending, 1, 0) < 0) return Sys::fail(d::err(errno));
   if (pending.revents & POLLERR) return Sys::fail(d::ENOTSUP_);
   req.flags = 0x2 | 0x80;  // CIF_CONNECTED | CIF_PREFERRED
-  req.index = net_loopback(dst) ? 1 : 4;
+  req.index = net_loopback(dst) ? 1 : (wifi::enabled() && !net_peer_on_wifi_lan(dst) ? 5 : 4);
   req.error = 0;
   req.aux_type = req.aux_len = 0;
   auto address = [](sockaddr_storage& sa, socklen_t size, uint64_t ptr, uint32_t& len) {
@@ -506,7 +558,7 @@ Sys connection_info(int fd, uint64_t arg) {
 }
 
 bool net_en0_ipv4(uint32_t* addr, uint32_t* mask) {
-  NetIfInfo info = net_if_info();
+  NetIfInfo info = en0_if_info();
   if (addr) *addr = info.addr;
   if (mask) *mask = info.mask;
   return info.addr != 0;
@@ -531,16 +583,24 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
   // A single ifreq (or the same name prefix in the larger requests).
   char name[17] = {};
   if (!copy_in(name, arg, 16)) { *out = Sys::fail(d::EFAULT_); return true; }
-  bool lo = !strcmp(name, "lo0");
-  if (!lo && strcmp(name, "en0")) { *out = Sys::fail(d::ENXIO_); return true; }
+  const bool dual = wifi::enabled();
+  const bool lo = !strcmp(name, "lo0");
+  const bool is_en0 = !strcmp(name, "en0");
+  const bool is_en1 = dual && !strcmp(name, "en1");
+  if (!lo && !is_en0 && !is_en1) { *out = Sys::fail(d::ENXIO_); return true; }
   auto answer = [&](const auto& v) {
     *out = copy_out(arg + 16, &v, sizeof v) ? Sys::ok() : Sys::fail(d::EFAULT_);
     return true;
   };
+  auto target_info = [&]() -> NetIfInfo {
+    if (lo) return NetIfInfo{htonl(0x7f000001), htonl(0xff000000), 0};
+    return is_en1 ? wan_if_info() : en0_if_info();
+  };
   int32_t mtu = lo ? 16384 : 1500;
   switch (cmd) {
     case 0xc0206911u:  // SIOCGIFFLAGS
-      return answer(static_cast<int16_t>(lo ? 0x8049 : en0_flags(net_if_info())));
+      return answer(static_cast<int16_t>(
+          lo ? 0x8049 : is_en1 ? en1_flags(wan_if_info()) : en0_flags(en0_if_info())));
     case 0xc0206922u: {  // SIOCGIFDSTADDR: Ethernet is not point-to-point
       if (!lo) { *out = Sys::fail(d::EADDRNOTAVAIL_); return true; }
       uint8_t sa[16];
@@ -558,7 +618,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
       return answer(NdInfo{link, link, 30000, 30000, 1000, 1, 0, 64, 0, 0, 0});
     }
     // The host already owns protocol attachment and autoconfiguration.
-    // Acknowledge configd's setup requests only for these two interfaces.
+    // Acknowledge configd's setup requests only for our active interfaces.
     case 0xc0206950u:  // SIOCPROTOATTACH
     case 0xc0206926u:  // SIOCAUTOADDR
     case 0xc0206928u:  // SIOCARPIPLL
@@ -571,7 +631,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     case 0xc0206921u:  // SIOCGIFADDR
     case 0xc0206923u:  // SIOCGIFBRDADDR
     case 0xc0206925u: {  // SIOCGIFNETMASK
-      NetIfInfo info = lo ? NetIfInfo{htonl(0x7f000001), htonl(0xff000000), 0} : net_if_info();
+      NetIfInfo info = target_info();
       if (!info.addr || (lo && cmd == 0xc0206923u)) {
         *out = Sys::fail(d::EADDRNOTAVAIL_);
         return true;
@@ -587,17 +647,16 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     }
     case 0xc020695bu:  // SIOCGIFCAP
     case 0xc020698eu: return answer(uint64_t{0});  // SIOCGIFEFLAGS
-    case 0xc020698au: return answer(lo || net_if_info().addr ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
+    case 0xc020698au: return answer(lo || target_info().addr ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
     case 0xc02069d9u: return answer(uint64_t{1});  // SIOCGIFGENERATIONID
     case 0xc02069a0u: return answer(uint32_t{0});  // SIOCGIFEXPENSIVE
-    case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (WIFI=3 when Wi-Fi bridge enabled)
-      uint32_t sub = (!lo && wifi::enabled()) ? 3u : 0u;
+    case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (WIFI=3 on en0 when Wi-Fi bridge enabled)
+      uint32_t sub = (is_en0 && dual) ? 3u : 0u;
       uint32_t kind[] = {lo ? 24u : 6u, lo ? 1u : 2u, sub};
       return answer(kind);
     }
-    // The functional classification is the one Network.framework already gets
-    // from NECP COPY_INTERFACE. It is independent of the Ethernet medium.
-    case 0xc02069adu: return answer(lo ? 1u : 3u);  // SIOCGIFFUNCTIONALTYPE
+    // The functional classification matches NECP COPY_INTERFACE (1=loopback, 2=wired, 3=Wi-Fi).
+    case 0xc02069adu: return answer(lo ? 1u : (is_en1 ? 2u : 3u));  // SIOCGIFFUNCTIONALTYPE
     case 0xc02c6938u:  // SIOCGIFMEDIA
     case 0xc02c6948u: {  // SIOCGIFXMEDIA
       if (lo) { *out = Sys::fail(d::ENXIO_); return true; }
@@ -607,12 +666,13 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         *out = Sys::fail(d::EFAULT_);
         return true;
       }
-      const int32_t media = wifi::enabled() ? 0x80 : 0x20;  // IFM_IEEE80211 / IFM_ETHER | IFM_AUTO
+      const bool wifi_media = is_en0 && dual;
+      const int32_t media = wifi_media ? 0x80 : 0x20;  // IFM_IEEE80211 / IFM_ETHER | IFM_AUTO
       if (count > 0 && list && !copy_out(list, &media, sizeof media)) {
         *out = Sys::fail(d::EFAULT_);
         return true;
       }
-      bool up = net_if_info().addr != 0 || (wifi::enabled() && wifi::associated());
+      bool up = wifi_media ? wifi::associated() : (target_info().addr != 0);
       int32_t result[] = {media, 0, up ? 3 : 1, up ? media : 0, 1};
       return answer(result);
     }

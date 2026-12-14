@@ -14,6 +14,7 @@
 #include <IOKit/IOKitLib.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <spawn.h>
@@ -53,7 +54,8 @@ static void* pidpath_worker(void* arg) {
     char buf[1024];
     memset(buf, 0, sizeof buf);
     int r = __proc_info(2 /*PROC_INFO_CALL_PIDINFO*/, getpid(), 11 /*PROC_PIDPATHINFO*/, 1, buf, sizeof buf);
-    if (r != 0 || strstr(buf, "bootfixes") == NULL) {
+    const char* img0 = _dyld_get_image_name(0);
+    if (r != 0 || strstr(buf, "bootfixes") == NULL || (img0 && strcmp(buf, img0) != 0)) {
       *fail = 1;
       return NULL;
     }

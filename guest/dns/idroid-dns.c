@@ -1,24 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// iOS's name lookups through Android's resolver, which uses the active network's DNS
-// settings, including Private DNS (net.idroid.resolve4). Two ways in:
-// - DNS-SD getaddrinfo requests from Network.framework, on com.apple.dnssd.service;
-// - DNS queries from mDNSResponder, which answers libc's getaddrinfo (CFHost, C and C++
-//   HTTP clients; issue #210). It asks the servers of iOS's DNS configuration, which configd
-//   makes from the network services in its store: this daemon publishes en0's (its address
-//   and router as the kernel reports them, as IPConfiguration would after DHCP) with this
-//   daemon's own server at 127.0.0.1:53 as its DNS server.
-#include <CoreFoundation/CoreFoundation.h>
+// iOS's name lookups and WAN network service registration through Android's active resolver
+// (net.idroid.resolve4):
+// - Serves RFC 1035 UDP DNS at 127.0.0.1:53 for native /usr/sbin/mDNSResponder (issue #210).
+// - Event-driven via NECP route fd + SCDynamicStore notifications (zero periodic polling),
+//   publishes the built-in virtual Ethernet WAN service (dev.idroid.en1 on en1 in dual-NIC
+//   mode, or dev.idroid.en0 on en0 in single-NIC CLI mode) so configd IPMonitor maintains
+//   State:/Network/Global/{IPv4,DNS} and /private/var/run/resolv.conf independently of Wi-Fi
+//   (en0 / wifid) link transitions.
+// - When invoked without --no-dnssd (standalone CLI / macOS builds where idroid-dns owns
+//   com.apple.dnssd.service), also answers DNS-SD getaddrinfo XPC requests directly.
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#if __has_include(<xpc/xpc.h>)
 #include <arpa/inet.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
-#include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -26,26 +33,194 @@
 
 extern xpc_connection_t mach_listener(const char*, dispatch_queue_t, uint64_t)
     __asm__("_xpc_connection_create_mach_service");
+#else
+typedef long ssize_t;
+typedef uint32_t socklen_t;
 
-static void answer(xpc_connection_t peer, xpc_object_t request);
+struct in_addr { uint32_t s_addr; };
+struct sockaddr { uint8_t sa_len; uint8_t sa_family; char sa_data[14]; };
+struct sockaddr_in {
+  uint8_t sin_len;
+  uint8_t sin_family;
+  uint16_t sin_port;
+  struct in_addr sin_addr;
+  char sin_zero[8];
+};
+struct sockaddr_storage {
+  uint8_t ss_len;
+  uint8_t ss_family;
+  char __ss_pad1[6];
+  int64_t __ss_align;
+  char __ss_pad2[112];
+};
+
+#define AF_INET 2
+#define SOCK_DGRAM 2
+#define F_GETFL 3
+#define F_SETFL 4
+#define O_NONBLOCK 0x0004
+#define EINTR 4
+#define QOS_CLASS_USER_INITIATED 0x19
+#define RTLD_LAZY 0x1
+
+int* __error(void);
+#define errno (*__error())
+
+int snprintf(char*, size_t, const char*, ...);
+int strcmp(const char*, const char*);
+size_t strlen(const char*);
+void* memcpy(void*, const void*, size_t);
+void* memset(void*, int, size_t);
+int memcmp(const void*, const void*, size_t);
+void* malloc(size_t);
+void free(void*);
+
+int fcntl(int, int, ...);
+int ioctl(int, unsigned long, ...);
+int close(int);
+int socket(int, int, int);
+int bind(int, const struct sockaddr*, socklen_t);
+ssize_t sendto(int, const void*, size_t, int, const struct sockaddr*, socklen_t);
+ssize_t recvfrom(int, void*, size_t, int, struct sockaddr*, socklen_t*);
+int sysctlbyname(const char*, void*, size_t*, void*, size_t);
+void* dlopen(const char*, int);
+void* dlsym(void*, const char*);
+
+typedef void* dispatch_queue_t;
+typedef void* dispatch_source_t;
+typedef const struct _dispatch_source_type_s* dispatch_source_type_t;
+extern const struct _dispatch_source_type_s { char _opaque[64]; } _dispatch_source_type_read;
+#define DISPATCH_SOURCE_TYPE_READ (&_dispatch_source_type_read)
+dispatch_queue_t dispatch_queue_create(const char*, void*);
+dispatch_queue_t dispatch_get_global_queue(long, unsigned long);
+dispatch_source_t dispatch_source_create(dispatch_source_type_t, uintptr_t, unsigned long, dispatch_queue_t);
+void dispatch_source_set_event_handler(dispatch_source_t, void (^)(void));
+void dispatch_resume(void*);
+void dispatch_async(dispatch_queue_t, void (^)(void));
+void dispatch_main(void);
+
+typedef void* xpc_object_t;
+typedef void* xpc_connection_t;
+typedef const struct _xpc_type_s* xpc_type_t;
+extern const struct _xpc_type_s { char _o[16]; } _xpc_type_connection;
+extern const struct _xpc_type_s _xpc_type_dictionary;
+extern const struct _xpc_type_s _xpc_type_error;
+
+#define XPC_TYPE_CONNECTION (&_xpc_type_connection)
+#define XPC_TYPE_DICTIONARY (&_xpc_type_dictionary)
+#define XPC_TYPE_ERROR (&_xpc_type_error)
+#define XPC_CONNECTION_MACH_SERVICE_LISTENER (1ULL << 0)
+
+xpc_type_t xpc_get_type(xpc_object_t);
+xpc_object_t xpc_retain(xpc_object_t);
+void xpc_release(xpc_object_t);
+xpc_connection_t xpc_connection_create_mach_service(const char*, dispatch_queue_t, uint64_t);
+#define mach_listener xpc_connection_create_mach_service
+void xpc_connection_set_event_handler(xpc_connection_t, void (^)(xpc_object_t));
+void xpc_connection_resume(xpc_connection_t);
+void xpc_connection_cancel(xpc_connection_t);
+void xpc_connection_send_message(xpc_connection_t, xpc_object_t);
+
+xpc_object_t xpc_dictionary_create(const char* const*, const xpc_object_t*, size_t);
+xpc_object_t xpc_dictionary_create_reply(xpc_object_t);
+const char* xpc_dictionary_get_string(xpc_object_t, const char*);
+uint64_t xpc_dictionary_get_uint64(xpc_object_t, const char*);
+xpc_object_t xpc_dictionary_get_value(xpc_object_t, const char*);
+void xpc_dictionary_set_string(xpc_object_t, const char*, const char*);
+void xpc_dictionary_set_uint64(xpc_object_t, const char*, uint64_t);
+void xpc_dictionary_set_int64(xpc_object_t, const char*, int64_t);
+void xpc_dictionary_set_data(xpc_object_t, const char*, const void*, size_t);
+void xpc_dictionary_set_value(xpc_object_t, const char*, xpc_object_t);
+xpc_object_t xpc_array_create(const xpc_object_t*, size_t);
+void xpc_array_append_value(xpc_object_t, xpc_object_t);
+#endif
+
+static uint16_t bswap16_u(uint16_t x) { return (uint16_t)((x >> 8) | (x << 8)); }
+static uint32_t bswap32_u(uint32_t x) {
+  return ((x >> 24) & 0xff) | ((x >> 8) & 0xff00) | ((x << 8) & 0xff0000) | ((x << 24) & 0xff000000u);
+}
+
+static int sys_sysctl_read(const int* name, unsigned int namelen, void* oldp, size_t* oldlenp) {
+  register uint64_t x0 __asm__("x0") = (uint64_t)name;
+  register uint64_t x1 __asm__("x1") = (uint64_t)namelen;
+  register uint64_t x2 __asm__("x2") = (uint64_t)oldp;
+  register uint64_t x3 __asm__("x3") = (uint64_t)oldlenp;
+  register uint64_t x4 __asm__("x4") = 0;
+  register uint64_t x5 __asm__("x5") = 0;
+  register uint64_t x16 __asm__("x16") = 202ULL;  // B_sysctl
+  __asm__ volatile(
+      "svc #0x80\n\t"
+      "b.cs 1f\n\t"
+      "mov x0, #0\n\t"
+      "b 2f\n\t"
+      "1:\n\t"
+      "mov x0, #-1\n\t"
+      "2:\n\t"
+      : "+r"(x0), "+r"(x1)
+      : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x16)
+      : "memory", "cc");
+  return (int)(long)x0;
+}
+
+static int sys_necp_open(void) {
+  register uint64_t x0 __asm__("x0") = 0;
+  register uint64_t x16 __asm__("x16") = 501ULL;  // B_necp_open
+  __asm__ volatile(
+      "svc #0x80\n\t"
+      "b.cc 1f\n\t"
+      "mov x0, #-1\n\t"
+      "1:\n\t"
+      : "+r"(x0)
+      : "r"(x16)
+      : "memory", "cc");
+  return (int)(long)x0;
+}
+
+static long sys_necp_client_action(int fd, uint32_t action, uint8_t* client_id, size_t id_len,
+                                   uint8_t* buf, size_t buf_size) {
+  register uint64_t x0 __asm__("x0") = (uint64_t)(uint32_t)fd;
+  register uint64_t x1 __asm__("x1") = (uint64_t)action;
+  register uint64_t x2 __asm__("x2") = (uint64_t)client_id;
+  register uint64_t x3 __asm__("x3") = (uint64_t)id_len;
+  register uint64_t x4 __asm__("x4") = (uint64_t)buf;
+  register uint64_t x5 __asm__("x5") = (uint64_t)buf_size;
+  register uint64_t x16 __asm__("x16") = 502ULL;  // B_necp_client_action
+  __asm__ volatile(
+      "svc #0x80\n\t"
+      "b.cc 1f\n\t"
+      "mov x0, #-1\n\t"
+      "1:\n\t"
+      : "+r"(x0), "+r"(x1)
+      : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x16)
+      : "memory", "cc");
+  return (long)x0;
+}
+
+static void answer_dnssd(xpc_connection_t peer, xpc_object_t request);
 static int serve_queries(void);
-static void publish_service(void);
+static void start_service_publisher(void);
 
-int main(void) {
-  // en0's service names this daemon's server, so only once the server is there.
-  if (serve_queries()) publish_service();
-  xpc_connection_t listener = mach_listener("com.apple.dnssd.service", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
-  xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
-    if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
-    xpc_connection_set_event_handler(peer, ^(xpc_object_t request) {
-      xpc_type_t type = xpc_get_type(request);
-      if (type == XPC_TYPE_DICTIONARY) answer(peer, request);
-      else if (type == XPC_TYPE_ERROR) xpc_connection_cancel(peer);
+int main(int argc, char** argv) {
+  int enable_dnssd = 1;
+  for (int i = 1; i < argc; ++i) {
+    if (argv[i] && strcmp(argv[i], "--no-dnssd") == 0) enable_dnssd = 0;
+  }
+  if (serve_queries()) start_service_publisher();
+  if (enable_dnssd) {
+    xpc_connection_t listener = mach_listener("com.apple.dnssd.service", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
+    xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
+      if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
+      xpc_connection_set_event_handler(peer, ^(xpc_object_t request) {
+        xpc_type_t type = xpc_get_type(request);
+        if (type == XPC_TYPE_DICTIONARY) answer_dnssd(peer, request);
+        else if (type == XPC_TYPE_ERROR) xpc_connection_cancel(peer);
+      });
+      xpc_connection_resume(peer);
     });
-    xpc_connection_resume(peer);
-  });
-  xpc_connection_resume(listener);
+    xpc_connection_resume(listener);
+  }
   dispatch_main();
+  return 0;
 }
 
 static void add_record(xpc_object_t results, const char* name, int type, const void* addr) {
@@ -70,7 +245,7 @@ struct LookupQuery {
   int want_svcb;
 };
 
-static void answer(xpc_connection_t peer, xpc_object_t request) {
+static void answer_dnssd(xpc_connection_t peer, xpc_object_t request) {
   const char* command = xpc_dictionary_get_string(request, "command");
   xpc_object_t params = xpc_dictionary_get_value(request, "params");
   const char* host = params && xpc_get_type(params) == XPC_TYPE_DICTIONARY ?
@@ -84,8 +259,6 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
     xpc_release(reply);
   }
   if (!lookup) return;
-  // Run the blocking Android resolver query concurrently so one slow lookup does not
-  // head-of-line block other DNS requests on the same XPC connection.
   struct LookupQuery q;
   memcpy(q.host, host, host_len + 1);
   snprintf(q.name, sizeof q.name, "%s%s", q.host, q.host[host_len - 1] == '.' ? "" : ".");
@@ -113,9 +286,7 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
   });
 }
 
-// DNS queries (RFC 1035) on 127.0.0.1:53, for mDNSResponder: an A question is answered from
-// Android's resolver, any other with no records (IPv4 only, as Network.framework's answers).
-// The kernel keeps the port to iDroid (a local socket in the app's own directory).
+// DNS queries (RFC 1035) on 127.0.0.1:53 for mDNSResponder.
 enum { kDnsHeader = 12, kDnsMax = 512, kDnsTtl = 60 };
 
 struct Query {
@@ -123,26 +294,23 @@ struct Query {
   struct sockaddr_storage from;
   socklen_t from_len;
   size_t len;
-  uint8_t packet[kDnsMax + 1];  // distinguish an oversized datagram from an exact fit
+  uint8_t packet[kDnsMax + 1];
 };
 
-static void reply(struct Query* q) {
+static void reply_dns(struct Query* q) {
   const uint8_t* p = q->packet;
   uint8_t out[kDnsMax];
-  // The question: one, its name in labels (never compressed in a question).
   int rcode = 0, qend = 0, count = 0;
-  char name[256];  // as Android's resolver takes it: absolute, with its last dot
+  char name[256];
   size_t at = kDnsHeader, name_len = 0;
-  if (q->len < kDnsHeader || (p[2] & 0x80)) return;  // not a query
-  if ((p[2] & 0x78) || p[4] || p[5] != 1) rcode = (p[2] & 0x78) ? 4 : 1;  // NOTIMP / FORMERR
+  if (q->len < kDnsHeader || (p[2] & 0x80)) return;
+  if ((p[2] & 0x78) || p[4] || p[5] != 1) rcode = (p[2] & 0x78) ? 4 : 1;
   while (!rcode && at < q->len && p[at]) {
     size_t label = p[at++];
     if (label > 63 || at + label > q->len || at + label - kDnsHeader > 254) {
       rcode = 1;
       break;
     }
-    // Preserve label boundaries in the dotted C string and pass only bytes
-    // that Android's dnsproxyd command parser will leave alone.
     for (size_t i = 0; i < label; ++i) {
       uint8_t c = p[at + i];
       if (c <= ' ' || c == '.' || c == '"' || c == '\\') { rcode = 1; break; }
@@ -154,11 +322,11 @@ static void reply(struct Query* q) {
     at += label;
   }
   if (!rcode && at + 5 > q->len) rcode = 1;
-  if (!rcode && name_len) name[name_len++] = '.';  // the root label: no search domains
+  if (!rcode && name_len) name[name_len++] = '.';
   if (!rcode) qend = (int)(at + 5);
   memcpy(out, p, rcode ? kDnsHeader : (size_t)qend);
-  out[2] = 0x80 | (p[2] & 0x79);  // a response, the query's opcode and RD
-  out[3] = 0x80 | rcode;          // RA
+  out[2] = 0x80 | (p[2] & 0x79);
+  out[3] = 0x80 | rcode;
   out[4] = 0;
   out[5] = rcode ? 0 : 1;
   memset(out + 6, 0, 6);
@@ -171,7 +339,6 @@ static void reply(struct Query* q) {
     name[name_len] = 0;
     if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) size = 0;
     for (size_t i = 0; i < size / 4 && len + 16 <= sizeof out; ++i, ++count) {
-      // The name is the question's (a pointer to offset 12), class IN, a minute.
       const uint8_t rr[12] = {0xc0, kDnsHeader, 0, 1, 0, 1, 0, 0, 0, kDnsTtl, 0, 4};
       memcpy(out + len, rr, sizeof rr);
       memcpy(out + len + sizeof rr, &addresses[i], 4);
@@ -179,30 +346,36 @@ static void reply(struct Query* q) {
     }
   }
   out[7] = (uint8_t)count;
-  sendto(q->fd, out, len, 0, (struct sockaddr*)&q->from, q->from_len);
+  (void)sendto(q->fd, out, len, 0, (struct sockaddr*)&q->from, q->from_len);
 }
 
-// 1 where the server is listening.
 static int serve_queries(void) {
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET, .sin_port = htons(53),
-                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof addr);
+  addr.sin_len = sizeof addr;
+  addr.sin_family = AF_INET;
+  addr.sin_port = bswap16_u(53);
+  addr.sin_addr.s_addr = bswap32_u(0x7f000001u);
   if (fd < 0 || bind(fd, (struct sockaddr*)&addr, sizeof addr) != 0) {
-    fprintf(stderr, "idroid-dns: no server at 127.0.0.1:53: %s\n", strerror(errno));
     if (fd >= 0) close(fd);
     return 0;
   }
-  int flags = fcntl(fd, F_GETFL);
+  int flags = fcntl(fd, F_GETFL, 0);
   if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-    fprintf(stderr, "idroid-dns: cannot make UDP socket nonblocking: %s\n", strerror(errno));
     close(fd);
     return 0;
   }
-  dispatch_source_t source =
-      dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, dispatch_queue_create("dev.idroid.dns.udp", NULL));
+  dispatch_source_t source = dispatch_source_create(
+      DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0,
+      dispatch_queue_create("dev.idroid.dns.udp", NULL));
+  if (!source) {
+    close(fd);
+    return 0;
+  }
   dispatch_source_set_event_handler(source, ^{
     for (;;) {
-      struct Query* q = malloc(sizeof *q);
+      struct Query* q = (struct Query*)malloc(sizeof *q);
       if (!q) return;
       q->fd = fd;
       q->from_len = sizeof q->from;
@@ -214,9 +387,8 @@ static int serve_queries(void) {
         return;
       }
       q->len = (size_t)n;
-      // Android's resolver blocks: each query on its own, as the DNS-SD requests are.
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        reply(q);
+        reply_dns(q);
         free(q);
       });
     }
@@ -225,29 +397,22 @@ static int serve_queries(void) {
   return 1;
 }
 
-// en0's service in configd's store: State:/Network/Service/<id>/IPv4 and DNS. IPMonitor
-// makes a service with an address and router primary. A direct link gets a supplemental
-// resolver instead. Looked at again every few seconds, as nothing
-// tells this daemon when Android's network changes; published again when it has, or when the
-// store has lost it (configd started again).
-//
-// The iOS SDK marks configd's store unavailable (it is the system's own interface there) and
-// has no <net/route.h>, so the store's functions, its key and property names, and the routing
-// messages' layout are declared here: the names as SystemConfiguration exports them and its
-// schema spells them, the layout as Darwin's routing sysctl writes it (struct rt_msghdr in
-// XNU's bsd/net/route.h).
-typedef const struct __SCDynamicStore* SCDynamicStoreRef;
-extern SCDynamicStoreRef store_create(CFAllocatorRef, CFStringRef, void*, void*) __asm__("_SCDynamicStoreCreate");
-extern Boolean store_set(SCDynamicStoreRef, CFDictionaryRef, CFArrayRef, CFArrayRef)
-    __asm__("_SCDynamicStoreSetMultiple");
-extern CFPropertyListRef store_copy(SCDynamicStoreRef, CFStringRef) __asm__("_SCDynamicStoreCopyValue");
-extern int sc_error(void) __asm__("_SCError");
-extern const char* sc_error_string(int) __asm__("_SCErrorString");
+// ============================================================================
+// Event-driven SCDynamicStore WAN Service Publisher (en1 dual-NIC / en0 CLI)
+// ============================================================================
+typedef void* (*fn_cfstr_create_t)(void*, const char*, uint32_t);
+typedef void* (*fn_cfarr_create_t)(void*, const void**, long, const void*);
+typedef long (*fn_cfarr_count_t)(void*);
+typedef void* (*fn_cfdict_create_t)(void*, const void**, const void**, long, const void*, const void*);
+typedef const void* (*fn_cfdict_get_t)(void*, const void*);
+typedef void (*fn_cfrel_t)(void*);
+typedef void* (*fn_sc_create_t)(void*, void*, void (*)(void*, void*, void*), void*);
+typedef void* (*fn_sc_copy_t)(void*, void*);
+typedef uint8_t (*fn_sc_set_mult_t)(void*, void*, void*, void*);
+typedef uint8_t (*fn_sc_notify_keys_t)(void*, void*, void*);
+typedef uint8_t (*fn_sc_set_queue_t)(void*, dispatch_queue_t);
+typedef uint32_t (*fn_notify_reg_t)(const char*, int*, dispatch_queue_t, void (^)(int));
 
-#define SERVICE_KEY "State:/Network/Service/dev.idroid.en0/"
-enum { kRecheckSeconds = 10 };
-
-enum { kNetRtFlags = 2, kRtfGateway = 0x2, kRtaxDst = 0, kRtaxGateway = 1, kRtaxMax = 8 };
 struct RouteMessage {
   uint16_t msglen;
   uint8_t version, type;
@@ -256,155 +421,456 @@ struct RouteMessage {
   uint32_t inits;
   uint32_t metrics[14];
 };
-_Static_assert(sizeof(struct RouteMessage) == 92, "struct rt_msghdr");
 
 struct Lease {
-  struct in_addr addr, mask, router;
+  uint32_t addr_be;
+  uint32_t mask_be;
+  uint32_t router_be;
 };
 
-// 1 for a complete lease, 0 for no service. A failed snapshot (-1) must not
-// withdraw the working resolver while a link change is still being observed.
-static int read_lease(struct Lease* lease) {
-  memset(lease, 0, sizeof *lease);
-  struct ifaddrs* list = NULL;
-  if (getifaddrs(&list) != 0) return -1;
-  for (struct ifaddrs* i = list; i; i = i->ifa_next) {
-    if (strcmp(i->ifa_name, "en0") || !i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
-    lease->addr = ((struct sockaddr_in*)i->ifa_addr)->sin_addr;
-    if (i->ifa_netmask) lease->mask = ((struct sockaddr_in*)i->ifa_netmask)->sin_addr;
-    break;
+static struct {
+  int libs_ready;
+  int store_ready;
+  int use_en1;
+  uint16_t if_index;
+  const char* if_name;
+  int have_state;
+  struct Lease last;
+  dispatch_queue_t queue;
+  void* store;
+  void* store_name;
+  void* setup_if_key;
+  void* if_link_key;
+  void* svc_ipv4_key;
+  void* svc_dns_key;
+  void* global_ipv4_key;
+  void* global_dns_key;
+  void* servers_key;
+  const void* cf_true;
+  const void* arr_cbs;
+  const void* dict_kcbs;
+  const void* dict_vcbs;
+  fn_cfstr_create_t cfstr;
+  fn_cfarr_create_t cfarr;
+  fn_cfarr_count_t cfarr_count;
+  fn_cfdict_create_t cfdict;
+  fn_cfdict_get_t cfdict_get;
+  fn_cfrel_t cfrel;
+  fn_sc_create_t sc_create;
+  fn_sc_copy_t sc_copy;
+  fn_sc_set_mult_t sc_set_mult;
+  fn_sc_notify_keys_t sc_notify;
+  fn_sc_set_queue_t sc_queue;
+} g_sc;
+
+static int detect_en1_present(void) {
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return 0;
+  uint8_t ifr[32];
+  memset(ifr, 0, sizeof ifr);
+  memcpy(ifr, "en1", 3);
+  int ok = ioctl(fd, 0xc0206911UL /* SIOCGIFFLAGS */, ifr) == 0;
+  close(fd);
+  return ok;
+}
+
+static int read_wan_lease(struct Lease* out) {
+  memset(out, 0, sizeof *out);
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return -1;
+  uint8_t ifr[32];
+  memset(ifr, 0, sizeof ifr);
+  memcpy(ifr, g_sc.if_name, 3);
+  if (ioctl(fd, 0xc0206921UL /* SIOCGIFADDR */, ifr) == 0) {
+    memcpy(&out->addr_be, ifr + 20, 4);
   }
-  freeifaddrs(list);
-  if (!lease->addr.s_addr) return 0;
-  unsigned index = if_nametoindex("en0");
-  int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, kNetRtFlags, kRtfGateway};
-  size_t size = 0;
-  if (!index || sysctl(mib, 6, NULL, &size, NULL, 0) != 0) return -1;
-  if (!size) return 1;
-  char* table = malloc(size);
-  if (!table || sysctl(mib, 6, table, &size, NULL, 0) != 0) {
-    free(table);
-    return -1;
+  memset(ifr, 0, sizeof ifr);
+  memcpy(ifr, g_sc.if_name, 3);
+  if (out->addr_be != 0 && ioctl(fd, 0xc0206925UL /* SIOCGIFNETMASK */, ifr) == 0) {
+    memcpy(&out->mask_be, ifr + 20, 4);
   }
-  // Each message: its header, then its addresses in RTA_ bit order, each rounded up to 4 bytes.
-  for (char* at = table; at + sizeof(struct RouteMessage) <= table + size;) {
-    struct RouteMessage* rtm = (struct RouteMessage*)at;
-    if (rtm->msglen < sizeof *rtm || at + rtm->msglen > table + size) break;
-    char* end = at + rtm->msglen;
-    struct sockaddr* found[kRtaxMax] = {0};
-    char* sa = (char*)(rtm + 1);
-    for (int bit = 0; bit < kRtaxMax && sa + 2 <= end; ++bit) {
-      if (!(rtm->addrs & (1 << bit))) continue;
-      size_t sa_len = (uint8_t)sa[0];
-      if (sa + (sa_len ? sa_len : 4) > end) break;
-      found[bit] = (struct sockaddr*)sa;
-      sa += sa_len ? ((sa_len + 3) & ~(size_t)3) : 4;
+  close(fd);
+  if (out->addr_be == 0) return 0;
+  if (out->mask_be == 0) out->mask_be = bswap32_u(0xffffff00u);
+
+  // CTL_NET (4), PF_ROUTE (17), 0, AF_INET (2), NET_RT_FLAGS (2), RTF_GATEWAY (2).
+  int mib[6] = {4, 17, 0, 2, 2, 2};
+  uint8_t table[512];
+  size_t size = sizeof table;
+  if (sys_sysctl_read(mib, 6, table, &size) == 0 && size >= sizeof(struct RouteMessage)) {
+    for (size_t off = 0; off + sizeof(struct RouteMessage) <= size;) {
+      const struct RouteMessage* rtm = (const struct RouteMessage*)(table + off);
+      if (rtm->msglen < sizeof(struct RouteMessage) || off + rtm->msglen > size) break;
+      const uint8_t* end = table + off + rtm->msglen;
+      const uint8_t* found[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+      const uint8_t* sa = table + off + sizeof(struct RouteMessage);
+      for (int bit = 0; bit < 8 && sa + 2 <= end; ++bit) {
+        if (!(rtm->addrs & (1 << bit))) continue;
+        size_t sa_len = sa[0];
+        size_t step = sa_len ? ((sa_len + 3u) & ~(size_t)3u) : 4u;
+        if (sa + step > end) break;
+        found[bit] = sa;
+        sa += step;
+      }
+      const uint8_t* dst = found[0];
+      const uint8_t* gw = found[1];
+      if (rtm->index == g_sc.if_index && dst && dst[0] >= 8 && dst[1] == 2 &&
+          gw && gw[0] >= 8 && gw[1] == 2) {
+        uint32_t dst_ip = 0;
+        memcpy(&dst_ip, dst + 4, 4);
+        if (dst_ip == 0) {
+          memcpy(&out->router_be, gw + 4, 4);
+          break;
+        }
+      }
+      off += rtm->msglen;
     }
-    struct sockaddr* dst = found[kRtaxDst];
-    struct sockaddr* gw = found[kRtaxGateway];
-    if (rtm->index == index && dst && dst->sa_family == AF_INET && dst->sa_len >= 8 && gw &&
-        gw->sa_family == AF_INET && gw->sa_len >= 8 && !((struct sockaddr_in*)dst)->sin_addr.s_addr) {
-      lease->router = ((struct sockaddr_in*)gw)->sin_addr;
-      break;
-    }
-    at = end;
   }
-  free(table);
   return 1;
 }
 
-static CFArrayRef one_address(struct in_addr addr) {
-  char text[INET_ADDRSTRLEN];
-  inet_ntop(AF_INET, &addr, text, sizeof text);
-  CFStringRef s = CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8);
-  CFArrayRef array = CFArrayCreate(NULL, (const void**)&s, 1, &kCFTypeArrayCallBacks);
-  CFRelease(s);
-  return array;
+static void format_ipv4(uint32_t ip_be, char out[16]) {
+  const uint8_t* b = (const uint8_t*)&ip_be;
+  snprintf(out, 16, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
 }
 
-static CFDictionaryRef dictionary(const void** keys, const void** values, CFIndex count) {
-  return CFDictionaryCreate(NULL, keys, values, count, &kCFTypeDictionaryKeyCallBacks,
-                            &kCFTypeDictionaryValueCallBacks);
+static void sync_wan_service(void);
+
+static void sc_changed_cb(void* store, void* changed_keys, void* info) {
+  (void)store;
+  (void)changed_keys;
+  (void)info;
+  sync_wan_service();
 }
 
-// Sets en0's service (lease) or takes it away (NULL); 1 where the store took the change.
-static int publish(SCDynamicStoreRef store, const struct Lease* lease) {
-  CFStringRef ipv4_key = CFSTR(SERVICE_KEY "IPv4"), dns_key = CFSTR(SERVICE_KEY "DNS");
-  Boolean done;
-  if (!lease) {
-    const void* keys[] = {ipv4_key, dns_key};
-    CFArrayRef gone = CFArrayCreate(NULL, keys, 2, &kCFTypeArrayCallBacks);
-    done = store_set(store, NULL, gone, NULL);
-    CFRelease(gone);
-  } else {
-    CFArrayRef addresses = one_address(lease->addr), masks = one_address(lease->mask),
-               router = one_address(lease->router), servers = one_address((struct in_addr){htonl(INADDR_LOOPBACK)});
-    const void* ipv4_keys[] = {CFSTR("Addresses"), CFSTR("SubnetMasks"), CFSTR("InterfaceName"), CFSTR("Router")};
-    const void* ipv4_values[] = {addresses, masks, CFSTR("en0"), CFArrayGetValueAtIndex(router, 0)};
-    // Direct links have no router for IPMonitor to elect as primary. Ask
-    // configd for a supplemental resolver matching the root domain instead.
-    const void* root = CFSTR("");
-    CFArrayRef domains = CFArrayCreate(NULL, &root, 1, &kCFTypeArrayCallBacks);
-    const void* dns_keys[] = {CFSTR("ServerAddresses"), CFSTR("SupplementalMatchDomains")};
-    const void* dns_values[] = {servers, domains};
-    CFDictionaryRef ipv4 = dictionary(ipv4_keys, ipv4_values, lease->router.s_addr ? 4 : 3);
-    CFDictionaryRef dns = dictionary(dns_keys, dns_values, lease->router.s_addr ? 1 : 2);
-    CFRelease(domains);
-    const void* keys[] = {ipv4_key, dns_key};
-    const void* values[] = {ipv4, dns};
-    CFDictionaryRef both = dictionary(keys, values, 2);
-    done = store_set(store, both, NULL, NULL);
-    CFRelease(both);
-    CFRelease(dns);
-    CFRelease(ipv4);
-    CFRelease(servers);
-    CFRelease(router);
-    CFRelease(masks);
-    CFRelease(addresses);
+static void reset_store(void) {
+  if (g_sc.store) {
+    g_sc.cfrel(g_sc.store);
+    g_sc.store = NULL;
   }
-  if (!done) fprintf(stderr, "idroid-dns: cannot publish en0's service: %s\n", sc_error_string(sc_error()));
-  return done;
+  g_sc.store_ready = 0;
+  g_sc.have_state = -1;
 }
 
-// Whether the store still has en0's service (it has none after configd starts again).
-static int still_published(SCDynamicStoreRef store) {
-  CFPropertyListRef dns = store_copy(store, CFSTR(SERVICE_KEY "DNS"));
+static int ensure_store(void) {
+  if (!g_sc.libs_ready) return 0;
+  if (g_sc.store && g_sc.store_ready) return 1;
+  if (!g_sc.store) {
+    g_sc.store = g_sc.sc_create(NULL, g_sc.store_name, sc_changed_cb, NULL);
+    if (!g_sc.store) return 0;
+  }
+  const void* watch[4] = {
+      g_sc.svc_ipv4_key, g_sc.svc_dns_key,
+      g_sc.global_ipv4_key, g_sc.global_dns_key,
+  };
+  void* watch_arr = g_sc.cfarr(NULL, watch, 4, g_sc.arr_cbs);
+  if (watch_arr) {
+    (void)g_sc.sc_notify(g_sc.store, watch_arr, NULL);
+    g_sc.cfrel(watch_arr);
+  }
+  (void)g_sc.sc_queue(g_sc.store, g_sc.queue);
+  g_sc.store_ready = 1;
+  return 1;
+}
+
+static int service_still_published(void) {
+  void* dns = g_sc.sc_copy(g_sc.store, g_sc.svc_dns_key);
   if (!dns) return 0;
-  CFRelease(dns);
-  CFPropertyListRef ipv4 = store_copy(store, CFSTR(SERVICE_KEY "IPv4"));
+  const void* arr = g_sc.cfdict_get(dns, g_sc.servers_key);
+  int ok = (arr && g_sc.cfarr_count((void*)arr) > 0) ? 1 : 0;
+  g_sc.cfrel(dns);
+  if (!ok) return 0;
+  void* ipv4 = g_sc.sc_copy(g_sc.store, g_sc.svc_ipv4_key);
   if (!ipv4) return 0;
-  CFRelease(ipv4);
+  g_sc.cfrel(ipv4);
   return 1;
 }
 
-static void publish_service(void) {
-  dispatch_queue_t queue = dispatch_queue_create("dev.idroid.dns.service", NULL);
-  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-  // The session is the timer's: one that failed (configd gone, or back without it) is let go,
-  // and the next look opens another and publishes again.
-  __block SCDynamicStoreRef store = NULL;
-  __block struct Lease last;
-  __block int have = -1;  // what the store has: -1 unknown, 0 nothing, 1 the lease in last
-  dispatch_source_set_event_handler(timer, ^{
-    if (!store && !(store = store_create(NULL, CFSTR("dev.idroid.dns"), NULL, NULL))) {
-      fprintf(stderr, "idroid-dns: no configd store: %s\n", sc_error_string(sc_error()));
-      return;
+static void ensure_en1_setup_and_link(void) {
+  if (!g_sc.use_en1 || !g_sc.setup_if_key) return;
+  const uint32_t kUtf8 = 0x08000100u;
+  void* existing = g_sc.sc_copy(g_sc.store, g_sc.setup_if_key);
+  if (existing) {
+    g_sc.cfrel(existing);
+  } else {
+    void* k_dev = g_sc.cfstr(NULL, "DeviceName", kUtf8);
+    void* k_hw = g_sc.cfstr(NULL, "Hardware", kUtf8);
+    void* k_tp = g_sc.cfstr(NULL, "Type", kUtf8);
+    void* k_un = g_sc.cfstr(NULL, "UserDefinedName", kUtf8);
+    void* v_dev = g_sc.cfstr(NULL, "en1", kUtf8);
+    void* v_eth = g_sc.cfstr(NULL, "Ethernet", kUtf8);
+    if (k_dev && k_hw && k_tp && k_un && v_dev && v_eth) {
+      const void* ik[4] = {k_dev, k_hw, k_tp, k_un};
+      const void* iv[4] = {v_dev, v_eth, v_eth, v_eth};
+      void* if_dict = g_sc.cfdict(NULL, ik, iv, 4, g_sc.dict_kcbs, g_sc.dict_vcbs);
+      if (if_dict) {
+        const void* sk[1] = {g_sc.setup_if_key};
+        const void* sv[1] = {if_dict};
+        void* wrap = g_sc.cfdict(NULL, sk, sv, 1, g_sc.dict_kcbs, g_sc.dict_vcbs);
+        if (wrap) {
+          (void)g_sc.sc_set_mult(g_sc.store, wrap, NULL, NULL);
+          g_sc.cfrel(wrap);
+        }
+        g_sc.cfrel(if_dict);
+      }
     }
-    struct Lease now;
-    int up = read_lease(&now);
-    if (up < 0) return;
-    if (up == have && (!up || (!memcmp(&now, &last, sizeof now) && still_published(store)))) return;
-    // Remembered only once the store has it, so a refused change is made again next time.
-    if (!publish(store, up ? &now : NULL)) {
-      CFRelease(store);
-      store = NULL;
-      have = -1;
-      return;
+    if (k_dev) g_sc.cfrel(k_dev);
+    if (k_hw) g_sc.cfrel(k_hw);
+    if (k_tp) g_sc.cfrel(k_tp);
+    if (k_un) g_sc.cfrel(k_un);
+    if (v_dev) g_sc.cfrel(v_dev);
+    if (v_eth) g_sc.cfrel(v_eth);
+  }
+
+  if (g_sc.if_link_key && g_sc.cf_true) {
+    void* cur_lk = g_sc.sc_copy(g_sc.store, g_sc.if_link_key);
+    if (cur_lk) {
+      g_sc.cfrel(cur_lk);
+    } else {
+      void* k_act = g_sc.cfstr(NULL, "Active", kUtf8);
+      if (k_act) {
+        const void* lk[1] = {k_act};
+        const void* lv[1] = {g_sc.cf_true};
+        void* ldict = g_sc.cfdict(NULL, lk, lv, 1, g_sc.dict_kcbs, g_sc.dict_vcbs);
+        if (ldict) {
+          const void* mk[1] = {g_sc.if_link_key};
+          const void* mv[1] = {ldict};
+          void* wrap = g_sc.cfdict(NULL, mk, mv, 1, g_sc.dict_kcbs, g_sc.dict_vcbs);
+          if (wrap) {
+            (void)g_sc.sc_set_mult(g_sc.store, wrap, NULL, NULL);
+            g_sc.cfrel(wrap);
+          }
+          g_sc.cfrel(ldict);
+        }
+        g_sc.cfrel(k_act);
+      }
     }
-    last = now;
-    have = up;
+  }
+}
+
+static void sync_wan_service(void) {
+  if (!ensure_store() || !g_sc.sc_set_mult) return;
+  const uint32_t kUtf8 = 0x08000100u;
+
+  struct Lease now;
+  int up = read_wan_lease(&now);
+  if (up < 0) return;
+
+  if (up == 0) {
+    if (g_sc.have_state == 0) return;
+    const void* gone_keys[2] = {g_sc.svc_ipv4_key, g_sc.svc_dns_key};
+    void* gone = g_sc.cfarr(NULL, gone_keys, 2, g_sc.arr_cbs);
+    if (gone) {
+      int ok = g_sc.sc_set_mult(g_sc.store, NULL, gone, NULL) ? 1 : 0;
+      g_sc.cfrel(gone);
+      if (ok) {
+        g_sc.have_state = 0;
+        memset(&g_sc.last, 0, sizeof g_sc.last);
+      } else {
+        reset_store();
+      }
+    }
+    return;
+  }
+
+  ensure_en1_setup_and_link();
+
+  if (g_sc.have_state == 1 &&
+      memcmp(&now, &g_sc.last, sizeof now) == 0 &&
+      service_still_published()) {
+    return;
+  }
+
+  char ip_str[16], mask_str[16], gw_str[16];
+  format_ipv4(now.addr_be, ip_str);
+  format_ipv4(now.mask_be, mask_str);
+  format_ipv4(now.router_be, gw_str);
+
+  void* s_lo = g_sc.cfstr(NULL, "127.0.0.1", kUtf8);
+  const void* srv_el[1] = {s_lo};
+  void* srv_arr = s_lo ? g_sc.cfarr(NULL, srv_el, 1, g_sc.arr_cbs) : NULL;
+
+  void* dns_dict = NULL;
+  void* supp_key = NULL;
+  void* root_dom = NULL;
+  void* dom_arr = NULL;
+  if (srv_arr) {
+    if (now.router_be != 0) {
+      const void* dk[1] = {g_sc.servers_key};
+      const void* dv[1] = {srv_arr};
+      dns_dict = g_sc.cfdict(NULL, dk, dv, 1, g_sc.dict_kcbs, g_sc.dict_vcbs);
+    } else {
+      supp_key = g_sc.cfstr(NULL, "SupplementalMatchDomains", kUtf8);
+      root_dom = g_sc.cfstr(NULL, "", kUtf8);
+      if (supp_key && root_dom) {
+        const void* dom_vals[1] = {root_dom};
+        dom_arr = g_sc.cfarr(NULL, dom_vals, 1, g_sc.arr_cbs);
+        if (dom_arr) {
+          const void* dk[2] = {g_sc.servers_key, supp_key};
+          const void* dv[2] = {srv_arr, dom_arr};
+          dns_dict = g_sc.cfdict(NULL, dk, dv, 2, g_sc.dict_kcbs, g_sc.dict_vcbs);
+        }
+      }
+    }
+  }
+
+  void* ipv4_dict = NULL;
+  void* s_ip = g_sc.cfstr(NULL, ip_str, kUtf8);
+  void* s_mask = g_sc.cfstr(NULL, mask_str, kUtf8);
+  void* s_gw = g_sc.cfstr(NULL, gw_str, kUtf8);
+  void* s_if = g_sc.cfstr(NULL, g_sc.if_name, kUtf8);
+  void* k_addr = g_sc.cfstr(NULL, "Addresses", kUtf8);
+  void* k_mask = g_sc.cfstr(NULL, "SubnetMasks", kUtf8);
+  void* k_if = g_sc.cfstr(NULL, "InterfaceName", kUtf8);
+  void* k_gw = g_sc.cfstr(NULL, "Router", kUtf8);
+  if (s_ip && s_mask && s_gw && s_if && k_addr && k_mask && k_if && k_gw) {
+    const void* ip_el[1] = {s_ip};
+    const void* mk_el[1] = {s_mask};
+    void* a_ip = g_sc.cfarr(NULL, ip_el, 1, g_sc.arr_cbs);
+    void* a_mk = g_sc.cfarr(NULL, mk_el, 1, g_sc.arr_cbs);
+    if (a_ip && a_mk) {
+      const void* ik[4] = {k_addr, k_mask, k_if, k_gw};
+      const void* iv[4] = {a_ip, a_mk, s_if, s_gw};
+      ipv4_dict = g_sc.cfdict(NULL, ik, iv, now.router_be != 0 ? 4 : 3,
+                              g_sc.dict_kcbs, g_sc.dict_vcbs);
+    }
+    if (a_ip) g_sc.cfrel(a_ip);
+    if (a_mk) g_sc.cfrel(a_mk);
+  }
+  if (s_ip) g_sc.cfrel(s_ip);
+  if (s_mask) g_sc.cfrel(s_mask);
+  if (s_gw) g_sc.cfrel(s_gw);
+  if (s_if) g_sc.cfrel(s_if);
+  if (k_addr) g_sc.cfrel(k_addr);
+  if (k_mask) g_sc.cfrel(k_mask);
+  if (k_if) g_sc.cfrel(k_if);
+  if (k_gw) g_sc.cfrel(k_gw);
+
+  if (ipv4_dict && dns_dict) {
+    const void* m_keys[2] = {g_sc.svc_ipv4_key, g_sc.svc_dns_key};
+    const void* m_vals[2] = {ipv4_dict, dns_dict};
+    void* both = g_sc.cfdict(NULL, m_keys, m_vals, 2, g_sc.dict_kcbs, g_sc.dict_vcbs);
+    if (both) {
+      int ok = g_sc.sc_set_mult(g_sc.store, both, NULL, NULL) ? 1 : 0;
+      g_sc.cfrel(both);
+      if (ok) {
+        g_sc.have_state = 1;
+        g_sc.last = now;
+      } else {
+        reset_store();
+      }
+    }
+  }
+
+  if (ipv4_dict) g_sc.cfrel(ipv4_dict);
+  if (dns_dict) g_sc.cfrel(dns_dict);
+  if (dom_arr) g_sc.cfrel(dom_arr);
+  if (supp_key) g_sc.cfrel(supp_key);
+  if (root_dom) g_sc.cfrel(root_dom);
+  if (srv_arr) g_sc.cfrel(srv_arr);
+  if (s_lo) g_sc.cfrel(s_lo);
+}
+
+static void start_necp_watcher(void) {
+  int necp_fd = sys_necp_open();
+  if (necp_fd < 0) return;
+  static uint8_t s_client_id[16];
+  uint8_t dummy_param = 0;
+  if (sys_necp_client_action(necp_fd, 1 /* NECP_CLIENT_ACTION_ADD */, s_client_id, sizeof s_client_id,
+                             &dummy_param, 1) < 0) {
+    close(necp_fd);
+    return;
+  }
+  dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)necp_fd, 0, g_sc.queue);
+  if (!src) {
+    close(necp_fd);
+    return;
+  }
+  dispatch_source_set_event_handler(src, ^{
+    uint8_t res_buf[128];
+    while (sys_necp_client_action(necp_fd, 16 /* COPY_UPDATED_RESULT */, s_client_id, sizeof s_client_id,
+                                  res_buf, sizeof res_buf) > 0) {
+    }
+    sync_wan_service();
   });
-  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), kRecheckSeconds * NSEC_PER_SEC,
-                            NSEC_PER_SEC);
-  dispatch_resume(timer);
+  dispatch_resume(src);
+}
+
+static void start_service_publisher(void) {
+  g_sc.queue = dispatch_queue_create("dev.idroid.dns.service", NULL);
+  dispatch_async(g_sc.queue, ^{
+    void* h_cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+    void* h_sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
+    if (!h_cf || !h_sc) return;
+
+    g_sc.cfstr = (fn_cfstr_create_t)dlsym(h_cf, "CFStringCreateWithCString");
+    g_sc.cfarr = (fn_cfarr_create_t)dlsym(h_cf, "CFArrayCreate");
+    g_sc.cfdict = (fn_cfdict_create_t)dlsym(h_cf, "CFDictionaryCreate");
+    g_sc.arr_cbs = dlsym(h_cf, "kCFTypeArrayCallBacks");
+    g_sc.dict_kcbs = dlsym(h_cf, "kCFTypeDictionaryKeyCallBacks");
+    g_sc.dict_vcbs = dlsym(h_cf, "kCFTypeDictionaryValueCallBacks");
+    g_sc.cfarr_count = (fn_cfarr_count_t)dlsym(h_cf, "CFArrayGetCount");
+    g_sc.cfdict_get = (fn_cfdict_get_t)dlsym(h_cf, "CFDictionaryGetValue");
+    g_sc.cfrel = (fn_cfrel_t)dlsym(h_cf, "CFRelease");
+    const void** cf_true_ptr = (const void**)dlsym(h_cf, "kCFBooleanTrue");
+    g_sc.cf_true = cf_true_ptr ? *cf_true_ptr : NULL;
+
+    g_sc.sc_create = (fn_sc_create_t)dlsym(h_sc, "SCDynamicStoreCreate");
+    g_sc.sc_copy = (fn_sc_copy_t)dlsym(h_sc, "SCDynamicStoreCopyValue");
+    g_sc.sc_set_mult = (fn_sc_set_mult_t)dlsym(h_sc, "SCDynamicStoreSetMultiple");
+    g_sc.sc_notify = (fn_sc_notify_keys_t)dlsym(h_sc, "SCDynamicStoreSetNotificationKeys");
+    g_sc.sc_queue = (fn_sc_set_queue_t)dlsym(h_sc, "SCDynamicStoreSetDispatchQueue");
+
+    if (!g_sc.cfstr || !g_sc.cfarr || !g_sc.cfdict || !g_sc.cfarr_count ||
+        !g_sc.cfdict_get || !g_sc.cfrel || !g_sc.sc_create || !g_sc.sc_copy ||
+        !g_sc.sc_set_mult || !g_sc.sc_notify || !g_sc.sc_queue) {
+      return;
+    }
+
+    g_sc.use_en1 = detect_en1_present();
+    g_sc.if_name = g_sc.use_en1 ? "en1" : "en0";
+    g_sc.if_index = g_sc.use_en1 ? 5 : 4;
+
+    const uint32_t kUtf8 = 0x08000100u;
+    g_sc.store_name = g_sc.cfstr(NULL, "dev.idroid.dns", kUtf8);
+    if (g_sc.use_en1) {
+      g_sc.setup_if_key = g_sc.cfstr(NULL, "Setup:/Network/Service/dev.idroid.en1/Interface", kUtf8);
+      g_sc.if_link_key = g_sc.cfstr(NULL, "State:/Network/Interface/en1/Link", kUtf8);
+      g_sc.svc_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en1/IPv4", kUtf8);
+      g_sc.svc_dns_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en1/DNS", kUtf8);
+    } else {
+      g_sc.svc_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en0/IPv4", kUtf8);
+      g_sc.svc_dns_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en0/DNS", kUtf8);
+    }
+    g_sc.global_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Global/IPv4", kUtf8);
+    g_sc.global_dns_key = g_sc.cfstr(NULL, "State:/Network/Global/DNS", kUtf8);
+    g_sc.servers_key = g_sc.cfstr(NULL, "ServerAddresses", kUtf8);
+
+    if (!g_sc.store_name || !g_sc.svc_ipv4_key || !g_sc.svc_dns_key ||
+        !g_sc.global_ipv4_key || !g_sc.global_dns_key || !g_sc.servers_key) {
+      return;
+    }
+
+    g_sc.have_state = -1;
+    g_sc.libs_ready = 1;
+    sync_wan_service();
+    start_necp_watcher();
+
+    void* h_sys = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
+    if (h_sys) {
+      fn_notify_reg_t notify_reg = (fn_notify_reg_t)dlsym(h_sys, "notify_register_dispatch");
+      if (notify_reg) {
+        static int s_net_tok = 0;
+        static int s_ipm_tok = 0;
+        (void)notify_reg("com.apple.system.config.network_change", &s_net_tok, g_sc.queue, ^(int t) {
+          (void)t;
+          sync_wan_service();
+        });
+        (void)notify_reg("com.apple.SystemConfiguration.Plugin:IPMonitor", &s_ipm_tok, g_sc.queue, ^(int t) {
+          (void)t;
+          sync_wan_service();
+        });
+      }
+    }
+  });
 }

@@ -74,8 +74,9 @@ int host_pids(int32_t* out, int cap) {
 }  // namespace proc
 
 namespace ipc {
+static constexpr uint32_t kMockPorts = 16384;
 static std::atomic<int> g_self_task{1};
-static uint64_t g_port_entry[1024];
+static uint64_t g_port_entry[kMockPorts];
 static std::atomic<uint32_t> g_next_port{1};
 
 int current_task() { return g_self_task.load(std::memory_order_relaxed); }
@@ -84,18 +85,18 @@ int32_t pid_of_task(int task) { return task > 0 ? static_cast<int32_t>(getpid())
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   (void)kind;
   uint32_t p = g_next_port.fetch_add(1, std::memory_order_relaxed);
-  if (p < 1024) g_port_entry[p] = data;
+  if (p < kMockPorts) g_port_entry[p] = data;
   return p;
 }
 
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
-  if (name == 0 || name >= 1024 || g_port_entry[name] == 0) return mig::Kobj::kNone;
+  if (name == 0 || name >= kMockPorts || g_port_entry[name] == 0) return mig::Kobj::kNone;
   if (data) *data = g_port_entry[name];
   return mig::Kobj::kMemEntry;
 }
 
 int port_deallocate(uint32_t name) {
-  if (name > 0 && name < 1024 && g_port_entry[name]) {
+  if (name > 0 && name < kMockPorts && g_port_entry[name]) {
     uint64_t idx = g_port_entry[name];
     g_port_entry[name] = 0;
     memobj::port_gone(idx);
@@ -1081,6 +1082,69 @@ int main() {
           "region snapshot: concurrent reader sees final protection after copied remap");
     vm::release(rdst, vm::kPage);
     vm::release(rsrc, vm::kPage);
+  }
+
+  // 13. High-volume read-only Mach-O / dyld_shared_cache header inspection (5000 > kEntries=4096):
+  //     making VM_PROT_READ entries on a file-backed RX image and mapping private read-only mirrors
+  //     must never split/replace the caller's file-backed RX VMA with MAP_SHARED mem-* files and
+  //     must reclaim unreferenced entry slots in O(1) without exhausting kEntries.
+  {
+    char img_path[512];
+    snprintf(img_path, sizeof img_path, "%s/fake_dsc_image.bin", path::g_shm_dir);
+    // Place fake image outside /.ikernel-shm/ substring check by creating it in base TMPDIR.
+    const char* tmp_base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+    snprintf(img_path, sizeof img_path, "%s/memobjtest_dsc.%d.bin", tmp_base, getpid());
+    int img_fd = open(img_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0700);
+    if (img_fd < 0) fatal("open fake dsc image failed");
+    const uint64_t img_len = 8 * vm::kPage;
+    if (ftruncate(img_fd, static_cast<off_t>(img_len)) != 0) fatal("ftruncate fake dsc failed");
+    for (int pg = 0; pg < 8; ++pg) {
+      uint8_t buf[256];
+      memset(buf, 0xA0 + pg, sizeof buf);
+      if (pwrite(img_fd, buf, sizeof buf, static_cast<off_t>(pg * vm::kPage)) != sizeof buf)
+        fatal("pwrite fake dsc failed");
+    }
+    const uint64_t img_va = 0x400800000ull;
+    const uint64_t mir_va = 0x400900000ull;
+    void* img_map = mmap(reinterpret_cast<void*>(img_va), img_len, PROT_READ | PROT_EXEC,
+                         MAP_PRIVATE | MAP_FIXED, img_fd, 0);
+    close(img_fd);
+    unlink(img_path);
+    if (img_map == MAP_FAILED) fatal("mmap fake dsc RX failed");
+    memobj::bump_maps_gen();
+
+    constexpr int kHeaders = 5000;  // exceeds kEntries (4096)
+    bool burst_ok = true;
+    for (int i = 0; i < kHeaders; ++i) {
+      const uint64_t pg_off = static_cast<uint64_t>(i & 7) * vm::kPage;
+      uint64_t hsz = vm::kPage;
+      uint32_t hport = 0;
+      if (memobj::make_entry(&hsz, img_va + pg_off, PROT_READ, 0, &hport) != 0 || hport == 0) {
+        burst_ok = false;
+        break;
+      }
+      uint64_t heid = 0;
+      ipc::kobject_of(hport, &heid);
+      uint64_t dst = mir_va + static_cast<uint64_t>(i & 31) * vm::kPage;
+      if (memobj::map_entry(heid, &dst, vm::kPage, 0, 0, 0, /*copy=*/true, PROT_READ) != 0) {
+        ipc::port_deallocate(hport);
+        burst_ok = false;
+        break;
+      }
+      ipc::port_deallocate(hport);
+      if (*reinterpret_cast<const volatile uint8_t*>(dst) != static_cast<uint8_t>(0xA0 + (i & 7))) {
+        burst_ok = false;
+        break;
+      }
+    }
+    memobj::Region img_reg{};
+    bool single_unsplit_rx = memobj::region(img_va, &img_reg) && img_reg.lo == img_va &&
+                             img_reg.hi == img_va + img_len && !img_reg.shared &&
+                             img_reg.prot == (PROT_READ | PROT_EXEC);
+    check(burst_ok, "5000x dyld_shared_cache RX header entries succeed without exhausting kEntries");
+    check(single_unsplit_rx, "file-backed RX image VMA remains unsplit and private after 5000 make_entry calls");
+    vm::release(mir_va, 32 * vm::kPage);
+    vm::release(img_va, img_len);
   }
 
   cleanup_dir(path::g_shm_dir);

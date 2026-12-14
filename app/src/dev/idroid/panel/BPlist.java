@@ -2,14 +2,24 @@
 
 package dev.idroid.panel;
 
+import android.util.Base64;
+import android.util.Xml;
+
+import org.xmlpull.v1.XmlPullParser;
+import org.xmlpull.v1.XmlPullParserException;
+
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.TimeZone;
 
 /**
  * Minimal lossless Apple binary property list (bplist00) reader and writer used by GuestFiles
@@ -32,6 +42,84 @@ final class BPlist {
         if (data == null || data.length < 40) return false;
         return data[0] == 'b' && data[1] == 'p' && data[2] == 'l' && data[3] == 'i'
                 && data[4] == 's' && data[5] == 't' && data[6] == '0' && data[7] == '0';
+    }
+
+    static Object parseAny(byte[] data) throws IOException {
+        if (data == null || data.length == 0) throw new IOException("empty plist");
+        if (isBinaryPlist(data)) return parse(data);
+        try {
+            XmlPullParser xp = Xml.newPullParser();
+            xp.setInput(new ByteArrayInputStream(data), "UTF-8");
+            int ev = xp.getEventType();
+            while (ev != XmlPullParser.END_DOCUMENT) {
+                if (ev == XmlPullParser.START_TAG && !"plist".equals(xp.getName())) {
+                    return parseXmlElement(xp);
+                }
+                ev = xp.next();
+            }
+            throw new IOException("empty XML plist");
+        } catch (XmlPullParserException e) {
+            throw new IOException("invalid XML plist", e);
+        }
+    }
+
+    private static Object parseXmlElement(XmlPullParser xp) throws IOException, XmlPullParserException {
+        String tag = xp.getName();
+        if ("dict".equals(tag)) {
+            Map<String, Object> map = new LinkedHashMap<>();
+            String curKey = null;
+            int ev = xp.next();
+            while (!(ev == XmlPullParser.END_TAG && "dict".equals(xp.getName()))) {
+                if (ev == XmlPullParser.END_DOCUMENT) throw new IOException("unclosed <dict>");
+                if (ev == XmlPullParser.START_TAG) {
+                    if ("key".equals(xp.getName())) {
+                        curKey = xp.nextText();
+                    } else {
+                        Object val = parseXmlElement(xp);
+                        if (curKey != null) {
+                            map.put(curKey, val);
+                            curKey = null;
+                        }
+                    }
+                }
+                ev = xp.next();
+            }
+            return map;
+        }
+        if ("array".equals(tag)) {
+            List<Object> list = new ArrayList<>();
+            int ev = xp.next();
+            while (!(ev == XmlPullParser.END_TAG && "array".equals(xp.getName()))) {
+                if (ev == XmlPullParser.END_DOCUMENT) throw new IOException("unclosed <array>");
+                if (ev == XmlPullParser.START_TAG) {
+                    list.add(parseXmlElement(xp));
+                }
+                ev = xp.next();
+            }
+            return list;
+        }
+        if ("string".equals(tag)) return xp.nextText();
+        if ("integer".equals(tag)) {
+            String t = xp.nextText().trim();
+            return t.startsWith("0x") || t.startsWith("0X") ? Long.parseUnsignedLong(t.substring(2), 16) : Long.parseLong(t);
+        }
+        if ("real".equals(tag)) return Double.parseDouble(xp.nextText().trim());
+        if ("true".equals(tag)) { xp.nextText(); return Boolean.TRUE; }
+        if ("false".equals(tag)) { xp.nextText(); return Boolean.FALSE; }
+        if ("data".equals(tag)) return Base64.decode(xp.nextText().trim(), Base64.DEFAULT);
+        if ("date".equals(tag)) {
+            String ds = xp.nextText().trim();
+            try {
+                SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
+                sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+                long ms = sdf.parse(ds).getTime();
+                return new DateVal((ms / 1000.0) - 978307200.0);
+            } catch (Exception e) {
+                return new DateVal(0.0);
+            }
+        }
+        xp.nextText();
+        return null;
     }
 
     static Object parse(byte[] data) throws IOException {

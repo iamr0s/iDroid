@@ -744,14 +744,16 @@ void add_network_stack() {
     }
   }
   if (!have_iface && platform >= 0) {
+    static constexpr uint8_t kDefaultEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+    const uint8_t* en0_mac = g_has_bt_mac ? g_bt_mac : (wifi::enabled() ? wifi::kEn0Mac : kDefaultEn0Mac);
     if (wifi::enabled()) {
       // Expose a Wi-Fi device-tree node (IODeviceTree:/wlan) and an IO80211Controller /
-      // IO80211Interface pair for en0 so launchd spawns wifid and configd names en0 as Wi-Fi.
+      // IO80211Interface pair for en0 so launchd spawns wifid and configd names en0 as Wi-Fi,
+      // while falling through below to expose en1 (IOEthernetInterface) for host-shared WAN.
       bool have_dt_wlan = false;
       for (size_t i = 0; i < g_nodes.size(); ++i) {
         if ((g_nodes[i].planes & 2) && g_nodes[i].name == "wlan") have_dt_wlan = true;
       }
-      const uint8_t* en0_mac = g_has_bt_mac ? g_bt_mac : wifi::kEn0Mac;
       if (!have_dt_wlan && g_dt_root >= 0) {
         Node dt;
         dt.name = "wlan";
@@ -823,14 +825,19 @@ void add_network_stack() {
       iface.parent = ctl_idx;
       g_nodes[ctl_idx].children.push_back(if_idx);
       g_nodes.push_back(std::move(iface));
-      return;
     }
     // configd's SCNetworkInterfaceCreateWithIONetworkInterfaceObject walks up two
-    // IOService parents: interface (IOEthernetInterface "en0") -> controller
-    // (IOEthernetController) -> bus. Keep the bus named "ethernet" rather than "wlan"
-    // so launchd does not spawn wifid (which hangs clients when no Wi-Fi hardware exists).
-    static constexpr uint8_t kDefaultEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
-    const uint8_t* en0_mac = g_has_bt_mac ? g_bt_mac : kDefaultEn0Mac;
+    // IOService parents: interface (IOEthernetInterface) -> controller
+    // (IOEthernetController) -> bus ("ethernet"). When Wi-Fi is enabled, en0 is the
+    // 802.11 interface above and this built-in virtual Ethernet adapter is en1 (host
+    // default WAN); otherwise this adapter is en0 itself.
+    const bool dual = wifi::enabled();
+    const char* eth_bsd = dual ? "en1" : "en0";
+    const uint64_t eth_unit = dual ? 1 : 0;
+    const uint8_t en1_mac_buf[6] = {static_cast<uint8_t>((en0_mac[0] | 0x02u) & 0xfeu),
+                                    en0_mac[1], en0_mac[2], en0_mac[3], en0_mac[4],
+                                    static_cast<uint8_t>(en0_mac[5] ^ 0x01u)};
+    const uint8_t* eth_mac = dual ? en1_mac_buf : en0_mac;
     int bus_idx = static_cast<int>(g_nodes.size());
     Node bus;
     bus.name = "idroid-net";
@@ -853,7 +860,7 @@ void add_network_stack() {
     ctl.props.t = Value::kDict;
     ctl.props.dict = {{"IOClass", str("IOEthernetController")},
                       {"IOProviderClass", str("IOService")},
-                      {"IOMACAddress", bytes(en0_mac, 6)},
+                      {"IOMACAddress", bytes(eth_mac, 6)},
                       {"IOBuiltin", flag(true)}};
     ctl.parent = bus_idx;
     g_nodes[bus_idx].children.push_back(ctl_idx);
@@ -861,7 +868,7 @@ void add_network_stack() {
 
     int if_idx = static_cast<int>(g_nodes.size());
     Node iface;
-    iface.name = "en0";
+    iface.name = eth_bsd;
     iface.cls = "IOEthernetInterface";
     iface.chain = {"IOEthernetInterface", "IONetworkInterface", "IOService", "IORegistryEntry", "OSObject"};
     iface.id = ++top;
@@ -869,13 +876,14 @@ void add_network_stack() {
     iface.props.t = Value::kDict;
     iface.props.dict = {{"IOClass", str("IOEthernetInterface")},
                         {"IOProviderClass", str("IOEthernetController")},
-                        {"BSD Name", str("en0")},
+                        {"IOInterfaceName", str(eth_bsd)},
+                        {"BSD Name", str(eth_bsd)},
                         {"IOInterfaceNamePrefix", str("en")},
-                        {"IOInterfaceUnit", num(0)},
-                        {"IOInterfaceType", num(6)},
+                        {"IOInterfaceUnit", num(eth_unit, 32)},
+                        {"IOInterfaceType", num(6, 32)},
                         {"IOBuiltin", flag(true)},
-                        {"IOPrimaryInterface", flag(true)},
-                        {"IOMACAddress", bytes(en0_mac, 6)}};
+                        {"IOPrimaryInterface", flag(!dual)},
+                        {"IOMACAddress", bytes(eth_mac, 6)}};
     iface.parent = ctl_idx;
     g_nodes[ctl_idx].children.push_back(if_idx);
     g_nodes.push_back(std::move(iface));
@@ -1040,6 +1048,16 @@ void sync_bt_mac() {
     v.s.assign(reinterpret_cast<const char*>(g_bt_mac), 6);
     return v;
   };
+  auto make_en1_mac = []() {
+    const uint8_t m[6] = {static_cast<uint8_t>((g_bt_mac[0] | 0x02u) & 0xfeu),
+                          g_bt_mac[1], g_bt_mac[2], g_bt_mac[3], g_bt_mac[4],
+                          static_cast<uint8_t>(g_bt_mac[5] ^ 0x01u)};
+    Value v;
+    v.t = Value::kData;
+    v.s.assign(reinterpret_cast<const char*>(m), 6);
+    return v;
+  };
+  const bool dual_nic = wifi::enabled();
   bool have_bt_node = false;
   uint64_t top = 0;
   for (auto& n : g_nodes) {
@@ -1053,11 +1071,17 @@ void sync_bt_mac() {
       have_bt_node = true;
       set_prop(n.props, "local-mac-address", make_mac());
     } else if (n.name == "wlan" || n.name == "en0" ||
-               n.cls == "IO80211Controller" || n.cls == "IOEthernetController") {
+               n.cls == "IO80211Controller" || (!dual_nic && n.cls == "IOEthernetController")) {
       for (auto& kv : n.props.dict) {
         if (kv.first == "IOMACAddress" || kv.first == "mac-address-wifi0" ||
             kv.first == "local-mac-address") {
           kv.second = make_mac();
+        }
+      }
+    } else if (dual_nic && (n.name == "en1" || n.cls == "IOEthernetController")) {
+      for (auto& kv : n.props.dict) {
+        if (kv.first == "IOMACAddress" || kv.first == "local-mac-address") {
+          kv.second = make_en1_mac();
         }
       }
     }

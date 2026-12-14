@@ -159,7 +159,7 @@ final class WifiLink {
             cur = instance;
         }
         if (cur != null) {
-            cur.associateInternal(0, ssid, bssid, passphrase, isWpa3, true);
+            cur.associateInternal(0, ssid, bssid, passphrase, isWpa3 ? 0x1000 : 0, true);
         }
     }
 
@@ -582,6 +582,14 @@ final class WifiLink {
         }
     }
 
+    private static boolean isPureSaeCapabilities(String caps) {
+        if (caps == null || caps.isEmpty()) return false;
+        String u = caps.toUpperCase(Locale.US);
+        boolean hasSae = u.contains("SAE") || u.contains("WPA3");
+        boolean hasPsk = u.contains("PSK");
+        return hasSae && !hasPsk;
+    }
+
     private static byte mapScanSecurity(String caps) {
         if (caps == null || caps.isEmpty()) return SEC_OPEN;
         String u = caps.toUpperCase(Locale.US);
@@ -751,16 +759,29 @@ final class WifiLink {
     }
 
     @SuppressWarnings("deprecation")
+    private List<ScanResult> getScanResultsSafe(WifiManager wm) {
+        List<ScanResult> priv = HostPrivilege.getPrivilegedWifiScanResults();
+        if (priv != null) return priv;
+        if (wm == null) return Collections.emptyList();
+        if (app.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED
+                && app.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            return Collections.emptyList();
+        }
+        try {
+            List<ScanResult> raw = wm.getScanResults();
+            return raw != null ? raw : Collections.emptyList();
+        } catch (SecurityException e) {
+            return Collections.emptyList();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
     private void publishScans() {
         WifiManager wm = app.getSystemService(WifiManager.class);
         if (wm == null) return;
-        List<ScanResult> raw;
-        try {
-            raw = wm.getScanResults();
-        } catch (SecurityException e) {
-            raw = Collections.emptyList();
-        }
-        if (raw == null) raw = Collections.emptyList();
+        List<ScanResult> raw = getScanResultsSafe(wm);
 
         List<ScanResult> sorted = new ArrayList<>(raw);
         Collections.sort(sorted, new Comparator<ScanResult>() {
@@ -955,8 +976,7 @@ final class WifiLink {
                 String ssid = ssidLen > 0 ? new String(ssidArr, 0, ssidLen, StandardCharsets.UTF_8) : "";
                 String bssid = formatMac(bssidArr);
                 String psk = pskLen > 0 ? new String(pskArr, 0, pskLen, StandardCharsets.UTF_8) : "";
-                boolean isWpa3 = (arg & 64) != 0 || (arg & 0x1000) != 0;
-                associateInternal(seq, ssid, bssid, psk, isWpa3, false);
+                associateInternal(seq, ssid, bssid, psk, arg, false);
                 break;
             }
             case CMD_DISASSOCIATE: {
@@ -994,21 +1014,20 @@ final class WifiLink {
 
     @SuppressWarnings("deprecation")
     private void associateInternal(int cmdSeq, String ssid, String bssid, String psk,
-                                   boolean isWpa3, boolean forCarPlay) {
+                                   int authUpper, boolean forCarPlay) {
         if (ssid == null || ssid.isEmpty()) return;
-        String resolvedBssid = (bssid != null && !bssid.isEmpty() && !"00:00:00:00:00:00".equals(bssid))
+        final String explicitBssid = (bssid != null && !bssid.isEmpty() && !"00:00:00:00:00:00".equals(bssid))
                 ? bssid : null;
-        boolean resolvedWpa3 = isWpa3;
+        ScanResult best = null;
         WifiManager wm = app.getSystemService(WifiManager.class);
         if (wm != null) {
             try {
-                List<ScanResult> scans = wm.getScanResults();
-                if (scans != null) {
-                    ScanResult best = null;
+                List<ScanResult> scans = getScanResultsSafe(wm);
+                if (!scans.isEmpty()) {
                     for (ScanResult sr : scans) {
                         if (sr == null || !ssid.equals(cleanSsidString(sr.SSID))) continue;
-                        if (resolvedBssid != null && sr.BSSID != null
-                                && resolvedBssid.equalsIgnoreCase(sr.BSSID)) {
+                        if (explicitBssid != null && sr.BSSID != null
+                                && explicitBssid.equalsIgnoreCase(sr.BSSID)) {
                             best = sr;
                             break;
                         }
@@ -1022,19 +1041,20 @@ final class WifiLink {
                             }
                         }
                     }
-                    if (best != null) {
-                        if (resolvedBssid == null && best.BSSID != null && !best.BSSID.isEmpty()
-                                && !"00:00:00:00:00:00".equals(best.BSSID)) {
-                            resolvedBssid = best.BSSID;
-                        }
-                        if (!resolvedWpa3 && mapScanSecurity(best.capabilities) == SEC_WPA3_SAE) {
-                            resolvedWpa3 = true;
-                        }
-                    }
                 }
             } catch (SecurityException ignored) {
             }
         }
+        final boolean seenInScan = (best != null);
+        // Apple's APPLE80211_AUTHTYPE_UPPER bit 64 (0x40) is WPA2_PSK_SHA256 (802.11w PMF), NOT WPA3-SAE!
+        // Only select pure SAE when the AP advertises SAE without PSK (no WPA2/WPA3 transition) or when
+        // hidden and authUpper explicitly requests SAE (0x1000 / 0x10000) without WPA/WPA2 PSK (0x18).
+        final boolean pureSae = seenInScan
+                ? isPureSaeCapabilities(best.capabilities)
+                : ((authUpper & 0x11000) != 0 && (authUpper & 0x18) == 0);
+        final boolean hidden = !seenInScan;
+        final boolean allowAutojoin = !forCarPlay;
+
         clearSpecifierRequest();
         synchronized (lock) {
             targetSsid = ssid;
@@ -1045,10 +1065,14 @@ final class WifiLink {
             }
         }
 
+        if (!HostPrivilege.isAvailable()) {
+            HostPrivilege.maybeAutoRequestShizuku();
+        }
+
         if (HostPrivilege.isAvailable()) {
             HostPrivilege.setWifiEnabled(true);
             boolean dispatched = HostPrivilege.connectWifiPrimaryAsync(
-                    ssid, psk, resolvedWpa3, forCarPlay,
+                    ssid, psk, pureSae, hidden, allowAutojoin,
                     new HostPrivilege.ConnectCallback() {
                         @Override
                         public void onAccepted() {
@@ -1063,58 +1087,64 @@ final class WifiLink {
 
                         @Override
                         public void onFailure(int reason) {
-                            Log.w(TAG, "Privileged Wi-Fi connect failed reason=" + reason);
-                            markAssocFailed(cmdSeq);
+                            Log.w(TAG, "Privileged Wi-Fi connect failed reason=" + reason + ", trying specifier fallback");
+                            if (!requestSpecifierFallback(cmdSeq, ssid, explicitBssid, psk, pureSae)) {
+                                markAssocFailed(cmdSeq);
+                            }
                         }
                     });
             if (dispatched) return;
         }
 
-        // Standard unprivileged Android 10+ fallback via WifiNetworkSpecifier.
-        if (Build.VERSION.SDK_INT >= 29) {
-            ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
-            if (cm != null) {
-                try {
-                    WifiNetworkSpecifier.Builder sb = new WifiNetworkSpecifier.Builder().setSsid(ssid);
-                    if (resolvedBssid != null && !resolvedBssid.isEmpty()) {
-                        sb.setBssid(MacAddress.fromString(resolvedBssid));
-                    }
-                    if (psk != null && !psk.isEmpty()) {
-                        if (resolvedWpa3 && Build.VERSION.SDK_INT >= 29) sb.setWpa3Passphrase(psk);
-                        else sb.setWpa2Passphrase(psk);
-                    }
-                    NetworkRequest nr = new NetworkRequest.Builder()
-                            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                            .setNetworkSpecifier(sb.build())
-                            .build();
-                    ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
-                        @Override
-                        public void onAvailable(Network network) {
-                            onWifiAvailable(cm, network);
-                        }
-
-                        @Override
-                        public void onUnavailable() {
-                            markAssocFailed(cmdSeq);
-                        }
-
-                        @Override
-                        public void onLost(Network network) {
-                            onWifiLost(network);
-                        }
-                    };
-                    synchronized (lock) {
-                        specifierCallback = cb;
-                    }
-                    cm.requestNetwork(nr, cb);
-                    return;
-                } catch (Throwable t) {
-                    Log.w(TAG, "WifiNetworkSpecifier fallback failed", t);
-                }
-            }
+        if (!requestSpecifierFallback(cmdSeq, ssid, explicitBssid, psk, pureSae)) {
+            markAssocFailed(cmdSeq);
         }
-        markAssocFailed(cmdSeq);
+    }
+
+    private boolean requestSpecifierFallback(int cmdSeq, String ssid, String explicitBssid,
+                                             String psk, boolean pureSae) {
+        if (Build.VERSION.SDK_INT < 29) return false;
+        ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
+        if (cm == null) return false;
+        try {
+            WifiNetworkSpecifier.Builder sb = new WifiNetworkSpecifier.Builder().setSsid(ssid);
+            if (explicitBssid != null && !explicitBssid.isEmpty()) {
+                sb.setBssid(MacAddress.fromString(explicitBssid));
+            }
+            if (psk != null && !psk.isEmpty()) {
+                if (pureSae) sb.setWpa3Passphrase(psk);
+                else sb.setWpa2Passphrase(psk);
+            }
+            NetworkRequest nr = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .setNetworkSpecifier(sb.build())
+                    .build();
+            ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    onWifiAvailable(cm, network);
+                }
+
+                @Override
+                public void onUnavailable() {
+                    markAssocFailed(cmdSeq);
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    onWifiLost(network);
+                }
+            };
+            synchronized (lock) {
+                specifierCallback = cb;
+            }
+            cm.requestNetwork(nr, cb);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "WifiNetworkSpecifier fallback failed", t);
+            return false;
+        }
     }
 
     private void markAssocFailed(int cmdSeq) {

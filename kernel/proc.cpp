@@ -274,15 +274,18 @@ int guest_env(const char* gpath, const char** out) {
                     strcmp(gpath, "/usr/libexec/idroid-vt-selftest") == 0);
     const char* base = strrchr(gpath, '/');
     base = base ? base + 1 : gpath;
-    bool need_gfx = (strncmp(gpath, "/Applications/", 14) == 0 ||
+    const bool is_webkit_ext = (strcmp(base, "com.apple.WebKit.GPU") == 0 ||
+                                strcmp(base, "com.apple.WebKit.WebContent") == 0);
+    const bool is_appex = !is_webkit_ext && (strstr(gpath, ".appex/") != nullptr);
+    bool need_gfx = !is_appex &&
+                    (strncmp(gpath, "/Applications/", 14) == 0 ||
                      strncmp(gpath, "/private/var/containers/Bundle/Application/", 43) == 0 ||
                      strncmp(gpath, "/var/containers/Bundle/Application/", 35) == 0 ||
                      strcmp(base, "CarPlayWallpaper") == 0 ||
                      strcmp(base, "CarPlay") == 0 ||
                      strcmp(base, "PosterBoard") == 0 ||
                      strcmp(base, "SpringBoard") == 0 ||
-                     strcmp(base, "com.apple.WebKit.GPU") == 0 ||
-                     strcmp(base, "com.apple.WebKit.WebContent") == 0);
+                     is_webkit_ext);
     char vt_host[path::kMax];
     char gfx_host[path::kMax];
     bool has_vt = need_vt &&
@@ -404,9 +407,14 @@ int task_of_pid(int32_t pid) {
 }
 
 void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
-  // Copy everything that may live in the old image first.
-  char path_buf[1024];
-  snprintf(path_buf, sizeof path_buf, "%s", path_in);
+  // Copy everything that may live in the old image first, and canonicalize the executable
+  // path (e.g. /var/containers/... -> /private/var/containers/...) to match XNU's
+  // vn_getpath(p->p_textvp), so PROC_PIDPATHINFO (proc_pidpath -> NSBundle.mainBundle),
+  // KERN_PROCARGS2, and apple[0] executable_path (_dyld_get_image_name(0)) all agree.
+  char raw_path[path::kMax], host_path[path::kMax], path_buf[path::kMax];
+  snprintf(raw_path, sizeof raw_path, "%s", path_in);
+  if (path::resolve(raw_path, true, host_path, path_buf) != 0)
+    snprintf(path_buf, sizeof path_buf, "%s", raw_path);
   int argc = 0, nenv = 0;
   while (argv_in && argv_in[argc]) ++argc;
   while (envp_in && envp_in[nenv]) ++nenv;
@@ -568,6 +576,7 @@ bool is_protected_daemon(const char* path) {
   static constexpr std::string_view kProtectedPaths[] = {
       "/usr/libexec/idroid-installd",
       "/usr/libexec/idroid-dns",
+      "/usr/libexec/idroid-bt",
       "/usr/libexec/cameracaptured",
   };
   const std::string_view p(path);
@@ -589,7 +598,9 @@ bool is_protected_daemon(const char* path) {
       "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
-      "idroid-dns",           "cameracaptured",
+      "idroid-dns",           "idroid-bt",           "cameracaptured",   "carkitd",
+      "caraccessoryd",        "accessoryd",          "iapd",             "lockdownd",
+      "videocodecd",          "airplayd",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
@@ -764,9 +775,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (attr) memcpy(&psa_flags, reinterpret_cast<void*>(attr), 2);
     if (!(psa_flags & 0x40)) return trap::Sys::fail(d::EPERM_);
   }
-  char hpath[path::kMax];
+  char hpath[path::kMax], canonical[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
-  if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+  if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
 
   short flags = 0;
@@ -867,7 +878,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   char** argv = copy_strings(a[3]);
   const char* added[18];
-  const int nadded = guest_env(gpath, added);
+  const int nadded = guest_env(canonical, added);
   char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
     // Fallback when launchd/runningboardd passes the app's Data container via
@@ -934,8 +945,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     shm::wake_all(&g->events);
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
-    snprintf(p.path, sizeof p.path, "%s", gpath);
-    set_comm(p, gpath);
+    snprintf(p.path, sizeof p.path, "%s", canonical);
+    set_comm(p, canonical);
   }
 
   // Port actions: special ports for the child (TASK_BOOTSTRAP_PORT, ...).
@@ -1097,7 +1108,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (setexec) note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(gpath, argv, envp);
+  exec_image(canonical, argv, envp);
 }
 
 // fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -1177,15 +1188,13 @@ trap::Sys fork() {
 
 // execve(path, argv, envp)
 trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
-  char hpath[path::kMax];
+  char hpath[path::kMax], canonical[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[0]);
-  if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+  if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
-  char path_copy[1024];
-  snprintf(path_copy, sizeof path_copy, "%s", gpath);
   char** argv = copy_strings(a[1]);
   const char* added[18];
-  const int nadded = guest_env(gpath, added);
+  const int nadded = guest_env(canonical, added);
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).
   stay_if_ending();
@@ -1198,7 +1207,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   trap::reset_sync_after_fork();
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(path_copy, argv, envp);
+  exec_image(canonical, argv, envp);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose

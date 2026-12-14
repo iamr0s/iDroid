@@ -600,6 +600,7 @@ public final class MainActivity extends Activity {
             macControls.updateHardwareKeyboard(getResources().getConfiguration());
         }
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
+        if (Device.current(this).ios()) HostPrivilege.maybeAutoRequestShizuku();
         updatePip();
         WindowBrightness.apply(this);
         applyImmersiveMode();

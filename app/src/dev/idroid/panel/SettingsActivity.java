@@ -102,6 +102,7 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (Device.current(this).ios()) HostPrivilege.maybeAutoRequestShizuku();
         if (resumedOnce && Device.current(this) == Device.MAC) {
             if (page == Page.MAIN && desktopDetail != null) desktopDetail.setText(desktopSummary());
             else if (page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
@@ -367,7 +368,7 @@ public final class SettingsActivity extends Activity {
                     getString(R.string.settings_usb_passthrough_detail),
                     UsbMuxLink.isPreferenceEnabled(this),
                     (button, checked) -> {
-                        if (checked && !HostPrivilege.hasRootCapability()) {
+                        if (checked && HostPrivilege.getMode(this) == HostPrivilege.Mode.OFF) {
                             button.setChecked(false);
                             android.widget.Toast.makeText(this, R.string.settings_usb_passthrough_need_root,
                                     android.widget.Toast.LENGTH_LONG).show();

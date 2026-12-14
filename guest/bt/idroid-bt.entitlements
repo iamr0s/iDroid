@@ -19,13 +19,5 @@
 	<true/>
 	<key>com.apple.private.carkit.carconnectiontime</key>
 	<true/>
-	<key>com.apple.SystemConfiguration.SCDynamicStore-write-access</key>
-	<dict>
-		<key>keys</key>
-		<array>
-			<string>State:/Network/Service/dev.idroid.en0/IPv4</string>
-			<string>State:/Network/Service/dev.idroid.en0/DNS</string>
-		</array>
-	</dict>
 </dict>
 </plist>
