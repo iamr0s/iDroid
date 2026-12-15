@@ -37,3 +37,4 @@ bundle-use-a-built-in-surface-turn-library-when-avai.patch
 Collect-deferred-pipeline-answers-in-a-single-table-.patch
 copied-compare-clean-chunks-before-taking-a-snapshot.patch
 bundle-size-a-function-s-bitcode-from-its-wrapper-wh.patch
+bundle-unify-separate-depth-and-stencil-attachments-.patch
