@@ -7,6 +7,8 @@
 // 3. Inherited writable /dev/idroid-torch descriptors across fork() and dup().
 // 4. O_WRONLY packet-mode (O_DIRECT) framing preserved with O_NONBLOCK.
 #include <fcntl.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -457,6 +459,79 @@ static void test_wronly_packet_mode() {
   check(wait_desired(torch::kRequestRelease, 0, 0.0f), "O_WRONLY close released ON");
 }
 
+static hostlink::Input g_last_cm{};
+static std::atomic<int> g_cm_count{0};
+static void record_cm_input(const hostlink::Input& in) {
+  if (in.kind == hostlink::Input::kCompassMotion) {
+    g_last_cm = in;
+    g_cm_count.fetch_add(1, std::memory_order_release);
+  }
+}
+
+static void test_compass_motion_hostlink() {
+  // Find an available loopback TCP port and start hostlink panel server on it.
+  int probe = socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in sin{};
+  sin.sin_family = AF_INET;
+  sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  check(probe >= 0 && bind(probe, reinterpret_cast<sockaddr*>(&sin), sizeof sin) == 0, "bind probe port");
+  socklen_t slen = sizeof sin;
+  check(getsockname(probe, reinterpret_cast<sockaddr*>(&sin), &slen) == 0, "getsockname probe port");
+  int port = ntohs(sin.sin_port);
+  close(probe);
+
+  hostlink::init();
+  hostlink::g_port = port;
+  hostlink::set_input_sink(record_cm_input);
+  hostlink::start();
+  hostlink::sensor_interval(hostlink::kCompassMotion, 8333);
+
+  int cli = -1;
+  for (int tries = 0; tries < 50; ++tries) {
+    cli = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(cli, reinterpret_cast<sockaddr*>(&sin), sizeof sin) == 0) break;
+    close(cli);
+    cli = -1;
+    usleep(10000);
+  }
+  check(cli >= 0, "connect panel client");
+
+  // Server sends 16-byte IDPW then 16-byte IDSR (sensor=6, us=8333).
+  uint32_t hdr[8] = {};
+  ssize_t got = 0;
+  while (got < static_cast<ssize_t>(sizeof hdr)) {
+    ssize_t r = read(cli, reinterpret_cast<uint8_t*>(hdr) + got, sizeof hdr - got);
+    if (r <= 0) break;
+    got += r;
+  }
+  check(got == sizeof hdr && hdr[4] == 0x52534449u && hdr[5] == 6u && hdr[6] == 8333u,
+        "server emits IDSR for kCompassMotion=6 at 8333 us");
+
+  // Send 20-byte IDTM + 80-byte IDCM (100 bytes total).
+  struct {
+    uint32_t tm_magic;
+    uint64_t nanos;
+    uint64_t zero;
+    uint32_t cm_magic;
+    float m[18];
+    uint32_t cal;
+  } __attribute__((packed)) wire{};
+  static_assert(sizeof(wire) == 100);
+  wire.tm_magic = 0x4d544449u;  // 'IDTM'
+  wire.nanos = 987654321ull;
+  wire.cm_magic = 0x4d434449u;  // 'IDCM'
+  for (int i = 0; i < 18; ++i) wire.m[i] = static_cast<float>(i) + 0.25f;
+  wire.cal = 5u;
+  check(write(cli, &wire, sizeof wire) == static_cast<ssize_t>(sizeof wire), "write 100-byte IDTM+IDCM");
+
+  for (int tries = 0; tries < 50 && g_cm_count.load(std::memory_order_acquire) == 0; ++tries) usleep(10000);
+  check(g_cm_count.load(std::memory_order_acquire) == 1, "hostlink delivered Input::kCompassMotion");
+  check(g_last_cm.time_ns == 987654321ull && g_last_cm.b == 5u &&
+            g_last_cm.motion[0] == 0.25f && g_last_cm.motion[16] == 16.25f && g_last_cm.motion[17] == 17.25f,
+        "80-byte IDCM unpacked all 18 floats, timestamp, and cal_level");
+  close(cli);
+}
+
 int main() {
   shm::init();
   torch::init();
@@ -465,6 +540,7 @@ int main() {
   test_owner_watch_without_pidfd();
   test_inherited_descriptor_writes();
   test_wronly_packet_mode();
+  test_compass_motion_hostlink();
   if (failures != 0) {
     fprintf(stderr, "%d torchtest failure(s)\n", failures);
     return 1;

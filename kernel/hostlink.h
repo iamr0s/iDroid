@@ -12,10 +12,10 @@
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say);
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
-//     4 device motion, 5 orientation), u32 microseconds between the samples iOS wants of it,
-//     0: none (sensor off), u32 0. Sent when it changes and, for the sensors that are on, to
-//     a client that connects.
-// Client to server, 20 bytes each but 'IDDM':
+//     4 device motion, 5 orientation, 6 compass device motion), u32 microseconds between the
+//     samples iOS wants of it, 0: none (sensor off), u32 0. Sent when it changes and, for the
+//     sensors that are on, to a client that connects.
+// Client to server, 20 bytes each but 'IDDM' and 'IDCM':
 //   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //     f32 y (0..1 across the panel, origin top left);
 //   a relative trackpad contact: 'IDTP', same fields as 'IDTC', normalized across the trackpad;
@@ -39,6 +39,11 @@
 //     a reference frame with z vertical to the device's axes), f32 rotation rate x, y, z
 //     (radians a second, without the gyro's bias), f32 user acceleration x, y, z (g, without
 //     gravity, as the accelerometer's), u32 0;
+//   a 9-axis compass device motion sample, 80 bytes: u32 'IDCM', f32 attitude x, y, z, w
+//     (from iOS's NWU reference frame: +X magnetic north, +Y west, +Z up), f32 rotation rate
+//     x, y, z (rad/s), f32 user acceleration x, y, z (g), f32 raw magnetic field x, y, z (uT),
+//     f32 magnetic hard-iron bias x, y, z (uT), f32 magnetic heading (degrees, 0..360),
+//     f32 heading accuracy (degrees), u32 calibration level (0..5);
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 0, every picture again.
@@ -88,15 +93,32 @@ extern int g_port;        // --panel-port; 0: no socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 // The motion sensors, by their number in 'IDSR' and 'IDSN'.
-enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5 };
-inline constexpr int kSensors = 5;
+enum Sensor : int {
+  kAccelerometer = 1,
+  kGyro = 2,
+  kMagnetometer = 3,
+  kDeviceMotion = 4,
+  kOrientation = 5,
+  kCompassMotion = 6,
+};
+inline constexpr int kSensors = 6;
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kTrackpad, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer } kind;
+  enum Kind : uint32_t {
+    kTouch,
+    kTrackpad,
+    kKey,
+    kDisconnected,
+    kWheel,
+    kSensor,
+    kDeviceMotion,
+    kPointer,
+    kCompassMotion,
+  } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; pointer: buttons, flags
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; pointer: buttons, flags; compass: 0, cal_level
   float x, y, z;  // touch: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
-  float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
+  float motion[18];  // device motion [0..9]; compass motion adds mag_raw[3], mag_bias[3], heading, accuracy [10..17]
   uint64_t time_ns;  // touch, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);

@@ -133,10 +133,68 @@ public final class MotionAxesTest {
               "mixed-axis pitchX90 rotation " + rot + " maps screen basis to expected world axes");
     }
 
+    private static boolean nearDeg(float got, float want) {
+        float d = Math.abs(got - want) % 360f;
+        if (d > 180f) d = 360f - d;
+        return d < 1e-2f;
+    }
+
+    private static void testEnuToNwuAndCompassHeading() {
+        float[] enu = new float[4];
+        float[] nwu = new float[4];
+
+        // 1. Flat face-up pointing Magnetic North (ENU identity [w=1, 0, 0, 0]):
+        //    - Heading must be 0°.
+        //    - In iOS NWU (+X=North, +Y=West, +Z=Up), locationd's Row 0 of R(q_nwu)
+        //      (Magnetic North in device frame) must point along +Y_screen (0, +1, 0),
+        //      and -Row 2 (gravity in device frame) must be (0, 0, -1).
+        MotionAxes.remapQuaternion(MotionAxes.ROTATION_0, new float[]{1, 0, 0, 0}, enu);
+        MotionAxes.enuToNwuQuaternion(enu, nwu);
+        check(nearDeg(MotionAxes.headingFromEnuQuaternion(enu), 0f), "flat North heading is 0°");
+        float qx = nwu[0], qy = nwu[1], qz = nwu[2], qw = nwu[3];
+        float northDevX = 1f - 2f * (qy * qy + qz * qz);
+        float northDevY = 2f * (qx * qy - qw * qz);
+        float northDevZ = 2f * (qx * qz + qw * qy);
+        float gravDevX = -2f * (qx * qz - qw * qy);
+        float gravDevY = -2f * (qy * qz + qw * qx);
+        float gravDevZ = -(1f - 2f * (qx * qx + qy * qy));
+        check(near(northDevX, 0f) && near(northDevY, 1f) && near(northDevZ, 0f),
+              "NWU attitude Row 0 places Magnetic North along +Y_screen");
+        check(near(gravDevX, 0f) && near(gravDevY, 0f) && near(gravDevZ, -1f),
+              "NWU attitude -Row 2 places gravity along -Z_screen when flat face-up");
+
+        // 2. Flat face-up rotated clockwise to East (90°), South (180°), West (270°):
+        //    Turning phone CW by H around +Z corresponds to q_dev = (cos(-H/2), 0, 0, sin(-H/2)).
+        float[] headings = {0f, 45f, 90f, 135f, 180f, 225f, 270f, 315f};
+        for (float h : headings) {
+            double half = Math.toRadians(-h * 0.5);
+            float[] qDev = {(float) Math.cos(half), 0f, 0f, (float) Math.sin(half)};
+            MotionAxes.remapQuaternion(MotionAxes.ROTATION_0, qDev, enu);
+            MotionAxes.enuToNwuQuaternion(enu, nwu);
+            float norm2 = nwu[0] * nwu[0] + nwu[1] * nwu[1] + nwu[2] * nwu[2] + nwu[3] * nwu[3];
+            check(near(norm2, 1f), "NWU quaternion preserves unit norm at " + h + "°");
+            check(nearDeg(MotionAxes.headingFromEnuQuaternion(enu), h),
+                  "flat compass heading matches " + h + "°");
+        }
+
+        // 3. Upright 90° portrait (user holding phone vertically looking at screen):
+        //    q_enu = q_z(-H) * q_x(+90°). Sightline out of back camera (-Z_screen) points along H.
+        for (float h : new float[]{0f, 90f, 180f, 270f}) {
+            double half = Math.toRadians(-h * 0.5);
+            float cz = (float) Math.cos(half), sz = (float) Math.sin(half);
+            // Hamilton product (cz, 0, 0, sz) * (S2, S2, 0, 0) in [w, x, y, z] order:
+            float[] qUpright = {cz * S2, cz * S2, -sz * S2, sz * S2};
+            MotionAxes.remapQuaternion(MotionAxes.ROTATION_0, qUpright, enu);
+            check(nearDeg(MotionAxes.headingFromEnuQuaternion(enu), h),
+                  "upright 90° portrait compass heading avoids gimbal lock at " + h + "°");
+        }
+    }
+
     public static void main(String[] args) {
         testVectorRemap();
         testFoldablePortraitAndLandscapeGravity();
         testQuaternionRemap();
+        testEnuToNwuAndCompassHeading();
         if (failures > 0) {
             System.err.println(failures + " failed");
             System.exit(1);

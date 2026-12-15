@@ -58,7 +58,7 @@ final class PanelOutbox {
      * Drains one priority-ordered batch (input before sensors) into `batch`, framing any
      * required TIME packets in the exact order events will be written to the socket.
      *
-     * Requires `batch.length` to be at least `TIME_SIZE + max_payload_size` (68 bytes).
+     * Requires `batch.length` to be at least `TIME_SIZE + max_payload_size` (100 bytes).
      */
     int drainBatch(byte[] batch) {
         ArrayDeque<Event> q = !inputQueue.isEmpty() ? inputQueue : sensorQueue;

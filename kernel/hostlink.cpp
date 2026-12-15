@@ -61,6 +61,7 @@ constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
+constexpr uint32_t kCompassMotionMagic = 0x4d434449; // 'IDCM'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -174,6 +175,14 @@ void* touch_main(void* arg) {
       in.kind = Input::kDeviceMotion;
       memcpy(in.motion, w, 16);
       memcpy(in.motion + 4, rest, 24);
+      in.time_ns = at;
+    } else if (magic == kCompassMotionMagic) {
+      uint8_t rest[60];
+      if (!read_all(fd, rest, sizeof rest)) break;
+      in.kind = Input::kCompassMotion;
+      memcpy(in.motion, w, 16);
+      memcpy(in.motion + 4, rest, 56);
+      memcpy(&in.b, rest + 56, 4);
       in.time_ns = at;
     } else if (magic == kKeyMagic) {
       in.kind = Input::kKey;

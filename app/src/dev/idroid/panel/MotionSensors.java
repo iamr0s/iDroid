@@ -31,7 +31,8 @@ import android.view.WindowManager;
  * rate and the linear acceleration) and which way up the phone is held, from gravity.
  */
 final class MotionSensors implements SensorEventListener {
-    static final int ACCELEROMETER = 1, GYRO = 2, MAGNETOMETER = 3, DEVICE_MOTION = 4, ORIENTATION = 5;
+    static final int ACCELEROMETER = 1, GYRO = 2, MAGNETOMETER = 3, DEVICE_MOTION = 4, ORIENTATION = 5,
+            COMPASS_MOTION = 6;
     // 200 Hz: faster needs HIGH_SAMPLING_RATE_SENSORS (Android 12), and iOS asks 100 at most.
     private static final int FASTEST_US = 5000;
     private static final float G = SensorManager.GRAVITY_EARTH;
@@ -41,7 +42,7 @@ final class MotionSensors implements SensorEventListener {
     private final ContentResolver resolver;
     private final PanelLink link;
     private final Sensor[] sensors = new Sensor[4];
-    private final int[] micros = new int[6];  // what each is on at; 0: off
+    private final int[] micros = new int[7];  // what each is on at; 0: off
     private final HandlerThread thread = new HandlerThread("motion-sensors");
     private final Handler handler;
 
@@ -55,8 +56,11 @@ final class MotionSensors implements SensorEventListener {
         // Prefer calibrated TYPE_MAGNETIC_FIELD so iOS locationd / CLHeading receives hard-iron
         // compensated microteslas immediately without 150-250 uT raw PCB bias.
         sensors[MAGNETOMETER] = first(Sensor.TYPE_MAGNETIC_FIELD, Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED);
-        // Prefer 9-axis north-referenced TYPE_ROTATION_VECTOR so CoreMotion attitude aligns to Magnetic North.
-        rotation = first(Sensor.TYPE_ROTATION_VECTOR, Sensor.TYPE_GAME_ROTATION_VECTOR);
+        // 6-axis device motion (0xFF0C / 0x05) uses game rotation vector; 9-axis SPU compass
+        // device motion (0xFF0C / 0x04) uses north-referenced TYPE_ROTATION_VECTOR + magnetometer.
+        rotation = first(Sensor.TYPE_GAME_ROTATION_VECTOR, Sensor.TYPE_ROTATION_VECTOR);
+        compassRotation = first(Sensor.TYPE_ROTATION_VECTOR, Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR);
+        compassMag = sensors[MAGNETOMETER];
         rate = manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
         userAcceleration = manager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
         gravity = sensors[ACCELEROMETER];
@@ -71,7 +75,7 @@ final class MotionSensors implements SensorEventListener {
 
     /** iOS wants a sample of `sensor` every `us` microseconds; 0: none. */
     synchronized void rate(int sensor, int us) {
-        if (sensor < 1 || sensor > 5 || micros[sensor] == us) return;
+        if (sensor < 1 || sensor >= micros.length || micros[sensor] == us) return;
         if (sensor == DEVICE_MOTION) {
             if (rotation == null) return;
             if (micros[sensor] != 0) manager.unregisterListener(motion);
@@ -81,6 +85,17 @@ final class MotionSensors implements SensorEventListener {
             manager.registerListener(motion, rotation, at, handler);
             if (rate != null) manager.registerListener(motion, rate, at, handler);
             if (userAcceleration != null) manager.registerListener(motion, userAcceleration, at, handler);
+        } else if (sensor == COMPASS_MOTION) {
+            if (compassRotation == null && (gravity == null || compassMag == null)) return;
+            if (micros[sensor] != 0) manager.unregisterListener(compass);
+            micros[sensor] = us;
+            if (us == 0) return;
+            int at = Math.max(us, FASTEST_US);
+            if (compassRotation != null) manager.registerListener(compass, compassRotation, at, handler);
+            else manager.registerListener(compass, gravity, at, handler);
+            if (compassMag != null) manager.registerListener(compass, compassMag, at, handler);
+            if (rate != null) manager.registerListener(compass, rate, at, handler);
+            if (userAcceleration != null) manager.registerListener(compass, userAcceleration, at, handler);
         } else if (sensor == ORIENTATION) {
             if (gravity == null) return;
             if (micros[sensor] != 0) manager.unregisterListener(orientation);
@@ -99,6 +114,7 @@ final class MotionSensors implements SensorEventListener {
     synchronized void off() {
         manager.unregisterListener(this);
         manager.unregisterListener(motion);
+        manager.unregisterListener(compass);
         manager.unregisterListener(orientation);
         java.util.Arrays.fill(micros, 0);
     }
@@ -169,7 +185,7 @@ final class MotionSensors implements SensorEventListener {
 
     // Device motion: a sample with each attitude, with the latest rotation rate and user
     // acceleration (none if older than a tenth of a second: that sensor is not reporting).
-    private final Sensor rotation, rate, userAcceleration;
+    private final Sensor rotation, compassRotation, compassMag, rate, userAcceleration;
     private final float[] lastRate = new float[3], lastAcceleration = new float[3];
     private long rateTime, accelerationTime;
     private final float[] quaternion = new float[4];
@@ -209,6 +225,155 @@ final class MotionSensors implements SensorEventListener {
 
         @Override
         public void onAccuracyChanged(Sensor sensor, int accuracy) {
+        }
+    };
+
+    // 9-axis SPU compass device motion (0xFF0C / 0x04): fuses Android's north-referenced
+    // TYPE_ROTATION_VECTOR (ENU -> NWU), calibrated magnetometer (uT), gyroscope (rad/s),
+    // and linear acceleration (g) into iOS's 108-byte CMDeviceMotionReport::Compass.
+    private final float[] compassRate = new float[3], compassAccel = new float[3];
+    private final float[] compassMagRaw = new float[3], compassMagBias = new float[3];
+    private final float[] fallbackGravity = new float[3], rotMatrix = new float[9];
+    private final float[] compassQuat = new float[4], enuQuat = new float[4];
+    private long compassRateTime, compassAccelTime, compassMagTime;
+    private boolean hasCompassMag, hasFallbackGravity;
+    private int compassMagStatus = SensorManager.SENSOR_STATUS_ACCURACY_HIGH;
+    private final SensorEventListener compass = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent e) {
+            if (e.sensor == rate) {
+                System.arraycopy(e.values, 0, compassRate, 0, 3);
+                compassRateTime = e.timestamp;
+                return;
+            }
+            if (e.sensor == userAcceleration) {
+                for (int i = 0; i < 3; ++i) compassAccel[i] = -e.values[i] / G;
+                compassAccelTime = e.timestamp;
+                return;
+            }
+            if (e.sensor == compassMag) {
+                if (e.sensor.getType() == Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED && e.values.length >= 6) {
+                    System.arraycopy(e.values, 0, compassMagRaw, 0, 3);
+                    System.arraycopy(e.values, 3, compassMagBias, 0, 3);
+                } else {
+                    System.arraycopy(e.values, 0, compassMagRaw, 0, 3);
+                    compassMagBias[0] = compassMagBias[1] = compassMagBias[2] = 0f;
+                }
+                if (e.accuracy > SensorManager.SENSOR_STATUS_UNRELIABLE) {
+                    compassMagStatus = e.accuracy;
+                }
+                compassMagTime = e.timestamp;
+                hasCompassMag = true;
+                if (compassRotation != null || !hasFallbackGravity) return;
+                if (!quaternionFromRotationMatrix()) return;
+            } else if (e.sensor == gravity && compassRotation == null) {
+                System.arraycopy(e.values, 0, fallbackGravity, 0, 3);
+                hasFallbackGravity = true;
+                if (!hasCompassMag || !quaternionFromRotationMatrix()) return;
+            } else {
+                SensorManager.getQuaternionFromVector(compassQuat, e.values);  // w, x, y, z
+            }
+
+            int rot = portraitSensorRotation();
+            MotionAxes.remapQuaternion(rot, compassQuat, enuQuat);
+            float[] m = new float[18];
+            MotionAxes.enuToNwuQuaternion(enuQuat, m);  // m[0..3] = NWU x, y, z, w
+
+            if (Math.abs(e.timestamp - compassRateTime) < 100_000_000L) {
+                m[4] = MotionAxes.remapX(rot, compassRate[0], compassRate[1]);
+                m[5] = MotionAxes.remapY(rot, compassRate[0], compassRate[1]);
+                m[6] = compassRate[2];
+            }
+            if (Math.abs(e.timestamp - compassAccelTime) < 100_000_000L) {
+                m[7] = MotionAxes.remapX(rot, compassAccel[0], compassAccel[1]);
+                m[8] = MotionAxes.remapY(rot, compassAccel[0], compassAccel[1]);
+                m[9] = compassAccel[2];
+            }
+
+            if (hasCompassMag && Math.abs(e.timestamp - compassMagTime) < 500_000_000L) {
+                m[10] = MotionAxes.remapX(rot, compassMagRaw[0], compassMagRaw[1]);
+                m[11] = MotionAxes.remapY(rot, compassMagRaw[0], compassMagRaw[1]);
+                m[12] = compassMagRaw[2];
+                m[13] = MotionAxes.remapX(rot, compassMagBias[0], compassMagBias[1]);
+                m[14] = MotionAxes.remapY(rot, compassMagBias[0], compassMagBias[1]);
+                m[15] = compassMagBias[2];
+            } else {
+                // Synthesize plausible 35 uT North / -35 uT Down field in device frame until the
+                // first hardware magnetometer sample arrives, so CLCompass7's |B_horiz| > 0 gate passes.
+                float qx = m[0], qy = m[1], qz = m[2], qw = m[3];
+                float nx = 1f - 2f * (qy * qy + qz * qz);
+                float ny = 2f * (qx * qy - qw * qz);
+                float nz = 2f * (qx * qz + qw * qy);
+                float ux = 2f * (qx * qz - qw * qy);
+                float uy = 2f * (qy * qz + qw * qx);
+                float uz = 1f - 2f * (qx * qx + qy * qy);
+                m[10] = 35f * (nx - ux);
+                m[11] = 35f * (ny - uy);
+                m[12] = 35f * (nz - uz);
+            }
+
+            m[16] = MotionAxes.headingFromEnuQuaternion(enuQuat);
+
+            int calLevel = compassMagStatus >= SensorManager.SENSOR_STATUS_ACCURACY_HIGH ? 5
+                    : (compassMagStatus == SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM ? 4 : 2);
+            float accDeg = calLevel == 5 ? 10f : (calLevel == 4 ? 15f : 25f);
+            if (e.sensor == compassRotation && e.values.length >= 5 && e.values[4] > 0f) {
+                float estDeg = (float) Math.toDegrees(e.values[4]);
+                if (estDeg <= 45f) {
+                    accDeg = Math.max(10f, estDeg);
+                    calLevel = accDeg <= 15f ? 5 : (accDeg <= 25f ? 4 : 2);
+                }
+            }
+            m[17] = accDeg;
+            link.compassMotion(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), m, calLevel);
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {
+            if (sensor == compassMag && accuracy > SensorManager.SENSOR_STATUS_UNRELIABLE) {
+                compassMagStatus = accuracy;
+            }
+        }
+
+        private boolean quaternionFromRotationMatrix() {
+            float mx = compassMagRaw[0] - compassMagBias[0];
+            float my = compassMagRaw[1] - compassMagBias[1];
+            float mz = compassMagRaw[2] - compassMagBias[2];
+            if (!SensorManager.getRotationMatrix(rotMatrix, null, fallbackGravity, new float[]{mx, my, mz})) {
+                return false;
+            }
+            // SensorManager.getRotationMatrix returns world-to-device R^T in row-major order;
+            // transpose to device-to-world R before extracting [w, x, y, z].
+            float r00 = rotMatrix[0], r01 = rotMatrix[3], r02 = rotMatrix[6];
+            float r10 = rotMatrix[1], r11 = rotMatrix[4], r12 = rotMatrix[7];
+            float r20 = rotMatrix[2], r21 = rotMatrix[5], r22 = rotMatrix[8];
+            float tr = r00 + r11 + r22;
+            if (tr > 0f) {
+                float s = (float) Math.sqrt(tr + 1f) * 2f;
+                compassQuat[0] = 0.25f * s;
+                compassQuat[1] = (r21 - r12) / s;
+                compassQuat[2] = (r02 - r20) / s;
+                compassQuat[3] = (r10 - r01) / s;
+            } else if (r00 > r11 && r00 > r22) {
+                float s = (float) Math.sqrt(1f + r00 - r11 - r22) * 2f;
+                compassQuat[0] = (r21 - r12) / s;
+                compassQuat[1] = 0.25f * s;
+                compassQuat[2] = (r01 + r10) / s;
+                compassQuat[3] = (r02 + r20) / s;
+            } else if (r11 > r22) {
+                float s = (float) Math.sqrt(1f + r11 - r00 - r22) * 2f;
+                compassQuat[0] = (r02 - r20) / s;
+                compassQuat[1] = (r01 + r10) / s;
+                compassQuat[2] = 0.25f * s;
+                compassQuat[3] = (r12 + r21) / s;
+            } else {
+                float s = (float) Math.sqrt(1f + r22 - r00 - r11) * 2f;
+                compassQuat[0] = (r10 - r01) / s;
+                compassQuat[1] = (r02 + r20) / s;
+                compassQuat[2] = (r12 + r21) / s;
+                compassQuat[3] = 0.25f * s;
+            }
+            return true;
         }
     };
 

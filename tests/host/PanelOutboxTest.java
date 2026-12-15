@@ -10,7 +10,14 @@ public final class PanelOutboxTest {
     private static final int POINTER = 0x54504449;       // 'IDPT'
     private static final int KEY = 0x594B4449;           // 'IDKY'
     private static final int SENSOR = 0x4E534449;        // 'IDSN'
-    private static final int DEVICE_MOTION = 0x4D444449; // 'IDDM'
+    private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
+    private static final int COMPASS_MOTION = 0x4D434449; // 'IDCM'
+
+    private static byte[] cm80() {
+        ByteBuffer b = ByteBuffer.allocate(80).order(ByteOrder.LITTLE_ENDIAN).putInt(COMPASS_MOTION);
+        for (int i = 0; i < 18; i++) b.putFloat(i * 1.5f);
+        return b.putInt(5).array();
+    }
 
     private static byte[] pkt20(int magic, int a, int b, float x, float y) {
         return ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
@@ -113,6 +120,19 @@ public final class PanelOutboxTest {
             totalEvents += n / 40;
         }
         check(totalEvents == accepted, "expected all " + accepted + " sensor events drained, got " + totalEvents);
+
+        // 8. 80-byte COMPASS_MOTION ('IDCM') + 20-byte TIME (100 bytes) frames cleanly.
+        out.reset();
+        out.enqueueSensor(777L, cm80());
+        byte[] cmBuf = new byte[100];
+        int n8 = out.drainBatch(cmBuf);
+        check(n8 == 100, "expected TIME+IDCM = 100 bytes, got " + n8);
+        ByteBuffer r8 = ByteBuffer.wrap(cmBuf, 0, n8).order(ByteOrder.LITTLE_ENDIAN);
+        check(r8.getInt() == PanelOutbox.TIME && r8.getLong() == 777L, "expected TIME(777)");
+        r8.getLong();
+        check(r8.getInt() == COMPASS_MOTION, "expected COMPASS_MOTION magic");
+        r8.position(r8.position() + 18 * 4);
+        check(r8.getInt() == 5, "expected calLevel=5");
 
         System.out.println("PanelOutboxTest: passed");
     }

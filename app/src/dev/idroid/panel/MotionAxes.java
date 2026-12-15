@@ -77,6 +77,50 @@ final class MotionAxes {
     }
 
     /**
+     * Converts a screen-frame attitude quaternion `enu` ([x, y, z, w] in Android's ENU world
+     * frame: +X East, +Y North, +Z Up) into iOS's 9-axis compass reference frame `nwu`
+     * ([x, y, z, w] in NWU: +X Magnetic North, +Y West, +Z Up): q_nwu = q_z(-90°) * q_enu.
+     */
+    static void enuToNwuQuaternion(float[] enu, float[] nwu) {
+        float x = enu[0], y = enu[1], z = enu[2], w = enu[3];
+        nwu[0] = (x + y) * INV_SQRT2;
+        nwu[1] = (y - x) * INV_SQRT2;
+        nwu[2] = (z - w) * INV_SQRT2;
+        nwu[3] = (w + z) * INV_SQRT2;
+    }
+
+    /**
+     * Tilt-compensated magnetic heading in degrees [0, 360) clockwise from Magnetic North,
+     * derived from screen-frame ENU attitude `enu` ([x, y, z, w]). Uses screen +Y (top edge)
+     * when held flat or tilted, smoothly blending to -Z (back camera sightline) as the phone
+     * approaches upright portrait so vertical viewing never hits gimbal lock.
+     */
+    static float headingFromEnuQuaternion(float[] enu) {
+        float x = enu[0], y = enu[1], z = enu[2], w = enu[3];
+        // Column 1 of R(q_enu): screen +Y in ENU (East, North, Up).
+        float ry0 = 2f * (x * y - w * z);
+        float ry1 = 1f - 2f * (x * x + z * z);
+        float ry2 = 2f * (y * z + w * x);
+        // Column 2 of R(q_enu): screen +Z in ENU (East, North).
+        float rz0 = 2f * (x * z + w * y);
+        float rz1 = 2f * (y * z - w * x);
+
+        float east = ry0, north = ry1;
+        if (ry2 > 0.7f) {
+            float t = Math.min(1f, (ry2 - 0.7f) / 0.25f);
+            east = (1f - t) * ry0 + t * (-rz0);
+            north = (1f - t) * ry1 + t * (-rz1);
+        } else if (ry2 < -0.7f) {
+            float t = Math.min(1f, (-ry2 - 0.7f) / 0.25f);
+            east = (1f - t) * ry0 + t * rz0;
+            north = (1f - t) * ry1 + t * rz1;
+        }
+        if (Math.hypot(east, north) < 1e-5) return 0f;
+        float deg = (float) Math.toDegrees(Math.atan2(east, north));
+        return deg < 0f ? deg + 360f : (deg >= 360f ? deg - 360f : deg);
+    }
+
+    /**
      * UIDeviceOrientation (1 portrait, 2 upside down, 3 landscape left, 4 landscape right,
      * 5 face up, 6 face down) from Android's accelerometer reading `v` (m/s²) and the
      * display's current `rotation`, with 60° hysteresis from `held`.

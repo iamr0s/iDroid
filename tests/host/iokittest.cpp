@@ -41,9 +41,9 @@ int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void
 
 namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
-  static uint32_t queues[2][0x10000 / sizeof(uint32_t)];
+  static uint32_t queues[6][0x10000 / sizeof(uint32_t)];
   static unsigned used;
-  if (size != sizeof queues[0] || used == 2) return 1;
+  if (size != sizeof queues[0] || used == 6) return 1;
   *addr = reinterpret_cast<uint64_t>(queues[used++]);
   return 0;
 }
@@ -502,6 +502,121 @@ int main() {
     int status = 0;
     expect("bt_mac overrides chosen and bluetooth node",
            child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+
+  // Verify 9-axis SPU Compass DeviceMotion (0xFF0C / 0x04) dynamic publication alongside
+  // 6-axis 0xFF0C / 0x05, 164-byte event queue delivery, and FastPath (type 2, selector 2).
+  {
+    pid_t child = fork();
+    if (child == 0) {
+      char croot[path::kMax], cdir[path::kMax], cfile[path::kMax];
+      snprintf(croot, sizeof croot, "%s/compass", root);
+      snprintf(cdir, sizeof cdir, "%s/System/Library/Caches/idroid", croot);
+      if (system((std::string("mkdir -p ") + cdir).c_str()) != 0) _exit(10);
+      snprintf(cfile, sizeof cfile, "%s/registry.bin", cdir);
+      Val armpe = Val::dictOf({
+          {"name", Val("arm-io")},
+          {"class", Val("AppleARMPE")},
+          {"chain", Val::arrOf({Val("AppleARMPE"), Val("IOPlatformExpert"), Val("IOService")})},
+          {"id", Val(2)},
+          {"planes", Val(1)},
+          {"props", Val::dictOf({})},
+          {"children", Val::arrOf({hid_node("devicemotion", 3, 0xFF0C, 0x05)})},
+      });
+      Val crootVal = Val::dictOf({
+          {"name", Val("Root")},
+          {"class", Val("IORegistryEntry")},
+          {"chain", Val::arrOf({Val("IORegistryEntry"), Val("OSObject")})},
+          {"id", Val(1)},
+          {"planes", Val(3)},
+          {"props", Val::dictOf({})},
+          {"children", Val::arrOf({armpe})},
+      });
+      std::string creg("\xd3\x00\x00\x00", 4);
+      encode(crootVal, true, creg);
+      FILE* cf = fopen(cfile, "wb");
+      if (!cf) _exit(11);
+      fwrite(creg.data(), 1, creg.size(), cf);
+      fclose(cf);
+      path::set_root(croot);
+
+      // Match dynamically published PrimaryUsagePage=0xFF0C, PrimaryUsage=0x04.
+      std::string match;
+      putCStr(match,
+              "<dict><key>PrimaryUsagePage</key><integer>65292</integer>"
+              "<key>PrimaryUsage</key><integer>4</integer></dict>");
+      uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+      uint64_t cm_node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+      if (cm_node == ~0ull) _exit(12);
+
+      // Open both IOHIDEventService queue (esuc) and IOHIDLib FastPath (type 2).
+      uint64_t q_conn = 0;
+      const uint32_t* q_mem = open_hid_queue(cm_node, q_conn);
+      if (!q_mem || !hostlink::deliver_input || hid_request(2818, mig::Kobj::kIoConnect, q_conn).ret) _exit(13);
+
+      auto fp_open = hid_request(2862, mig::Kobj::kIoObject, cm_node, 2 /* kHidFastPathClientType */);
+      uint64_t fp_conn = 0;
+      if (fp_open.ret || fp_open.ports.size() != 1 || ipc::kobject_of(fp_open.ports[0], &fp_conn) == mig::Kobj::kNone)
+        _exit(14);
+      auto fp_map = hid_request(2863, mig::Kobj::kIoConnect, fp_conn, 0);
+      if (fp_map.ret || fp_map.payload.size() < 16) _exit(15);
+      uint64_t fp_addr = 0;
+      memcpy(&fp_addr, fp_map.payload.data(), 8);
+      auto* fp_mem = reinterpret_cast<uint32_t*>(fp_addr);
+
+      // Deliver a 9-axis kCompassMotion sample.
+      hostlink::Input cm_in{};
+      cm_in.kind = hostlink::Input::kCompassMotion;
+      cm_in.b = 5;  // high calibration level
+      cm_in.motion[0] = 0.0f; cm_in.motion[1] = 0.0f; cm_in.motion[2] = -0.70710678f; cm_in.motion[3] = 0.70710678f;
+      cm_in.motion[10] = 0.0f; cm_in.motion[11] = 35.0f; cm_in.motion[12] = -35.0f;
+      cm_in.motion[16] = 123.5f;  // heading_deg
+      cm_in.motion[17] = 11.0f;   // heading_accuracy_deg
+      hostlink::deliver_input(cm_in);
+
+      // Check queue received 4-byte entry size (164) + 164-byte HidCompassMotionEvent.
+      if (q_mem[2] != 4 + 164 || q_mem[3] != 164) _exit(16);
+      const auto* q_ev = reinterpret_cast<const uint8_t*>(q_mem + 4);
+
+      // Invoke FastPath selector 2 via io_connect_method (2865).
+      std::string call2;
+      put32(call2, 2);   // selector = 2
+      put32(call2, 0);   // scalar_inputCnt
+      put32(call2, 0);   // inband_inputCnt
+      put32(call2, 0); put32(call2, 0);  // ool_input = 0
+      put32(call2, 0); put32(call2, 0);  // ool_input_size = 0
+      put32(call2, 0);   // inband_outputCnt
+      put32(call2, 0);   // scalar_outputCnt
+      put32(call2, 0); put32(call2, 0);  // ool_output = 0
+      put32(call2, 0); put32(call2, 0);  // ool_output_size = 0
+      if (ask(2865, static_cast<uint32_t>(fp_conn), call2, nullptr, mig::Kobj::kIoConnect) != 0) _exit(17);
+      if (fp_mem[0] != 164) _exit(18);
+      const auto* fp_ev = reinterpret_cast<const uint8_t*>(fp_mem + 1);
+      if (memcmp(q_ev, fp_ev, 164) != 0) _exit(19);
+
+      // Verify exact vendor header & 108-byte CMDeviceMotionReport::Compass offsets.
+      uint16_t upage = 0, usage = 0, status = 0;
+      uint32_t rlen = 0;
+      float heading = 0, acc = 0, mag_y = 0;
+      memcpy(&upage, fp_ev + 44, 2);
+      memcpy(&usage, fp_ev + 46, 2);
+      memcpy(&rlen, fp_ev + 52, 4);
+      const uint8_t* rep = fp_ev + 56;
+      memcpy(&status, rep + 2, 2);
+      memcpy(&mag_y, rep + 0x14, 4);
+      memcpy(&heading, rep + 0x44, 4);
+      memcpy(&acc, rep + 0x48, 4);
+      if (upage != 0xFF0C || usage != 0x04 || rlen != 108) _exit(20);
+      if (rep[0] != 2 || rep[1] != 5 || status != 0x271Cu) _exit(21);
+      if (mag_y != 35.0f || heading != 123.5f || acc != 11.0f) _exit(22);
+      _exit(0);
+    }
+    int status = 0;
+    bool waited = child > 0 && waitpid(child, &status, 0) == child;
+    if (!waited || status != 0) {
+      printf("compass child exit code: %d (raw %#x)\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1, status);
+    }
+    expect("9-axis 0xFF0C/0x04 compass motion queue and FastPath", waited && status == 0, 1);
   }
 
   // Run before the parent's first IOKit call so these threads race on load().

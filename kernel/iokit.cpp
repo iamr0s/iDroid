@@ -633,6 +633,53 @@ void add_virtual_services() {
                                                kCarPlaySlots[k].page, kCarPlaySlots[k].usage,
                                                kCarPlaySlots[k].disp_int);
     }
+
+    // Ensure 9-axis SPU Compass DeviceMotion (0xFF0C / 0x04) exists on roots prepared
+    // before fwprep added it, whenever 6-axis DeviceMotion (0xFF0C / 0x05) is present.
+    bool has_dm6 = false, has_dm9 = false;
+    for (const auto& existing : g_nodes) {
+      const Value* p = existing.props.get("PrimaryUsagePage");
+      const Value* u = existing.props.get("PrimaryUsage");
+      if (p && u && p->num == 0xFF0C) {
+        if (u->num == 0x05) has_dm6 = true;
+        if (u->num == 0x04) has_dm9 = true;
+      }
+    }
+    if (has_dm6 && !has_dm9) {
+      Node cm;
+      cm.name = "compassmotion";
+      cm.cls = "IOHIDEventDriver";
+      cm.chain = {"IOHIDEventDriver", "IOHIDEventService", "IOService", "IORegistryEntry", "OSObject"};
+      Value pair;
+      pair.t = Value::kDict;
+      pair.dict = {{"DeviceUsagePage", num(0xFF0C)}, {"DeviceUsage", num(0x04)}};
+      Value pairs;
+      pairs.t = Value::kArray;
+      pairs.arr.push_back(std::move(pair));
+      Value fast_path_plugins;
+      fast_path_plugins.t = Value::kDict;
+      fast_path_plugins.dict = {
+          {"0B842ADD-C395-4352-95F6-6585EB515623", str("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin")}};
+      cm.props.dict = {
+          {"IOClass", str("IOHIDEventDriver")},
+          {"IOProviderClass", str("IOHIDInterface")},
+          {"IOUserClientClass", str("IOHIDEventServiceUserClient")},
+          {"HIDServiceSupport", flag(true)},
+          {"Built-In", flag(true)},
+          {"Transport", str("SPI")},
+          {"Product", str("Compass Device Motion")},
+          {"Manufacturer", str("Apple Inc.")},
+          {"VendorID", num(0x05AC)},
+          {"ProductID", num(0)},
+          {"LocationID", num(0)},
+          {"PrimaryUsagePage", num(0xFF0C)},
+          {"PrimaryUsage", num(0x04)},
+          {"DeviceUsagePairs", std::move(pairs)},
+          {"ReportInterval", num(8333)},
+          {"IOCFPlugInTypes", std::move(fast_path_plugins)},
+      };
+      publish(std::move(cm));
+    }
   }
 
   if (identity::mac()) {
@@ -1942,7 +1989,7 @@ constexpr uint32_t kUsagePointer = 0x02, kUsageKeyboard = 0x06, kUsageConsumerCo
 // Apple's motion page, and the sensor page's device orientation.
 constexpr uint32_t kUsagePageAppleVendor = 0xFF00, kUsagePageAppleVendorMotion = 0xFF0C, kUsagePageSensor = 0x20;
 constexpr uint32_t kUsageAccel = 0x03, kUsageGyro = 0x09, kUsageCompass = 0x0A;
-constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A;
+constexpr uint32_t kUsageCompassMotion = 0x04, kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A;
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
 // when the switch is at ring. backboardd reads its position at start with copyEvent and
 // takes a phone that gives none for one at silent.
@@ -2348,6 +2395,37 @@ struct HidDeviceMotionEvent {
 } __attribute__((packed));
 static_assert(sizeof(HidDeviceMotionEvent) == 116);
 
+// 9-axis SPU compass device motion (CMDeviceMotionReport::Compass, variant 2, 108 bytes) on
+// PrimaryUsagePage 0xFF0C, PrimaryUsage 0x04, consumed by locationd's CLCompass7 (CLHeading)
+// and CLSensorFusionServiceSPU (north-referenced CMDeviceMotion + FastPath).
+struct CompassMotionReport {
+  uint8_t version;            // +0x00: 2 (108-byte CMDeviceMotionReport::Compass)
+  int8_t calibration_level;   // +0x01: 0..5 (CMDeviceMotion.magneticFieldCalibrationLevel)
+  uint16_t status;            // +0x02: bit 8 initialized, 9 gyroCal, 10 compassCal, 13 north, 2..4 corrections
+  uint8_t reserved0[8];       // +0x04..0x0B
+  float cal_score;            // +0x0C: > -1.0f when calibrated
+  float mag_raw[3];           // +0x10..0x1B: magnetic field (uT)
+  float attitude[4];          // +0x1C..0x2B: NWU quaternion x, y, z, w
+  float rotation_rate[3];     // +0x2C..0x37: calibrated rotation rate (rad/s)
+  float user_acceleration[3]; // +0x38..0x43: linear acceleration (g)
+  float heading_deg;          // +0x44: magnetic heading in degrees [0, 360)
+  float heading_accuracy_deg; // +0x48: heading accuracy in degrees
+  float mag_bias[3];          // +0x4C..0x57: hard-iron bias (uT); calibrated = mag_raw - mag_bias
+  float mag_bias_var[3];      // +0x58..0x63: bias estimate variance
+  uint8_t trailer[8];         // +0x64..0x6B
+};
+static_assert(sizeof(CompassMotionReport) == 108);
+
+struct HidCompassMotionEvent {
+  HidEventHeader h;
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint16_t usage_page, usage;
+  uint32_t version, length;
+  CompassMotionReport report;
+} __attribute__((packed));
+static_assert(sizeof(HidCompassMotionEvent) == 164);
+
 // The latest device motion, for the FastPath clients of every process (shared memory, made
 // before the first fork). time_ns: when, on the host's monotonic clock.
 struct LatestMotion {
@@ -2355,7 +2433,13 @@ struct LatestMotion {
   uint64_t time_ns;
   HidDeviceMotionEvent event;
 };
+struct LatestCompassMotion {
+  shm::Lock lock;
+  uint64_t time_ns;
+  HidCompassMotionEvent event;
+};
 LatestMotion* g_latest_motion;
+LatestCompassMotion* g_latest_compass_motion;
 
 void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
   static uint64_t floor;  // its queue's, and the FastPath clients': one service reports device motion
@@ -2372,10 +2456,45 @@ void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
   memcpy(e.report.attitude, m, 16);
   memcpy(e.report.rotation_rate, m + 4, 12);
   memcpy(e.report.user_acceleration, m + 7, 12);
-  {
+  if (g_latest_motion) {
     shm::Hold hold(g_latest_motion->lock);
     g_latest_motion->time_ns = time_ns ? time_ns : now_ns();
     g_latest_motion->event = e;
+  }
+  for (auto& h : g_hid)
+    if (h.node == node) hid_enqueue(h, &e, sizeof e);
+}
+
+void compass_motion_from_host(int node, const float* m, uint32_t cal_level, uint64_t time_ns) {
+  static uint64_t floor;
+  HidCompassMotionEvent e{};
+  e.h = {mach_time_of(floor, time_ns), g_nodes[node].id, 1, 0, 1};
+  e.size = sizeof e - sizeof e.h;
+  e.type = 1;  // kIOHIDEventTypeVendorDefined
+  e.options = 1;
+  e.usage_page = kUsagePageAppleVendorMotion;
+  e.usage = kUsageCompassMotion;
+  e.length = sizeof e.report;
+  e.report.version = 2;
+  e.report.calibration_level = static_cast<int8_t>(cal_level > 5 ? 5 : cal_level);
+  // Bit 8: initialized (required by CLCompass7), bit 9: gyroCalibration, bit 10: compassCalibration,
+  // bit 13: north valid, bits 2..4: gravity/yaw/bias estimation active, bit 11 (course) = 0.
+  e.report.status = 0x271Cu;
+  e.report.cal_score = 1.0f;
+  memcpy(e.report.attitude, m, 16);
+  memcpy(e.report.rotation_rate, m + 4, 12);
+  memcpy(e.report.user_acceleration, m + 7, 12);
+  memcpy(e.report.mag_raw, m + 10, 12);
+  memcpy(e.report.mag_bias, m + 13, 12);
+  e.report.heading_deg = m[16];
+  e.report.heading_accuracy_deg = m[17];
+  e.report.mag_bias_var[0] = 1.0f;
+  e.report.mag_bias_var[1] = 1.0f;
+  e.report.mag_bias_var[2] = 1.0f;
+  if (g_latest_compass_motion) {
+    shm::Hold hold(g_latest_compass_motion->lock);
+    g_latest_compass_motion->time_ns = time_ns ? time_ns : now_ns();
+    g_latest_compass_motion->event = e;
   }
   for (auto& h : g_hid)
     if (h.node == node) hid_enqueue(h, &e, sizeof e);
@@ -2391,7 +2510,8 @@ constexpr MotionSensor kMotionSensors[] = {
     {hostlink::kGyro, kUsagePageAppleVendor, kUsageGyro, 20},
     {hostlink::kMagnetometer, kUsagePageAppleVendor, kUsageCompass, 21},
     {hostlink::kDeviceMotion, kUsagePageAppleVendorMotion, kUsageDeviceMotion, 1},
-    {hostlink::kOrientation, kUsagePageSensor, kUsageDeviceOrientation, 10}};
+    {hostlink::kOrientation, kUsagePageSensor, kUsageDeviceOrientation, 10},
+    {hostlink::kCompassMotion, kUsagePageAppleVendorMotion, kUsageCompassMotion, 1}};
 
 const MotionSensor* motion_sensor_of(uint32_t page, uint32_t usage) {
   for (const auto& m : kMotionSensors)
@@ -2691,8 +2811,11 @@ void input_from_host(const hostlink::Input& in) {
       motion_from_host(*d, m.event_type, in.x * k, in.y * k, in.z * k, in.time_ns);
     }
   } else if (in.kind == hostlink::Input::kDeviceMotion) {
-    static const int node = hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceMotion);
+    const int node = hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceMotion);
     if (node >= 0) device_motion_from_host(node, in.motion, in.time_ns);
+  } else if (in.kind == hostlink::Input::kCompassMotion) {
+    const int node = hid_node_of(kUsagePageAppleVendorMotion, kUsageCompassMotion);
+    if (node >= 0) compass_motion_from_host(node, in.motion, in.b, in.time_ns);
   }
 }
 
@@ -4592,7 +4715,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const uint64_t opened = g_conns.add(node, type);
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
-        if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
+        if (!m || (m->sensor != hostlink::kDeviceMotion && m->sensor != hostlink::kCompassMotion)) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
       } else if (conforms(g_nodes[node], "IOHIDEventService")) {
         if (type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
         std::lock_guard<std::mutex> hold(g_hid_lock);
@@ -4716,11 +4842,29 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // event), none when the host's device motion is not on (a quarter of a second old).
         if (selector > 2) { out.ret = kIOReturnUnsupported; return true; }
         if (selector == 2 && cn.fast_path) {
-          shm::Hold hold(g_latest_motion->lock);
+          const MotionSensor* m = motion_sensor_of(cn.node);
           const uint64_t now = now_ns();
-          if (g_latest_motion->time_ns && now - g_latest_motion->time_ns < 250000000ull) {
-            memcpy(cn.fast_path + 1, &g_latest_motion->event, sizeof g_latest_motion->event);
-            __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_motion->event), __ATOMIC_RELEASE);
+          if (m && m->sensor == hostlink::kCompassMotion) {
+            if (g_latest_compass_motion) {
+              shm::Hold hold(g_latest_compass_motion->lock);
+              if (g_latest_compass_motion->time_ns && now - g_latest_compass_motion->time_ns < 250000000ull) {
+                memcpy(cn.fast_path + 1, &g_latest_compass_motion->event, sizeof g_latest_compass_motion->event);
+                __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_compass_motion->event),
+                                 __ATOMIC_RELEASE);
+              } else {
+                __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
+              }
+            } else {
+              __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
+            }
+          } else if (g_latest_motion) {
+            shm::Hold hold(g_latest_motion->lock);
+            if (g_latest_motion->time_ns && now - g_latest_motion->time_ns < 250000000ull) {
+              memcpy(cn.fast_path + 1, &g_latest_motion->event, sizeof g_latest_motion->event);
+              __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_motion->event), __ATOMIC_RELEASE);
+            } else {
+              __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
+            }
           } else {
             __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
           }
@@ -4993,7 +5137,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   (void)kIOReturnNoDevice;
 }
 
-void init() { g_latest_motion = shm::make<LatestMotion>(); }
+void init() {
+  g_latest_motion = shm::make<LatestMotion>();
+  g_latest_compass_motion = shm::make<LatestCompassMotion>();
+}
 
 bool set_bt_mac(const char* s) {
   if (!s) return false;

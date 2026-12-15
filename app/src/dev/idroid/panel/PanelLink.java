@@ -29,7 +29,8 @@ final class PanelLink {
     private static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
     private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int SENSOR = 0x4E534449;       // 'IDSN'
-    private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
+    private static final int DEVICE_MOTION = 0x4D444449;   // 'IDDM'
+    private static final int COMPASS_MOTION = 0x4D434449;  // 'IDCM'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
     static final int POINTER_ABSOLUTE = 1;
@@ -155,6 +156,13 @@ final class PanelLink {
         ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).putInt(DEVICE_MOTION);
         for (float v : m) b.putFloat(v);
         sendSensor(nanos, b.putInt(0));
+    }
+
+    /** 9-axis compass device motion: NWU attitude, rate, userAccel, magRaw, magBias, heading, accuracy, calLevel. */
+    void compassMotion(long nanos, float[] m, int calLevel) {
+        ByteBuffer b = ByteBuffer.allocate(80).order(ByteOrder.LITTLE_ENDIAN).putInt(COMPASS_MOTION);
+        for (int i = 0; i < 18; ++i) b.putFloat(m[i]);
+        sendSensor(nanos, b.putInt(calLevel));
     }
 
     void key(int usage, boolean down) {
