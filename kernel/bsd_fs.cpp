@@ -1304,6 +1304,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (uint32_t i = 0; i < nfds; ++i) {
         short ev = fds[i].revents & 0x3f;
+        if ((ev & POLLERR) && (gfds[i].events & (POLLIN | 0x40)) && icmp_poll_err_is_readable(fds[i].fd)) {
+          ev = static_cast<short>((ev & ~POLLERR) | POLLIN);
+        }
         if ((ev & POLLIN) && (gfds[i].events & 0x40)) ev |= 0x40;  // POLLRDNORM
         gfds[i].revents = ev;
       }

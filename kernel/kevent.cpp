@@ -1159,12 +1159,16 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
       int avail = 0;
-      if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
-        // A listening socket: the data is its queue's length in XNU, which Linux does not
-        // tell. One at least, or it would not be readable.
-        int listening = 0;
-        socklen_t len = sizeof listening;
-        avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+      if (k.kev.filter == EVFILT_READ) {
+        if (ioctl(fd, FIONREAD, &avail) != 0) {
+          // A listening socket: the data is its queue's length in XNU, which Linux does not
+          // tell. One at least, or it would not be readable.
+          int listening = 0;
+          socklen_t len = sizeof listening;
+          avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+        } else if (avail == 0 && trap::icmp_poll_err_is_readable(fd)) {
+          avail = 56;
+        }
       }
       if (k.kev.filter == EVFILT_WRITE) avail = send_space(fd);
       out->data = avail;
