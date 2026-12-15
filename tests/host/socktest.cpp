@@ -124,6 +124,10 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 
 namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
+Sys dns4(const uint64_t* a);
+Sys resolve4(const uint64_t* a);
+bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* stage,
+                            size_t stage_cap, size_t* out_len);
 uint32_t net_ipv4_source() { return route_addr; }
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!vm::range_in_guest(src, n)) return false;
@@ -1299,6 +1303,279 @@ int main() {
       close(icmp6_dup);
       trap::net_fd_closed(icmp6_fd);
       close(icmp6_fd);
+    }
+  }
+
+  // Verify net.idroid.dns4 extracts non-loopback IPv4 servers only while a live
+  // panel publisher holds network-dns.lock and network-v4 matches the active source,
+  // respects empty Private DNS, and invalidates NECP clients if the publisher exits.
+  {
+    const char* tmp_base = getenv("TMPDIR");
+    if (!tmp_base || !*tmp_base) tmp_base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+    std::string home_dir = std::string(tmp_base) + "/idroid-dns4-test-" + std::to_string(getpid());
+    std::string root_dir = home_dir + "/root";
+    mkdir(home_dir.c_str(), 0700);
+    mkdir(root_dir.c_str(), 0700);
+    std::string saved_root = test_root;
+    uint32_t saved_route = route_addr;
+    test_root = root_dir;
+
+    std::string dns_file = home_dir + "/network-dns";
+    std::string v4_file = home_dir + "/network-v4";
+    std::string lock_file = home_dir + "/network-dns.lock";
+    const uint32_t active_src = htonl(0x0a000001u);
+    route_addr = active_src;
+    if (FILE* f = fopen(v4_file.c_str(), "wb")) {
+      uint32_t rec[4] = {active_src, htonl(0xffffff00u), htonl(0x0a0000feu), htonl(1u)};
+      fwrite(rec, sizeof rec, 1, f);
+      fclose(f);
+    }
+    if (FILE* f = fopen(dns_file.c_str(), "w")) {
+      fputs("2409:8050:2000:4000::1\n127.0.0.1\n198.18.0.2\n198.18.0.2\n36.158.169.100\n", f);
+      fclose(f);
+    }
+
+    *P<uint64_t>(kLen) = 16;
+    memset(gmem + kData, 0, 16);
+    uint64_t args[6] = {0, 0, G(kData), G(kLen), 0, 0};
+    trap::Sys dr = trap::dns4(args);
+    check("dns4 ignores stale network-dns without a live publisher lock",
+          dr.err == 0 && *P<uint64_t>(kLen) == 0);
+
+    // Spawn a child holding F_WRLCK on network-dns.lock to emulate a live NetworkLink.
+    int ready_pipe[2] = {-1, -1};
+    int stop_pipe[2] = {-1, -1};
+    pid_t pub_pid = -1;
+    if (pipe(ready_pipe) == 0 && pipe(stop_pipe) == 0) {
+      pub_pid = fork();
+      if (pub_pid == 0) {
+        close(ready_pipe[0]);
+        close(stop_pipe[1]);
+        int lfd = open(lock_file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        struct flock fl{};
+        fl.l_type = F_WRLCK;
+        fl.l_whence = SEEK_SET;
+        fl.l_start = 0;
+        fl.l_len = 0;
+        char ok = (lfd >= 0 && fcntl(lfd, F_SETLK, &fl) == 0) ? 1 : 0;
+        (void)write(ready_pipe[1], &ok, 1);
+        close(ready_pipe[1]);
+        char dummy = 0;
+        (void)read(stop_pipe[0], &dummy, 1);
+        close(stop_pipe[0]);
+        if (lfd >= 0) close(lfd);
+        _exit(0);
+      }
+      close(ready_pipe[1]);
+      close(stop_pipe[0]);
+      char ok = 0;
+      check("dns4 mock publisher acquired lock",
+            pub_pid > 0 && read(ready_pipe[0], &ok, 1) == 1 && ok == 1);
+      close(ready_pipe[0]);
+    }
+
+    *P<uint64_t>(kLen) = 16;
+    memset(gmem + kData, 0, 16);
+    dr = trap::dns4(args);
+    in_addr want1{}, want2{};
+    inet_pton(AF_INET, "198.18.0.2", &want1);
+    inet_pton(AF_INET, "36.158.169.100", &want2);
+    check("dns4 filters IPv6/loopback and deduplicates IPv4",
+          dr.err == 0 && *P<uint64_t>(kLen) == 8 &&
+          *P<uint32_t>(kData) == want1.s_addr && *P<uint32_t>(kData + 4) == want2.s_addr);
+
+    // Handover before NetworkLink runs: active source switched to a new IPv4 not in
+    // network-v4, so the previous network's DNS must not be served.
+    route_addr = htonl(0x0a000002u);
+    *P<uint64_t>(kLen) = 16;
+    dr = trap::dns4(args);
+    check("dns4 rejects stale resolvers during handover when active source misses network-v4",
+          dr.err == 0 && *P<uint64_t>(kLen) == 0);
+
+    // Stacked 464XLAT CLAT links publish an empty network-v4 and use RFC 7335
+    // 192.0.0.0/29 as the IPv4 source; non-CLAT sources with empty network-v4
+    // (e.g. handover from CLAT to Wi-Fi) must still be rejected.
+    if (FILE* f = fopen(v4_file.c_str(), "wb")) fclose(f);
+    *P<uint64_t>(kLen) = 16;
+    dr = trap::dns4(args);
+    check("dns4 rejects non-CLAT handover source when network-v4 is empty",
+          dr.err == 0 && *P<uint64_t>(kLen) == 0);
+
+    route_addr = htonl(0xc0000004u);  // 192.0.0.4 (RFC 7335 CLAT)
+    *P<uint64_t>(kLen) = 16;
+    dr = trap::dns4(args);
+    check("dns4 serves live-published resolvers on stacked 464XLAT CLAT (192.0.0.0/29)",
+          dr.err == 0 && *P<uint64_t>(kLen) == 8 &&
+          *P<uint32_t>(kData) == want1.s_addr && *P<uint32_t>(kData + 4) == want2.s_addr);
+
+    if (FILE* f = fopen(v4_file.c_str(), "wb")) {
+      uint32_t rec[4] = {active_src, htonl(0xffffff00u), htonl(0x0a0000feu), htonl(1u)};
+      fwrite(rec, sizeof rec, 1, f);
+      fclose(f);
+    }
+    route_addr = active_src;
+
+    // Size-only query (oldp == 0) and short-buffer ENOMEM truncation check.
+    *P<uint64_t>(kLen) = 0;
+    uint64_t size_args[6] = {0, 0, 0, G(kLen), 0, 0};
+    dr = trap::dns4(size_args);
+    check("dns4 oldp==NULL reports required byte size", dr.err == 0 && *P<uint64_t>(kLen) == 8);
+
+    *P<uint64_t>(kLen) = 4;
+    memset(gmem + kData, 0, 16);
+    dr = trap::dns4(args);
+    check("dns4 short buffer returns ENOMEM with partial prefix and full length",
+          dr.err == darwin::ENOMEM_ && *P<uint64_t>(kLen) == 8 &&
+          *P<uint32_t>(kData) == want1.s_addr && *P<uint32_t>(kData + 4) == 0);
+
+    if (FILE* f = fopen(dns_file.c_str(), "w")) fclose(f);  // empty: Private DNS active
+    *P<uint64_t>(kLen) = 16;
+    dr = trap::dns4(args);
+    check("dns4 returns 0 bytes when network-dns is empty (Private DNS)",
+          dr.err == 0 && *P<uint64_t>(kLen) == 0);
+
+    // Restore published resolvers while publisher is still live, prime an NECP client,
+    // then terminate the publisher to simulate Android panel exit with a surviving guest.
+    if (FILE* f = fopen(dns_file.c_str(), "w")) {
+      fputs("198.18.0.2\n36.158.169.100\n", f);
+      fclose(f);
+    }
+    auto necp_fd_res = call(B_necp_open, {});
+    int nfd = static_cast<int>(necp_fd_res.v0);
+    const uint8_t nparams[] = {250, 4, 0, 0, 0, 0, 0, 0, 0};
+    memcpy(gmem + kData, nparams, sizeof nparams);
+    bool nadded = !necp_fd_res.err &&
+                  !call(B_necp_client_action, {uint64_t(nfd), 1, G(kAddr), 16, G(kData), 9}).err;
+    memset(gmem + kPeer, 0, 16);
+    auto ndrained = call(B_necp_client_action, {uint64_t(nfd), 16, G(kPeer), 16, G(2048), 256});
+    check("dns4 NECP client primed before publisher exit",
+          nadded && !ndrained.err && !readable(nfd));
+
+    if (stop_pipe[1] >= 0) close(stop_pipe[1]);
+    if (pub_pid > 0) {
+      int st = 0;
+      waitpid(pub_pid, &st, 0);
+    }
+    trap::necp_route_tick();
+    *P<uint64_t>(kLen) = 16;
+    dr = trap::dns4(args);
+    check("dns4 clears stale resolvers and wakes NECP when publisher exits",
+          dr.err == 0 && *P<uint64_t>(kLen) == 0 && readable(nfd));
+    trap::net_fd_closed(nfd);
+    close(nfd);
+
+    route_addr = saved_route;
+    test_root = saved_root;
+    unlink(lock_file.c_str());
+    unlink(v4_file.c_str());
+    unlink(dns_file.c_str());
+    rmdir(root_dir.c_str());
+    rmdir(home_dir.c_str());
+
+    // Verify resolve4 short-circuits numeric 127.0.0.1 and query_dnsproxyd_stream drains
+    // fragmented ai_canonname CNAME payloads and interleaved AF_INET6 records cleanly.
+    constexpr char kLit[] = "127.0.0.1.";
+    memcpy(gmem + kPeer, kLit, sizeof(kLit) - 1);
+    *P<size_t>(kLen) = 16;
+    memset(gmem + kData, 0, 16);
+    uint64_t rargs[6] = {0, 0, G(kData), G(kLen), G(kPeer), sizeof(kLit) - 1};
+    trap::Sys rr = trap::resolve4(rargs);
+    check("resolve4 short-circuits numeric 127.0.0.1.",
+          rr.err == 0 && *P<size_t>(kLen) == 4 && *P<uint32_t>(kData) == htonl(INADDR_LOOPBACK));
+
+    int dpair[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, dpair) == 0) {
+      uint8_t wire[512] = {};
+      size_t wlen = 0;
+      auto append_bytes = [&](const void* p, size_t n) {
+        memcpy(wire + wlen, p, n);
+        wlen += n;
+      };
+      auto append_be32 = [&](uint32_t v) {
+        uint32_t be = htonl(v);
+        append_bytes(&be, 4);
+      };
+      append_bytes("222", 4);  // "222\0"
+      // Record 1: AF_INET6 with non-empty ai_canonname (must be skipped without breaking stream)
+      sockaddr_in6 sa6{};
+      sa6.sin6_family = AF_INET6;
+      inet_pton(AF_INET6, "2001:db8::53", &sa6.sin6_addr);
+      const char cname1[] = "music.163.com.lxdns.com";
+      append_be32(1);
+      append_be32(0); append_be32(AF_INET6); append_be32(SOCK_STREAM); append_be32(IPPROTO_TCP);
+      append_be32(sizeof sa6);
+      append_bytes(&sa6, sizeof sa6);
+      append_be32(sizeof cname1);
+      append_bytes(cname1, sizeof cname1);
+      // Record 2: AF_INET #1 with non-empty ai_canonname
+      sockaddr_in sa4_1{};
+      sa4_1.sin_family = AF_INET;
+      inet_pton(AF_INET, "59.111.160.195", &sa4_1.sin_addr);
+      const char cname2[] = "m1.music.126.net";
+      append_be32(1);
+      append_be32(0); append_be32(AF_INET); append_be32(SOCK_STREAM); append_be32(IPPROTO_TCP);
+      append_be32(sizeof sa4_1);
+      append_bytes(&sa4_1, sizeof sa4_1);
+      append_be32(sizeof cname2);
+      append_bytes(cname2, sizeof cname2);
+      // Record 3: AF_INET #2 with empty ai_canonname (canon_len == 0)
+      sockaddr_in sa4_2{};
+      sa4_2.sin_family = AF_INET;
+      inet_pton(AF_INET, "59.111.160.197", &sa4_2.sin_addr);
+      append_be32(1);
+      append_be32(0); append_be32(AF_INET); append_be32(SOCK_STREAM); append_be32(IPPROTO_TCP);
+      append_be32(sizeof sa4_2);
+      append_bytes(&sa4_2, sizeof sa4_2);
+      append_be32(0);
+      // Sentinel: present == 0
+      append_be32(0);
+
+      pid_t srv = fork();
+      if (srv == 0) {
+        close(dpair[0]);
+        char qbuf[256];
+        (void)recv(dpair[1], qbuf, sizeof qbuf, 0);
+        // Feed response in 5-byte fragments to exercise recv_exact / discard_exact partial reads.
+        for (size_t pos = 0; pos < wlen; pos += 5) {
+          size_t chunk = std::min<size_t>(5, wlen - pos);
+          if (send(dpair[1], wire + pos, chunk, MSG_NOSIGNAL) <= 0) break;
+        }
+        close(dpair[1]);
+        _exit(0);
+      }
+      close(dpair[1]);
+      uint8_t out_ips[16] = {};
+      size_t out_bytes = 0;
+      bool qok = trap::query_dnsproxyd_stream(dpair[0], "interface.music.163.com", 23,
+                                              out_ips, sizeof out_ips, &out_bytes);
+      close(dpair[0]);
+      int st = 0;
+      if (srv > 0) waitpid(srv, &st, 0);
+      check("dnsproxyd parser drains CNAME + AF_INET6 + fragmented stream",
+            qok && out_bytes == 8 &&
+            memcmp(out_ips, &sa4_1.sin_addr, 4) == 0 &&
+            memcmp(out_ips + 4, &sa4_2.sin_addr, 4) == 0);
+    }
+
+    // Verify global IPv6 reachability probe never masks EBADF, ENOTSOCK, or EAFNOSUPPORT.
+    memset(gmem + kAddr, 0, 28);
+    gmem[kAddr] = 28;
+    gmem[kAddr + 1] = 30;  // Darwin AF_INET6
+    *P<uint16_t>(kAddr + 2) = htons(443);
+    inet_pton(AF_INET6, "2001:db8::1", gmem + kAddr + 8);
+    check("connect global IPv6 on bad fd preserves EBADF",
+          call(B_connect, {99999, G(kAddr), 28}).err == darwin::EBADF_);
+    int null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (null_fd >= 0) {
+      check("connect global IPv6 on regular file preserves ENOTSOCK",
+            call(B_connect, {static_cast<uint64_t>(null_fd), G(kAddr), 28}).err == darwin::err(ENOTSOCK));
+      close(null_fd);
+    }
+    trap::Sys v4s = call(B_socket, {2, SOCK_DGRAM, 0});
+    if (!v4s.err) {
+      check("connect global IPv6 on AF_INET socket preserves EAFNOSUPPORT",
+            call(B_connect, {v4s.v0, G(kAddr), 28}).err == darwin::EAFNOSUPPORT_);
+      close(static_cast<int>(v4s.v0));
     }
   }
 
