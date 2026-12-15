@@ -92,6 +92,11 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private final HostPrivilege.Listener privilegeListener = (tier, btMac) ->
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && page == Page.MAIN) render();
+            });
+
     private void refreshMacTouchIfVisible() {
         if (isFinishing() || isDestroyed() || Device.current(this) != Device.MAC) return;
         if (page == Page.MAIN && macTouchDetail != null) {
@@ -103,6 +108,7 @@ public final class SettingsActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         diagnostics.resume();
+        HostPrivilege.addListener(privilegeListener);
         if (Device.current(this) == Device.MAC) {
             if (displayManager == null) displayManager = getSystemService(DisplayManager.class);
             if (displayManager != null) {
@@ -116,6 +122,7 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (Device.current(this).ios()) HostPrivilege.maybeAutoRequestShizuku();
         if (resumedOnce && page == Page.MAIN && Device.current(this) == Device.PHONE
                 && micEnabled != MicLink.enabled(this)) render();
         if (resumedOnce && Device.current(this) == Device.MAC) {
@@ -129,6 +136,7 @@ public final class SettingsActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        HostPrivilege.removeListener(privilegeListener);
         diagnostics.pause();
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
         if (panelPrefs != null) panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefListener);
@@ -442,6 +450,10 @@ public final class SettingsActivity extends Activity {
                         MicLink.toggle(this, checked);
                         button.post(this::render);
                     });
+            ui.row(guest, getString(R.string.settings_privilege), privilegeStatusText(),
+                    R.string.settings_privilege_help, v -> choosePrivilegeMode());
+            ui.row(guest, getString(R.string.settings_bt_mac), bluetoothMacStatusText(),
+                    R.string.settings_bt_mac_help, v -> editBluetoothMacOverride());
         }
         g = group(null);
         ui.switchRow(g, getString(R.string.settings_performance),
@@ -462,6 +474,104 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_shutdown_all), getString(R.string.settings_shutdown_all_detail),
                 v -> confirmShutdownAll());
+    }
+
+    private String privilegeModeLabel(HostPrivilege.Mode mode) {
+        switch (mode) {
+            case OFF: return getString(R.string.settings_priv_mode_off);
+            case SHIZUKU: return getString(R.string.settings_priv_mode_shizuku);
+            case ROOT: return getString(R.string.settings_priv_mode_root);
+            default: return getString(R.string.settings_priv_mode_auto);
+        }
+    }
+
+    private String privilegeStatusText() {
+        HostPrivilege.Mode mode = HostPrivilege.getMode(this);
+        if (mode == HostPrivilege.Mode.OFF) return getString(R.string.settings_priv_status_off);
+        String mac = HostPrivilege.getCachedBluetoothMac();
+        String macText = HostPrivilege.isValidHardwareMac(mac) ? mac : getString(R.string.settings_priv_mac_unknown);
+        switch (HostPrivilege.activeTier()) {
+            case DIRECT_ROOT:
+                return getString(R.string.settings_priv_status_root, macText);
+            case SHIZUKU_ROOT:
+                return getString(R.string.settings_priv_status_shizuku_root, macText);
+            case SHIZUKU_ADB:
+                return getString(R.string.settings_priv_status_shizuku_adb, macText);
+            default:
+                return getString(R.string.settings_priv_status_waiting, privilegeModeLabel(mode));
+        }
+    }
+
+    private void choosePrivilegeMode() {
+        HostPrivilege.Mode[] modes = {
+                HostPrivilege.Mode.OFF,
+                HostPrivilege.Mode.AUTO,
+                HostPrivilege.Mode.SHIZUKU,
+                HostPrivilege.Mode.ROOT
+        };
+        String[] labels = new String[modes.length];
+        HostPrivilege.Mode cur = HostPrivilege.getMode(this);
+        int selected = 0;
+        for (int i = 0; i < modes.length; i++) {
+            labels[i] = privilegeModeLabel(modes[i]);
+            if (modes[i] == cur) selected = i;
+        }
+        ui.choose(getString(R.string.settings_privilege), labels, selected, which -> {
+            HostPrivilege.setMode(this, modes[which], true);
+            render();
+        });
+    }
+
+    private String bluetoothMacStatusText() {
+        String manual = HostPrivilege.getBluetoothMacOverride(this);
+        if (!manual.isEmpty()) {
+            return getString(R.string.settings_bt_mac_manual, manual);
+        }
+        String resolved = HostPrivilege.resolveBluetoothMac(this, null);
+        String macText = HostPrivilege.isValidHardwareMac(resolved)
+                ? resolved
+                : getString(R.string.settings_priv_mac_unknown);
+        return getString(R.string.settings_bt_mac_auto, macText);
+    }
+
+    private void editBluetoothMacOverride() {
+        android.widget.EditText input = new android.widget.EditText(this);
+        input.setSingleLine(true);
+        input.setTypeface(android.graphics.Typeface.MONOSPACE);
+        input.setTextColor(WHITE);
+        input.setHintTextColor(GREY);
+        input.setHint(R.string.settings_bt_mac_hint);
+        input.setBackgroundResource(R.drawable.dialog_input_bg);
+        int fieldPad = dp(14);
+        input.setPadding(fieldPad, dp(12), fieldPad, dp(12));
+        String currentOverride = HostPrivilege.getBluetoothMacOverride(this);
+        if (!currentOverride.isEmpty()) {
+            input.setText(currentOverride);
+            input.setSelection(currentOverride.length());
+        }
+        android.widget.FrameLayout box = new android.widget.FrameLayout(this);
+        int pad = dp(24);
+        box.setPadding(pad, dp(12), pad, 0);
+        box.addView(input);
+
+        Dialogs.builder(this)
+                .setTitle(R.string.settings_bt_mac)
+                .setView(box)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setNeutralButton(R.string.settings_bt_mac_reset, (d, w) -> {
+                    HostPrivilege.setBluetoothMacOverride(this, "");
+                    render();
+                })
+                .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    String val = input.getText() != null ? input.getText().toString().trim() : "";
+                    if (!HostPrivilege.setBluetoothMacOverride(this, val)) {
+                        android.widget.Toast.makeText(this, R.string.settings_bt_mac_invalid,
+                                android.widget.Toast.LENGTH_LONG).show();
+                    } else {
+                        render();
+                    }
+                })
+                .show();
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {

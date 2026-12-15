@@ -282,4 +282,23 @@
     <string name="running_channel">系統執行中</string>
     <string name="running_title">iOS 正在執行</string>
     <string name="running_text">在後臺保持執行，以便通知和計時器繼續工作。</string>
+    <string name="settings_privilege">特權橋接底座（Shizuku / Root）</string>
+    <string name="settings_privilege_help">可選的增強後端，用於免限頻 Wi-Fi 掃描、車機熱點無彈窗靜默切換、藍牙控制面增強與 USB 裝置直通。關閉時始終回退到標準 Android SDK。</string>
+    <string name="settings_priv_mode_off">關閉（標準 Android SDK）</string>
+    <string name="settings_priv_mode_auto">自動（優先已授權 Shizuku 或直連 Root）</string>
+    <string name="settings_priv_mode_shizuku">僅 Shizuku</string>
+    <string name="settings_priv_mode_root">僅直連 Root</string>
+    <string name="settings_priv_status_off">已關閉 · 標準 Android SDK</string>
+    <string name="settings_priv_status_root">已就緒（直連 Root）· 藍牙 %1$s</string>
+    <string name="settings_priv_status_shizuku_root">已就緒（Shizuku Root）· 藍牙 %1$s</string>
+    <string name="settings_priv_status_shizuku_adb">已就緒（Shizuku ADB）· 藍牙 %1$s</string>
+    <string name="settings_priv_status_waiting">%1$s · 點擊連線或切換模式</string>
+    <string name="settings_priv_mac_unknown">未讀取</string>
+    <string name="settings_bt_mac">藍牙實體 MAC 位址</string>
+    <string name="settings_bt_mac_help">同步給 iOS IOKit、Bonjour 與無線 CarPlay 握手的本機藍牙 MAC 位址。可透過 Shizuku 或 Root 自動讀取，也可從 Android 設定 → 關於手機 → 狀態資訊中手動填寫。</string>
+    <string name="settings_bt_mac_auto">自動 · %1$s</string>
+    <string name="settings_bt_mac_manual">手動 · %1$s</string>
+    <string name="settings_bt_mac_hint">AA:BB:CC:DD:EE:FF（留空恢復自動讀取）</string>
+    <string name="settings_bt_mac_reset">恢復自動</string>
+    <string name="settings_bt_mac_invalid">請輸入有效的 6 位元組藍牙硬體 MAC（AA:BB:CC:DD:EE:FF）</string>
 </resources>

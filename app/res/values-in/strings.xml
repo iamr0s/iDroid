@@ -307,4 +307,23 @@
     <string name="running_channel">Sistem berjalan</string>
     <string name="running_title">iOS sedang berjalan</string>
     <string name="running_text">Tetap berjalan di latar belakang agar notifikasi dan timer-nya terus aktif.</string>
+    <string name="settings_privilege">Jembatan istimewa (Shizuku / Root)</string>
+    <string name="settings_privilege_help">Backend opsional untuk pemindaian Wi-Fi tanpa pembatasan, peralihan hotspot CarPlay senyap, kontrol radio Bluetooth, dan passthrough USB. API Android standar tetap aktif saat dimatikan.</string>
+    <string name="settings_priv_mode_off">Mati (SDK Android standar)</string>
+    <string name="settings_priv_mode_auto">Otomatis (Shizuku atau Root langsung)</string>
+    <string name="settings_priv_mode_shizuku">Hanya Shizuku</string>
+    <string name="settings_priv_mode_root">Hanya Root langsung</string>
+    <string name="settings_priv_status_off">Mati ? SDK Android standar</string>
+    <string name="settings_priv_status_root">Aktif (Root langsung) ? BT %1$s</string>
+    <string name="settings_priv_status_shizuku_root">Aktif (Shizuku Root) ? BT %1$s</string>
+    <string name="settings_priv_status_shizuku_adb">Aktif (Shizuku ADB) ? BT %1$s</string>
+    <string name="settings_priv_status_waiting">%1$s ? Ketuk untuk menghubungkan atau ubah mode</string>
+    <string name="settings_priv_mac_unknown">belum terverifikasi</string>
+    <string name="settings_bt_mac">Alamat MAC Bluetooth</string>
+    <string name="settings_bt_mac_help">MAC Bluetooth perangkat keras yang dilaporkan ke iOS IOKit, Bonjour, dan CarPlay Nirkabel. Terdeteksi otomatis lewat Shizuku atau Root, atau diisi manual dari Setelan Android ? Tentang ponsel ? Status.</string>
+    <string name="settings_bt_mac_auto">Otomatis ? %1$s</string>
+    <string name="settings_bt_mac_manual">Manual ? %1$s</string>
+    <string name="settings_bt_mac_hint">AA:BB:CC:DD:EE:FF (kosongkan untuk Otomatis)</string>
+    <string name="settings_bt_mac_reset">Otomatis</string>
+    <string name="settings_bt_mac_invalid">Masukkan MAC perangkat keras 6-byte yang valid (AA:BB:CC:DD:EE:FF)</string>
 </resources>

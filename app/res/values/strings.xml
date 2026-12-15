@@ -335,4 +335,23 @@
     <string name="running_channel">System running</string>
     <string name="running_title">iOS is running</string>
     <string name="running_text">Kept running in the background, so its notifications and timers go on.</string>
+    <string name="settings_privilege">Privileged bridge (Shizuku / Root)</string>
+    <string name="settings_privilege_help">Optional opt-in backend for unthrottled Wi-Fi scanning, silent CarPlay hotspot switching, Bluetooth radio control, and USB device passthrough. Standard Android APIs remain active when turned off.</string>
+    <string name="settings_priv_mode_off">Off (standard Android SDK)</string>
+    <string name="settings_priv_mode_auto">Auto (Shizuku or Direct Root)</string>
+    <string name="settings_priv_mode_shizuku">Shizuku only</string>
+    <string name="settings_priv_mode_root">Direct Root only</string>
+    <string name="settings_priv_status_off">Off · Standard Android SDK</string>
+    <string name="settings_priv_status_root">Active (Direct Root) · BT %1$s</string>
+    <string name="settings_priv_status_shizuku_root">Active (Shizuku Root) · BT %1$s</string>
+    <string name="settings_priv_status_shizuku_adb">Active (Shizuku ADB) · BT %1$s</string>
+    <string name="settings_priv_status_waiting">%1$s · Tap to connect or change mode</string>
+    <string name="settings_priv_mac_unknown">unverified</string>
+    <string name="settings_bt_mac">Bluetooth MAC address</string>
+    <string name="settings_bt_mac_help">Hardware Bluetooth MAC reported to iOS IOKit, Bonjour, and Wireless CarPlay. Auto-detected via Shizuku or Root, or entered manually from Android Settings → About phone → Status.</string>
+    <string name="settings_bt_mac_auto">Auto · %1$s</string>
+    <string name="settings_bt_mac_manual">Manual · %1$s</string>
+    <string name="settings_bt_mac_hint">AA:BB:CC:DD:EE:FF (leave empty for Auto)</string>
+    <string name="settings_bt_mac_reset">Auto</string>
+    <string name="settings_bt_mac_invalid">Enter a valid 6-byte hardware MAC (AA:BB:CC:DD:EE:FF)</string>
 </resources>
