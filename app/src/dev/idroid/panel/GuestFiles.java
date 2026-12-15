@@ -290,7 +290,7 @@ final class GuestFiles {
         }
     }
 
-    private static final String CARPLAY_BT_STAMP = "carplay-bt-v31\n";
+    private static final String CARPLAY_BT_STAMP = "carplay-bt-v32\n";
     private static final String[] PRUNED_NOISY_DAEMON_KEYS = {};
     private static final String[] DISABLED_DAEMON_LABELS = {
             "com.apple.bluetoothd",
@@ -377,7 +377,8 @@ final class GuestFiles {
                     java.util.Map<String, Object> job = new java.util.LinkedHashMap<>((java.util.Map<String, Object>) rawJob);
                     job.remove("RunAtLoad");
                     job.remove("KeepAlive");
-                    job.remove("LaunchEvents");
+                    // Preserve LaunchEvents on CarPlay/iAP2 daemons (e.g. caraccessoryd's
+                    // com.apple.carkit.carplay-attached and carkitd's bluetooth.connections).
                     lds.put(key, job);
                 }
             }
