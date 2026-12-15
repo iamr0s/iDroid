@@ -157,7 +157,8 @@ final class InstallJobs {
     static final String HELPER = "assets/share/Payload/Install.app/";
 
     static boolean bundledHelper(java.util.zip.ZipFile apk) {
-        for (String file : new String[]{"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share"}) {
+        for (String file : new String[]{"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share",
+                "PlugIns/Folder.appex/Info.plist", "PlugIns/Folder.appex/Folder"}) {
             java.util.zip.ZipEntry entry = apk.getEntry(HELPER + file);
             if (entry == null || entry.isDirectory() || entry.getSize() <= 0) return false;
         }

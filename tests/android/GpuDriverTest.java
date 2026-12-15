@@ -73,7 +73,12 @@ public class GpuDriverTest {
                 throw new AssertionError("on again, full");
             expected.addAll(Arrays.asList("--gpu-only", "cameracaptured"));
             if (!Gpu.serviceOptions(home, true, true).equals(expected)) throw new AssertionError("ISP preview");
+            if (!Gpu.preferTurnip(null, "current", Device.PHONE, true)) throw new AssertionError("unstamped null home");
+            if (!Gpu.preferTurnip(home, "current", Device.PHONE, true)) throw new AssertionError("unstamped soc");
+            Files.write(driver.toPath(), Arrays.asList("system", "old"));
+            if (!Gpu.preferTurnip(home, "current", Device.PHONE, true)) throw new AssertionError("upgrade from old system stamp");
             Files.write(driver.toPath(), Arrays.asList("system", "current"));
+            if (Gpu.preferTurnip(home, "current", Device.PHONE, true)) throw new AssertionError("explicit system overrides soc");
             if (Gpu.preferTurnip(home, "current", Device.MAC)) throw new AssertionError("no log");
             Files.write(log.toPath(), Arrays.asList("reims-vgpu: device lost (rt-device-lost)"));
             if (!Gpu.preferTurnip(home, "current", Device.MAC)) throw new AssertionError("lost GPU");

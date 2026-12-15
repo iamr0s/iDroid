@@ -761,10 +761,21 @@ void proc_check(int i) {
 }
 
 pthread_t g_proc_thread;
+// Process-private and sticky: a fork inherits the parent's value but gets a different
+// guest pid. Exec keeps the pid and may still have children to look after.
+std::atomic<int32_t> g_proc_watch_pid{0};
 
 void* proc_main(void*) {
   std::atomic<uint32_t>* w = proc::events_word();
   if (!w) return nullptr;
+  // Until the first child or EVFILT_PROC there is nothing to scan on another
+  // process's exec, fork or exit. Pid 1 also checks memory pressure.
+  const int32_t pid = proc::self_pid();
+  if (pid > 1) {
+    int32_t seen;
+    while ((seen = g_proc_watch_pid.load(std::memory_order_acquire)) != pid)
+      futex_call(&g_proc_watch_pid, FUTEX_WAIT_PRIVATE, seen);
+  }
   while (true) {
     uint32_t seq = w->load();
     // Children that were killed: looked for whenever something happens to a process and,
@@ -993,6 +1004,7 @@ int apply(int kq, const Kev& c) {
         k.p_execs = execs;
         k.p_forks = forks;
         k.p_status = status;
+        watch_processes();
         if (exited) {
           k.p_pending = NOTE_EXIT;
           activate(i);
@@ -1925,6 +1937,12 @@ void reset_after_fork() {
 }
 
 void wake_timers() { kick_timers(); }
+
+void watch_processes() {
+  const int32_t pid = proc::self_pid();
+  if (pid > 1 && g_proc_watch_pid.exchange(pid, std::memory_order_release) != pid)
+    futex_call(&g_proc_watch_pid, FUTEX_WAKE_PRIVATE, INT_MAX);
+}
 
 bool watch_network(int fd) {
   KevHold h;

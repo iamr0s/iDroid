@@ -48,7 +48,8 @@ const (
 type codePatch struct {
 	padCPU      bool   // CPU overlay target verified on the pad as well as the phone
 	cpuSubcache string // when set, validate here and apply privately on the CPU only
-	phone       bool   // the iPhone's cache alone (phoneCacheUUID): not looked up in an iPad's
+	phone       bool   // only on the known phone cache, plus the known pad if alsoPad
+	alsoPad     bool   // the same target verified in padCacheUUID
 	addr        uint64
 	expect      []uint32
 	words       []uint32
@@ -143,7 +144,7 @@ var codePatches = []codePatch{
 	// the software window server nor the GPU's gives a wide picture: the two-plane surface
 	// ('b3a8') is left transparent, and PosterBoard keeps that as a wallpaper's preview. The
 	// framebuffer has 8 bits a colour in any case.
-	{addr: 0x1A88B49DC, phone: true, sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
+	{addr: 0x1A88B49DC, phone: true, alsoPad: true, sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
 		words: []uint32{0x52800002}},
 	// +[PUIImageOnDiskFormat defaultFormat]: use the framework's png
 	// format. The software compositor cannot display ASTC snapshots.
@@ -653,6 +654,12 @@ func selectCodePatches(dir string) {
 	id := fmt.Sprintf("%x", uuid)
 	if id == phoneCacheUUID {
 		activePatches = codePatches
+	} else if id == padCacheUUID {
+		for _, p := range codePatches {
+			if p.phone && p.alsoPad {
+				activePatches = append(activePatches, p)
+			}
+		}
 	}
 	if p, ok := patchesByCache[id]; ok {
 		activePatches = p
@@ -1140,7 +1147,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-4\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut
+	phoneCachePatchVersion = "phone-5\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad
 )
 
 func refreshCachePatches(root string) error {

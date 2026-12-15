@@ -96,6 +96,7 @@ int32_t self_pid() { return getpid(); }
 void stay_if_ending() {}
 int32_t asid_of_pid(int32_t) { return 100000; }
 bool cred_of_pid(int32_t, Cred*) { return false; }
+bool dyld_info_of_pid(int32_t, uint64_t*, uint64_t*) { return false; }
 Cred& cred() { static Cred c{}; return c; }
 int32_t host_pid_of(int32_t) { return -1; }
 int task_of_pid(int32_t) { return -1; }

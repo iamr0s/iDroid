@@ -65,7 +65,8 @@
     <string name="phantom_item">子プロセス数の制限</string>
     <string name="phantom_off">解除済み</string>
     <string name="phantom_adb_confirmed">ADB で解除済み（自己申告）</string>
-    <string name="phantom_on">有効：iOS が強制終了される可能性があります</string>
+    <string name="phantom_on">制限の解除を確認できません</string>
+    <string name="phantom_adb_verify">ADB を使用済みの場合は次のコマンドで確認してください。max_phantom_processes=2147483647 と表示されたら、警告が残っていても下の「%1$s」をタップできます。それ以外の場合は手順に従って制限を解除してください。</string>
     <string name="phantom_not_needed">この Android バージョンにはこの制限はありません。</string>
     <string name="phantom_how_settings">開発者向けオプションで <b>子プロセス制限を無効にする</b> をオンにしてから戻ってください。</string>
     <string name="phantom_how_devoptions">開発者向けオプションが非表示です。<b>デバイス情報</b> を開き、<b>ビルド番号</b>（端末によっては OS バージョン）を 7 回タップしてから戻ってください。</string>
@@ -142,6 +143,13 @@
     <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">IPA をインストール</string>
     <string name="ipa_pick_detail">%1$s にインストールするローカルの .ipa または .tipa ファイルを選択</string>
+    <string name="folder_title">Android の共有フォルダ</string>
+    <string name="folder_detail">読み取り専用で共有するフォルダを選択し、iOS の iDroid アシスタントで接続してください。ダウンロードしたコピーは iOS に残ります。</string>
+    <string name="folder_selected">%1$s を共有中です。共有を停止してもダウンロード済みのコピーは iOS に残ります。</string>
+    <string name="folder_choose">フォルダを選択</string>
+    <string name="folder_stop">共有を停止</string>
+    <string name="folder_ready">許可しました。iOS の iDroid アシスタントで接続してください。</string>
+    <string name="folder_failed">フォルダの読み取り権限を保持できません</string>
     <string name="share_install">iDroid アシスタント</string>
     <string name="share_detail">共有された IPA・TIPA ファイルのインストールやクリップボード転送に使う iOS アプリを管理</string>
     <string name="share_detail_pad">共有された IPA・TIPA ファイルをインストールする iPad アプリを管理</string>
@@ -272,7 +280,7 @@
     <string name="diag_none">このアプリセッションでのローカル起動記録はありません。</string>
     <string name="diag_ended">終了</string>
     <string name="diag_host">空きメモリ  %1$d / %2$d MiB\nAndroid サーマル状態  %3$s</string>
-    <string name="diag_boot">起動経過時間  %1$s\nプロセス開始  %2$s\nパネル接続  %3$s\n初回フレーム検出  %4$s\nホーム準備完了信号  %5$s\n要求された描画方式  %9$s\n\n最終フレームからの経過  %6$s\n直近のサンプル  %7$s fps（%8$s 前）\n\nパネル表示中のみ計測されます。静止画面では更新が 0 になることがあります。</string>
+    <string name="diag_boot">起動経過時間  %1$s\nプロセス開始  %2$s\nパネル接続  %3$s\n初回フレーム検出  %4$s\nホーム準備完了信号  %5$s\n要求された描画方式  %9$s\n\n最終フレームからの経過  %6$s\n直近のサンプル  %7$s fps（%8$s 前）\nAndroid のリフレッシュ レート  %10$s Hz\n\nパネル表示中のみ計測されます。静止画面では更新が 0 になることがあります。</string>
     <string-array name="diag_heat"><item>正常</item><item>軽度</item><item>中度</item><item>重度</item><item>危険</item><item>緊急</item><item>シャットダウン</item></string-array>
 
     <string name="exit_title">直近のゲスト異常終了</string>

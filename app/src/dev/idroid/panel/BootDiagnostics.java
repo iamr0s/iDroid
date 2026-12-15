@@ -24,7 +24,7 @@ final class BootDiagnostics {
 
     void show(Activity a) {
         pause();
-        AlertDialog dialog = new AlertDialog.Builder(a).setTitle(R.string.diag_title)
+        AlertDialog dialog = Dialogs.builder(a).setTitle(R.string.diag_title)
                 .setMessage("").setPositiveButton(android.R.string.ok, null).show();
         android.view.View view = dialog.getWindow().getDecorView();
         Runnable tick = new Runnable() {
@@ -72,7 +72,8 @@ final class BootDiagnostics {
                     b.fps < 0 ? "—" : Long.toString(b.fps),
                     b.sampled < 0 ? "—" : seconds(now, b.sampled),
                     b.launched < 0 ? "—" : b.serviceGpu ? a.getString(R.string.diag_service_gpu)
-                            : b.gpu ? "GPU" : "CPU");
+                            : b.gpu ? "GPU" : "CPU",
+                    b.displayHz > 0 ? Integer.toString(b.displayHz) : "—");
         }
         return boot + "\n\n" + host;
     }

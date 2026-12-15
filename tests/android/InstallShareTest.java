@@ -34,6 +34,13 @@ public final class InstallShareTest {
         batch.putParcelableArrayListExtra(Intent.EXTRA_STREAM, new ArrayList<>(Arrays.asList(two, null, one)));
         expect(batch, two, one);
 
+        // Duplicate streams would enqueue two jobs, even for a one-shot provider.
+        batch.putParcelableArrayListExtra(Intent.EXTRA_STREAM, new ArrayList<>(Arrays.asList(two, two, one, two)));
+        expect(batch, two, one);
+        Uri other = Uri.parse("content://another/One.ipa");
+        batch.putParcelableArrayListExtra(Intent.EXTRA_STREAM, new ArrayList<>(Arrays.asList(one, other, one)));
+        expect(batch, one, other);
+
         Intent view = new Intent(Intent.ACTION_VIEW);
         view.setClipData(clip);
         expect(view);

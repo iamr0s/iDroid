@@ -41,8 +41,8 @@ import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * The phone's front: the panel showing what iOS presents, as large as this screen takes it
- * (the whole screen where the two have the same shape). Touches go to the digitizer; one
+ * The phone's front: the panel showing what iOS presents, fitted to this screen or centered
+ * at its native size in pixel-perfect mode. Touches go to the digitizer; one
  * beside the panel, where the shapes differ, enters it at its edge, and a finger coming in
  * over the rim of this screen is at the panel's edge (how iOS tells edge swipes such as
  * the one that goes Home). If iOS turns the panel off, a touch is the side button.
@@ -93,6 +93,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final float WATCH_FILL = 0.70f;
     static final float WATCH_CORNER = 0.2f;
     private volatile float pixelScale;  // this screen's pixels for one of the panel's
+    private final SharedPreferences phoneDisplayPrefs;
+    private volatile boolean pixelPerfect;
+    private boolean nativeSizeLayout;  // guarded by lock, with screen
+    private final SharedPreferences.OnSharedPreferenceChangeListener phoneDisplayChanged = (prefs, key) -> {
+        if (key == null || PhoneDisplay.PIXEL_PERFECT.equals(key)) refreshPixelPerfect(prefs);
+    };
     /**
      * An iPad's panel is larger than a phone's screen shows well: two fingers make it larger
      * and move it (the view, not iPadOS: its panel keeps its size, and a touch still lands
@@ -172,9 +178,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     void sampleFrames() {
+        // The diagnostics window may be on a different display or running at a
+        // different rate. Record the panel's rate alongside the frame sample.
+        Display display = getDisplay();
+        int hz = display == null ? 0 : Math.round(display.getRefreshRate());
         synchronized (lock) {
             if (stats != null && stats == Kernel.stats && !stats.ended())
-                stats.sample(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames() + linkFrames - linkBaseline);
+                stats.sample(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames() + linkFrames - linkBaseline,
+                        externalHolder == null ? hz : 0);
         }
     }
 
@@ -270,6 +281,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         Device device = Device.current(context);
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
+        phoneDisplayPrefs = device == Device.PHONE
+                ? context.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE) : null;
         macTouchPrefs = mac ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
         if (mac) {
             setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
@@ -292,6 +305,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        if (phoneDisplayPrefs != null) {
+            phoneDisplayPrefs.registerOnSharedPreferenceChangeListener(phoneDisplayChanged);
+            refreshPixelPerfect(phoneDisplayPrefs);
+        }
         if (macTouchPrefs != null) {
             macTouchPrefs.registerOnSharedPreferenceChangeListener(macTouchChanged);
             refreshMacTouchMode();
@@ -303,6 +320,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     protected void onDetachedFromWindow() {
+        if (phoneDisplayPrefs != null) {
+            phoneDisplayPrefs.unregisterOnSharedPreferenceChangeListener(phoneDisplayChanged);
+        }
         if (macTouchPrefs != null) macTouchPrefs.unregisterOnSharedPreferenceChangeListener(macTouchChanged);
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
         super.onDetachedFromWindow();
@@ -605,7 +625,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         keepMoving();
     }
 
-    /** The panel's rectangle: as large as fits, in the middle. */
+    private void refreshPixelPerfect(SharedPreferences prefs) {
+        boolean enabled = prefs.getBoolean(PhoneDisplay.PIXEL_PERFECT, false);
+        if (enabled == pixelPerfect) return;
+        cancelTouches();
+        pixelPerfect = enabled;
+        syncRotation();
+    }
+
+    /** The panel's rectangle, centered in the view. */
     private void layoutScreen(int width, int height) {
         int q = updateQuarterTurns(width, height);
         float aspect = defaultAspect;
@@ -634,7 +662,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 hostSize = 0;
             }
         }
-        float displayAspect = ((q & 1) != 0 && aspect > 0f) ? (1f / aspect) : aspect;
+        boolean rotated = (q & 1) != 0;
+        int frameWidth = rotated ? panelHeight : panelWidth;
+        int frameHeight = rotated ? panelWidth : panelHeight;
+        float displayAspect = rotated && aspect > 0f ? 1f / aspect : aspect;
         float w = Math.min(width, height * displayAspect), h;
         if (watch) {
             w *= WATCH_FILL;
@@ -643,9 +674,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (w >= 2 * panelWidth) w = (float) Math.floor(w / panelWidth) * panelWidth;
         }
         h = w / displayAspect;
-        // A guest height rounded to an even point can leave a hairline at either
-        // edge. Use one rectangle for the layer, software frames and touch mapping.
-        if (!watch && !mac && zoomButton == null && Math.abs(width / displayAspect - height) <= width / 320f) {
+        boolean nativeSize = pixelPerfect && frameWidth > 0 && frameHeight > 0
+                && frameWidth <= width && frameHeight <= height;
+        if (nativeSize) {
+            w = frameWidth;
+            h = frameHeight;
+        } else if (!watch && !mac && zoomButton == null && Math.abs(width / displayAspect - height) <= width / 320f) {
+            // A guest height rounded to an even point can leave a hairline at either edge.
             w = width;
             h = height;
         }
@@ -676,6 +711,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 b = Math.min(height, b);
             }
             screen.set(l, t, r, b);
+            nativeSizeLayout = nativeSize;
             outline.rewind();
             if (watch) outline.addRoundRect(screen, (r - l) * WATCH_CORNER, (r - l) * WATCH_CORNER, android.graphics.Path.Direction.CW);
         }
@@ -1089,11 +1125,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         layoutScreen(w, h);
     }
 
-    /** Clears any stale CPU fallback bitmap once the GPU layer has completed on screen. */
+    /** Clears the CPU fallback bitmap and its staging buffer once the GPU layer has completed on screen. */
     void onLayerShown() {
         if (!DisplayLink.onScreen(this)) return;
         boolean hadFrame;
         synchronized (lock) {
+            if (link != null) link.releaseFrameBuffer();
             hadFrame = frame != null;
             frame = null;
         }
@@ -1200,7 +1237,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // ---- the link (its reader thread) ----
 
     @Override
-    public void onFrame(int width, int height, ByteBuffer pixels) {
+    public boolean onFrame(int width, int height, ByteBuffer pixels) {
         if (DisplayLink.onScreen(this)) {
             boolean hadFrame;
             synchronized (lock) {
@@ -1209,7 +1246,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 ++linkFrames;
             }
             if (hadFrame) draw();
-            return;
+            return false;
         }
         boolean resized = false;
         synchronized (lock) {
@@ -1229,6 +1266,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (lw > 0 && lh > 0) layoutScreen(lw, lh);
         }
         draw();
+        return true;
     }
 
     private void syncCursorLayer() {
@@ -1530,6 +1568,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         float dpi = m.ydpi >= 100 && m.ydpi <= 1000 ? m.ydpi : m.densityDpi;  // some report no ydpi
         float band = RIM_MM / 25.4f * dpi;
         synchronized (lock) {
+            if (nativeSizeLayout) {
+                return PhoneDisplay.snapToHostRim(py, getHeight(), screen.top, screen.bottom, band);
+            }
             // An iPad's panel ends in the middle of this screen, with nothing of the glass's
             // edge about it: a finger comes down there where it is, on the Dock, and only an
             // edge of the panel that is this screen's own (the panel made larger) is a rim.

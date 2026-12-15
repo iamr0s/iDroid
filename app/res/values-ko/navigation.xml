@@ -22,4 +22,5 @@
     <string name="nav_confirm_restart">현재 iOS 게스트를 다시 시작할까요?</string>
     <string name="nav_back">뒤로</string>
     <string name="nav_switcher">앱 전환기</string>
+    <string name="nav_output">Android 미디어 출력</string>
 </resources>

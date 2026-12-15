@@ -260,6 +260,40 @@ static NSURL* container(NSString* cls, NSString* bundleID, NSError** err) {
   return [[NSClassFromString(cls) containerWithIdentifier:bundleID createIfNecessary:YES existed:&existed error:err] url];
 }
 
+// Register a bundle's app-group entitlement with containermanagerd so LaunchServices
+// rebuilds populate LSBundleRecord.groupContainerURLs (required by FileProvider).
+static BOOL registerAppGroup(NSString* ident, uint64_t dataClass, NSString* parentID, NSString* groupID) {
+  static uint64_t (*setCS)(const char*, void*, void*);
+  static void* (*cfToXpc)(CFTypeRef);
+  static void (*xpcRel)(void*);
+  if (!setCS) {
+    setCS = dlsym(RTLD_DEFAULT, "container_set_code_signing_info_for_identifier");
+    cfToXpc = dlsym(RTLD_DEFAULT, "_CFXPCCreateXPCObjectFromCFObject");
+    xpcRel = dlsym(RTLD_DEFAULT, "xpc_release");
+  }
+  if (!setCS || !cfToXpc || !xpcRel) return NO;
+  NSDictionary* csInfo = @{
+    @"com.apple.MobileContainerManager.Entitlements": @{
+      @"com.apple.security.application-groups": @[groupID],
+    },
+  };
+  NSMutableDictionary* opts = [NSMutableDictionary dictionaryWithObject:@(dataClass)
+                                                                 forKey:@"com.apple.MobileContainerManager.DataContainerClass"];
+  if (parentID) opts[@"com.apple.MobileContainerManager.ParentBundleID"] = parentID;
+  void* xInfo = cfToXpc((__bridge CFTypeRef)csInfo);
+  void* xOpts = cfToXpc((__bridge CFTypeRef)opts);
+  if (!xInfo || !xOpts) {
+    if (xInfo) xpcRel(xInfo);
+    if (xOpts) xpcRel(xOpts);
+    return NO;
+  }
+  uint64_t status = setCS(ident.UTF8String, xInfo, xOpts);
+  xpcRel(xInfo);
+  xpcRel(xOpts);
+  if (status != 1) NSLog(@"container_set_code_signing_info_for_identifier(%@) failed: %llu", ident, status);
+  return status == 1;
+}
+
 // Android stores a job record before publishing the payload. Preserve alerts for
 // older hosts and for files put into the inbox directly.
 static BOOL trackedInstall(NSString* entry) {
@@ -506,6 +540,19 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   NSURL* bundle = container(@"MCMAppContainer", bundleID, &err);
   if (!bundle || !container(@"MCMAppDataContainer", bundleID, &err))
     return [NSString stringWithFormat:@"No container for it: %@", err.localizedDescription];
+  // Our install path skips MobileInstallation's provisioning of the document group.
+  if ([bundleID isEqual:@"dev.idroid.install"]) {
+    NSString* groupID = @"group.dev.idroid.install.folder";
+    NSString* extID = @"dev.idroid.install.folder";
+    NSURL* groupURL = container(@"MCMSharedDataContainer", groupID, &err);
+    if (!groupURL)
+      NSLog(@"Cannot create the Android folder group: %@", err.localizedDescription);
+    else if (!container(@"MCMPluginKitPluginDataContainer", extID, &err))
+      NSLog(@"Cannot create the Android folder container: %@", err.localizedDescription);
+    else if (!registerAppGroup(bundleID, 2 /* app data */, nil, groupID) ||
+             !registerAppGroup(extID, 4 /* plugin data */, bundleID, groupID))
+      NSLog(@"Cannot register the Android folder group with ContainerManager.");
+  }
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
   NSString* failure = replaceInstall(entry, bundle.path, bundleID, apps[0], [ws applicationIsInstalled:bundleID],
                                      info, rebuildRegistration, report);

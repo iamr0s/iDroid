@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Measure a panel layer from successive dumpsys SurfaceFlinger --latency outputs."""
 
+import argparse
 import math
 import statistics
 import sys
 from collections import Counter
+
+MAX_INT64 = (1 << 63) - 1
 
 
 def frames(lines):
@@ -20,19 +23,26 @@ def presentations(lines):
     period = None
     windows = []
     first = {}
-    for line in lines:
+    for number, line in enumerate(lines, 1):
         if not line.strip():
             continue
-        fields = list(map(int, line.split()))
+        try:
+            fields = list(map(int, line.split()))
+        except ValueError:
+            raise ValueError(f"line {number}: expected integer timings in nanoseconds") from None
         if len(fields) == 1:
-            if fields[0] <= 0 or (period and fields[0] != period):
-                raise ValueError("invalid or changing display period")
+            if not 0 < fields[0] <= MAX_INT64:
+                raise ValueError(f"line {number}: display period must be a positive signed 64-bit integer")
+            if period is not None and fields[0] != period:
+                raise ValueError(f"line {number}: display period changed from {period} to {fields[0]}")
             period = fields[0]
             windows.append(set())
             continue
-        if period is None or len(fields) != 3:
-            raise ValueError("expected a period and triples of request, present and ready times")
-        if not all(0 < t < (1 << 63) - 1 for t in fields):
+        if period is None:
+            raise ValueError(f"line {number}: expected a display period before the timestamps")
+        if len(fields) != 3:
+            raise ValueError(f"line {number}: expected three timestamps (request, present and ready)")
+        if not all(0 < t < MAX_INT64 for t in fields):
             continue  # empty slot or unsignalled fence
         _, shown, ready = fields
         windows[-1].add(shown)
@@ -65,9 +75,19 @@ def report(period, times):
           ", ".join(f"{k}x:{v}" for k, v in sorted(bins.items())))
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("capture", metavar="FILE", help="file containing the latency output")
+    args = parser.parse_args(argv)
     try:
-        with open(sys.argv[1]) as f:
-            report(*frames(f))
+        with open(args.capture) as f:
+            period, times = frames(f)
+    except OSError as error:
+        sys.exit(f"glass: {args.capture!r}: {error.strerror or error}")
     except ValueError as error:
-        sys.exit(f"glass: {error}")
+        sys.exit(f"glass: {args.capture!r}: {error}")
+    report(period, times)
+
+
+if __name__ == "__main__":
+    main()

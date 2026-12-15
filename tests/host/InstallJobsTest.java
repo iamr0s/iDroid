@@ -64,7 +64,8 @@ public final class InstallJobsTest {
     }
 
     static void helper(File home) throws IOException {
-        String[] parts = {"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share"};
+        String[] parts = {"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share",
+                "PlugIns/Folder.appex/Info.plist", "PlugIns/Folder.appex/Folder"};
         for (int omit = -1; omit < parts.length; omit++) {
             File apk = new File(home, "helper.zip");
             try (java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(Files.newOutputStream(apk.toPath()))) {

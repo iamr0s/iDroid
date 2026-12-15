@@ -152,6 +152,9 @@ bool sandboxed(int32_t pid);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
+// Per-task dyld_all_image_infos for SET_DYLD_IMAGES and TASK_DYLD_INFO.
+bool update_dyld_info(uint64_t addr, uint64_t size);
+bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
 // A targeted sandbox container extension takes effect only when the recipient consumes it.
 void issue_container(int32_t pid, const char* path);
 void consume_container(const char* path);

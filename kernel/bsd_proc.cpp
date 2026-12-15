@@ -150,8 +150,6 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         uint64_t vsz = 1ull << 32, rsz = 64ull << 20;
         memcpy(b, &vsz, 8);
         memcpy(b + 8, &rsz, 8);
-        int32_t prio = 31;  // pti_priority (BASEPRI_DEFAULT) for CoreMedia FigThreadSetPriority
-        memcpy(b + 92, &prio, 4);
         task_counters(pid, b);
       };
       switch (flavor) {
@@ -233,11 +231,11 @@ Sys proc_info(Ctx&, const uint64_t* a) {
     case 8:   // DIRTYCONTROL
     case 0xe: // UDATA_INFO
       return Sys::ok();
-    case 0xf: {  // SET_DYLD_IMAGES (proc_set_dyld_all_image_info)
-      if ((pid != self && pid != 0) || !buf) return Sys::fail(d::EINVAL_);
-      proc::set_dyld_info(buf, cap);
+    case 0xf:  // PROC_INFO_CALL_SET_DYLD_IMAGES (XNU bsd/kern/proc_info.c)
+      // Record the caller's address as an opaque value, including NULL. No copyin.
+      if (pid != self || !proc::update_dyld_info(buf, static_cast<uint32_t>(cap)))
+        return Sys::fail(d::EINVAL_);
       return Sys::ok();
-    }
     default:
       ILOG(kMissing, "proc_info call %d flavor %d", call, flavor);
       return Sys::fail(d::ENOTSUP_);

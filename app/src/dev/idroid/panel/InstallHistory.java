@@ -66,20 +66,33 @@ final class InstallHistory {
     private void open() {
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout card = column();
-        card.setPadding(dp(20), dp(17), dp(20), dp(6));
-        label(card, activity.getString(R.string.ipa_history), 19, ui.textPrimary).setGravity(Gravity.CENTER);
+        card.setPadding(dp(24), dp(22), dp(24), dp(8));
+        TextView title = label(card, activity.getString(R.string.ipa_history), 22, ui.textPrimary);
+        title.setGravity(Gravity.START);
+        title.setTypeface(android.graphics.Typeface.create("sans-serif-medium",
+                android.graphics.Typeface.NORMAL));
         card.addView(progress, -1, dp(12));
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(rows, -1, -2);
         card.addView(scroll, new LinearLayout.LayoutParams(-1, -2, 1));
         label(card, activity.getString(R.string.ipa_note), 12, ui.textSecondary);
-        TextView close = label(card, activity.getString(android.R.string.ok), 16, ui.accent);
-        close.setMinHeight(dp(48));
+        // M3-style right-aligned text action instead of a full-width centered label.
+        LinearLayout actions = new LinearLayout(activity);
+        actions.setGravity(Gravity.END);
+        actions.setPadding(0, dp(4), 0, dp(4));
+        TextView close = label(actions, activity.getString(android.R.string.ok), 14, ui.accent);
+        close.setLayoutParams(new LinearLayout.LayoutParams(-2, -2));
+        close.setMinHeight(dp(40));
         close.setGravity(Gravity.CENTER);
+        close.setPadding(dp(14), 0, dp(14), 0);
+        android.util.TypedValue outValue = new android.util.TypedValue();
+        activity.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, outValue, true);
+        if (outValue.resourceId != 0) close.setBackgroundResource(outValue.resourceId);
         close.setOnClickListener(v -> dialog.dismiss());
+        card.addView(actions, -1, -2);
         dialog.setContentView(card);
         Window w = dialog.getWindow();
-        w.setBackgroundDrawable(ui.sheet(dp(24)));
+        w.setBackgroundDrawable(ui.sheet(dp(28)));
         if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(20));
         ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1);
         dialog.setOnDismissListener(d -> timer.shutdownNow());

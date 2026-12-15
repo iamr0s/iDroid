@@ -159,13 +159,15 @@ final class UpdateCheck {
         TextView notes = new TextView(a);
         notes.setText(r.notes.isEmpty() ? a.getString(R.string.update_no_notes) : r.notes);
         notes.setTextSize(14);
+        notes.setTextColor(a.getColor(R.color.dialog_message));
+        notes.setLineSpacing(0f, 1.4f);
         notes.setTextIsSelectable(true);
-        int pad = (int) (20 * a.getResources().getDisplayMetrics().density);
-        notes.setPadding(pad, pad / 2, pad, 0);
+        int pad = (int) (24 * a.getResources().getDisplayMetrics().density);
+        notes.setPadding(pad, pad / 3, pad, 0);
         ScrollView scroll = new ScrollView(a);
         scroll.addView(notes);
 
-        AlertDialog.Builder b = new AlertDialog.Builder(a, R.style.Idroid_Dialog)
+        AlertDialog.Builder b = Dialogs.builder(a)
                 .setTitle(a.getString(r.beta ? R.string.update_title_beta : R.string.update_title, r.version, currentVersion(a)))
                 .setView(scroll);
         if (atLaunch) {

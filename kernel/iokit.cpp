@@ -1989,16 +1989,11 @@ uint64_t g_cursor_hash = 0;
 uint32_t g_cursor_hash_w = 0;
 uint32_t g_cursor_hash_h = 0;
 
-void update_cursor_layer(const std::string& inband, const uint32_t ids[5]) {
+void update_cursor_layer(const std::string& inband, uint32_t sid) {
   const uint32_t panel_w = static_cast<uint32_t>(kPanelWidth);
   const uint32_t panel_h = static_cast<uint32_t>(kPanelHeight);
-  if (inband.size() < 0x150) return;
-  uint32_t active_mask = 0;
-  memcpy(&active_mask, inband.data() + 0x14c, sizeof active_mask);
-  const uint32_t sid = ids[2];
   int32_t dst[4] = {};
   memcpy(dst, inband.data() + 0x11c, sizeof dst);
-  if (!(active_mask & 2u)) return;
   if (!sid || dst[2] <= 0 || dst[3] <= 0) {
     hostlink::cursor_pos(0, 0, 0, 0, panel_w, panel_h, false);
     return;
@@ -5217,9 +5212,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           oscal[1] = kPanelHeight;
         } else if (selector == 28 && scalar_out >= 1) {  // GetDotPitch
           oscal[0] = kPanelPpi;
-        } else if (selector == 29 && inband_out >= 8) {  // GetDisplayArea: mm, two floats
-          float mm[2] = {kPanelWidth * 25.4f / kPanelPpi, kPanelHeight * 25.4f / kPanelPpi};
-          memcpy(obytes.data(), mm, 8);
+        } else if (selector == 29 && inband_out >= 8) {  // GetDisplayArea: inches, {height, width}
+          const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
+          float area_in[2] = {static_cast<float>(kPanelHeight) / ppi,
+                              static_cast<float>(kPanelWidth) / ppi};
+          memcpy(obytes.data(), area_in, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
           const bool on = scalars[0] != 0;
           g_panel_on->store(on, std::memory_order_release);
@@ -5255,11 +5252,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           // 0x2bc, 4 bytes each), the swap is shown once those it waits on are there.
           uint32_t ids[5];
           memcpy(ids, inband.data() + 0x98, sizeof ids);
+          const bool mac = identity::mac();
+          constexpr uint32_t kCursorLayer = 1u << 1;
+          uint32_t active_mask = 0;
+          if (mac && inband.size() >= 0x150) {
+            memcpy(&active_mask, inband.data() + 0x14c, sizeof active_mask);
+          }
+          // A cursor-only update can still name the previous desktop surface. Leave it
+          // on screen instead of submitting another present for it. Keep the existing
+          // surface selection for other masks, including requests without a mask.
+          const bool cursor_only = active_mask == kCursorLayer;
           Swap swap;
           swap.id = ids[0];
-          for (int l = 1; l <= 4 && !swap.surface; ++l) {
+          for (int l = 1; !cursor_only && l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
-            if (identity::mac() && l == 2) continue;
+            if (mac && l == 2) continue;
             if (l > 1) {
               // Skip small overlay/cursor layers so they do not replace the primary scanout surface.
               iosurface::Props lay;
@@ -5288,8 +5295,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (uint64_t name = swap_event_name(ports[1])) swap.signals.push_back({name, values[1]});
             }
           }
-          if (identity::mac()) update_cursor_layer(inband, ids);
-          if (!(identity::mac() && !swap.surface && swap.waits.empty() && swap.signals.empty())) {
+          if (active_mask & kCursorLayer) update_cursor_layer(inband, ids[2]);
+          if (!mac || swap.surface || !swap.waits.empty() || !swap.signals.empty()) {
             swap_end(std::move(swap));
           }
         }

@@ -611,11 +611,12 @@ func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
 	}
 }
 
-func TestChronoIconPatchesOnlyOnPhone(t *testing.T) {
+func TestPhoneAndPadDisplayPatches(t *testing.T) {
 	old := activePatches
 	defer func() { activePatches = old }()
 	dir := t.TempDir()
-	for _, uuid := range []string{phoneCacheUUID, padCacheUUID} {
+	const unknown = "00000000000000000000000000000000"
+	for _, uuid := range []string{phoneCacheUUID, padCacheUUID, unknown} {
 		header := make([]byte, 0x68)
 		id, err := hex.DecodeString(uuid)
 		if err != nil {
@@ -626,6 +627,9 @@ func TestChronoIconPatchesOnlyOnPhone(t *testing.T) {
 			t.Fatal(err)
 		}
 		selectCodePatches(dir)
+		if found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1A88B49DC }); found != (uuid != unknown) {
+			t.Errorf("cache %s selected snapshot gamut patch: %t", uuid, found)
+		}
 		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738} {
 			found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == addr })
 			if found != (uuid == phoneCacheUUID) {

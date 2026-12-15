@@ -181,7 +181,7 @@ final class Ui {
             info.setColorFilter(accent);
             info.setContentDescription(a.getString(R.string.settings_help_button, label));
             info.setTooltipText(info.getContentDescription());
-            info.setOnClickListener(v -> new AlertDialog.Builder(a, R.style.Idroid_Dialog)
+            info.setOnClickListener(v -> Dialogs.builder(a)
                     .setTitle(label).setMessage(help).setPositiveButton(android.R.string.ok, null).show());
             actions.addView(info, new LinearLayout.LayoutParams(dp(48), LinearLayout.LayoutParams.MATCH_PARENT));
             group.addView(actions);
@@ -414,7 +414,7 @@ final class Ui {
      * instead of the system's light dialog.
      */
     AlertDialog choose(CharSequence title, String[] labels, int checked, ChoiceChoice picked) {
-        AlertDialog.Builder b = new AlertDialog.Builder(a, R.style.Idroid_Dialog);
+        AlertDialog.Builder b = Dialogs.builder(a);
         if (title != null) b.setTitle(title);
         b.setSingleChoiceItems(labels, checked, (dialog, which) -> {
             dialog.dismiss();

@@ -14,6 +14,9 @@ trap::Sys kqueue_create();
 bool is_kqueue(int fd);
 // Register the process's NECP notification source on the existing epoll thread.
 bool watch_network(int fd);
+// After publishing a child or registering an EVFILT_PROC, enable the local
+// process watcher. Safe before kqueue creation and while holding a table lock.
+void watch_processes();
 // Wake timer_main if running (without starting helper threads).
 void wake_timers();
 // A new stream socket: its read and write filters stay quiet until socket_ready (a connect,

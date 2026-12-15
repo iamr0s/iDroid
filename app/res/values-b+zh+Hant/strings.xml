@@ -61,7 +61,8 @@
     <string name="phantom_item">子程序限制</string>
     <string name="phantom_off">已解除</string>
     <string name="phantom_adb_confirmed">已用 ADB 解除（按你的確認）</string>
-    <string name="phantom_on">開啟中：iOS 會被結束</string>
+    <string name="phantom_on">尚未確認限制</string>
+    <string name="phantom_adb_verify">已經用過 ADB 了嗎？請用下方指令檢查限制。如果顯示 max_phantom_processes=2147483647，即使警告仍在，也請點選下方的「%1$s」。否則，請依照步驟解除限制。</string>
     <string name="phantom_not_needed">這個 Android 版本沒有這項限制。</string>
     <string name="phantom_how_settings">在開發者選項中開啟<b>停用子程序限制</b>（Disable child process restrictions），然後回到這裡。</string>
     <string name="phantom_how_devoptions">開發者選項還沒有開啟。進入<b>關於手機</b>，連續點按<b>版本號</b>（有些手機是系統版本號）七次，然後回到這裡。</string>
@@ -259,7 +260,7 @@
     <string name="diag_none">本次應用執行期間沒有本地啟動記錄。</string>
     <string name="diag_ended">已結束</string>
     <string name="diag_host">可用記憶體  %1$d / %2$d MiB\n安卓溫控狀態  %3$s</string>
-    <string name="diag_boot">啟動至今  %1$s\n程序啟動  %2$s\n面板連線  %3$s\n首次觀測到畫面  %4$s\n桌面就緒訊號  %5$s\n請求渲染模式  %9$s\n\n距上次畫面更新  %6$s\n最近取樣  %7$s fps（%8$s 前）\n\n僅面板可見時取樣。靜止畫面可能沒有更新。</string>
+    <string name="diag_boot">啟動至今  %1$s\n程序啟動  %2$s\n面板連線  %3$s\n首次觀測到畫面  %4$s\n桌面就緒訊號  %5$s\n請求渲染模式  %9$s\n\n距上次畫面更新  %6$s\n最近取樣  %7$s fps（%8$s 前）\nAndroid 螢幕更新率  %10$s Hz\n\n僅面板可見時取樣。靜止畫面可能沒有更新。</string>
     <string-array name="diag_heat"><item>正常</item><item>輕度</item><item>中度</item><item>嚴重</item><item>臨界</item><item>緊急</item><item>關機</item></string-array>
 
     <string name="exit_title">最近一次客體異常</string>

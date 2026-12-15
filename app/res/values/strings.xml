@@ -64,7 +64,8 @@
     <string name="phantom_item">Child process limit</string>
     <string name="phantom_off">Lifted</string>
     <string name="phantom_adb_confirmed">Lifted with ADB (as you said)</string>
-    <string name="phantom_on">On: iOS would be stopped</string>
+    <string name="phantom_on">Limit unverified</string>
+    <string name="phantom_adb_verify">Already used ADB? Check the limit below. If it shows max_phantom_processes=2147483647, tap “%1$s” below even if the warning remains. Otherwise follow the steps to lift the limit.</string>
     <string name="phantom_not_needed">This Android version has no such limit.</string>
     <string name="phantom_how_settings">Turn on <b>Disable child process restrictions</b> in Developer options, then come back.</string>
     <string name="phantom_how_devoptions">Developer options are hidden. Open <b>About phone</b> and tap <b>Build number</b> (on some phones: the OS version) seven times, then come back.</string>
@@ -142,6 +143,13 @@
     <string name="ipa_pick">Install IPA</string>
     <string name="ipa_pick_detail">Choose a local .ipa or .tipa file to install in %1$s</string>
     <string name="share_install">iDroid Assistant</string>
+    <string name="folder_title">Shared Android folder</string>
+    <string name="folder_detail">Choose a folder for read-only access by iOS apps, then connect in iDroid Assistant. Downloaded copies stay in iOS.</string>
+    <string name="folder_selected">Sharing %1$s. Downloaded copies stay in iOS when sharing stops.</string>
+    <string name="folder_choose">Choose folder</string>
+    <string name="folder_stop">Stop sharing</string>
+    <string name="folder_ready">Folder approved. Connect in iDroid Assistant in iOS.</string>
+    <string name="folder_failed">Cannot retain read access to this folder</string>
     <string name="share_detail">Manage the iOS app for shared IPA and TIPA files and clipboard transfers</string>
     <string name="share_detail_pad">Manage the iPad app for installing shared IPA and TIPA files</string>
     <string name="helper_install_pad">Install iDroid Assistant to open shared IPA and TIPA files on iPad?</string>
@@ -228,6 +236,10 @@
     <string name="settings_refresh_60_detail">60 Hz: steadier motion and less battery use</string>
     <string name="settings_refresh_30">30 Hz (low-end devices)</string>
     <string name="settings_refresh_30_detail">30 Hz: the least work for a slow processor</string>
+    <string name="settings_gpu_driver">GPU Driver</string>
+    <string name="settings_gpu_driver_auto">Auto</string>
+    <string name="settings_gpu_driver_turnip">Turnip</string>
+    <string name="settings_gpu_driver_system">System</string>
     <string name="settings_turnip_mode">Turnip GPU Mode</string>
     <string name="settings_turnip_detail">%1$s</string>
     <string name="settings_turnip_safe">Safe (No UBWC)</string>
@@ -272,7 +284,7 @@
     <string name="diag_none">No local boot recorded in this app session.</string>
     <string name="diag_ended">Ended</string>
     <string name="diag_host">Available RAM  %1$d / %2$d MiB\nAndroid thermal status  %3$s</string>
-    <string name="diag_boot">Boot elapsed  %1$s\nProcess started  %2$s\nPanel connected  %3$s\nFirst frame observed  %4$s\nHome ready signal  %5$s\nRendering requested  %9$s\n\nTime since last frame  %6$s\nLast sample  %7$s fps (%8$s ago)\n\nSampled while the panel is visible. Static content can have zero updates.</string>
+    <string name="diag_boot">Boot elapsed  %1$s\nProcess started  %2$s\nPanel connected  %3$s\nFirst frame observed  %4$s\nHome ready signal  %5$s\nRendering requested  %9$s\n\nTime since last frame  %6$s\nLast sample  %7$s fps (%8$s ago)\nAndroid display  %10$s Hz\n\nSampled while the panel is visible. Static content can have zero updates.</string>
     <string-array name="diag_heat"><item>None</item><item>Light</item><item>Moderate</item><item>Severe</item><item>Critical</item><item>Emergency</item><item>Shutdown</item></string-array>
 
     <string name="exit_title">Last guest failure</string>

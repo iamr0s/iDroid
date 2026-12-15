@@ -23,7 +23,8 @@ struct Fake {
   std::vector<int32_t> threads;
   std::vector<int32_t> workers;  // the library's background threads among them
   std::vector<int32_t> window;   // the library's window thread among them
-  std::vector<int32_t> frame;    // the other frame-critical pipeline threads among them
+  std::vector<int32_t> frame;    // the core translation/display threads among them
+  std::vector<int32_t> vgpu;     // the frame-critical vGPU control/queue/lane/surface threads
   int32_t self = 0;
   int64_t now = 0;
   int cap = 0;                                        // 0: no advertised limit
@@ -52,6 +53,8 @@ FrameHint::ThreadKind seam_thread_kind(int32_t tid) {
     if (window == tid) return FrameHint::ThreadKind::kWindow;
   for (int32_t frame : g->frame)
     if (frame == tid) return FrameHint::ThreadKind::kFrame;
+  for (int32_t vgpu : g->vgpu)
+    if (vgpu == tid) return FrameHint::ThreadKind::kVgpu;
   for (int32_t worker : g->workers)
     if (worker == tid) return FrameHint::ThreadKind::kLibrary;
   return FrameHint::ThreadKind::kHost;
@@ -275,13 +278,32 @@ void test_frame_threads_prioritized() {
   fake.workers = {901, 902, 903, 904};  // the library's background (compile) threads
   fake.window = {915};                  // reims-vgpu.wind, last in TID order
   fake.frame = {911, 912, 913, 914};    // m2v-submit, m2v-complete, gpu-service, display-link
-  fake.threads = {950, 901, 911, 101, 902, 912, 102, 903, 913, 103, 904, 914, 104, 105, 915, 106};
+  fake.vgpu = {50, 51, 52};             // early-TID rvg-control, rvg-queue-, rvg-lane- threads
+  fake.threads = {50, 51, 52, 950, 901, 911, 101, 902, 912, 102, 903, 913, 103, 904, 914, 104, 105, 915, 106};
   FrameHint hint(seam_say, test_seams(), &fake);
   second(hint);
-  check(fake.asked == std::vector<size_t>({16, 5}), "a capped hint session falls back to five threads");
+  check(fake.asked == std::vector<size_t>({19, 5}), "a capped hint session falls back to five threads");
   check(fake.made.size() == 2 &&
             fake.made[1] == std::vector<int32_t>({950, 915, 911, 912, 913}),
-        "the window thread is taken ahead of the other frame threads, host threads and workers");
+        "the window thread is taken ahead of core frame threads, and early vGPU threads do not displace kFrame");
+}
+
+void test_vgpu_threads_above_host_and_workers() {
+  Fake fake;
+  g = &fake;
+  fake.self = 950;
+  fake.cap = 6;
+  fake.refuse_above = 6;
+  fake.workers = {901, 902};
+  fake.window = {915};
+  fake.frame = {911, 912};
+  fake.vgpu = {801, 802, 803};
+  fake.threads = {101, 102, 801, 802, 803, 901, 902, 911, 912, 915, 950};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  second(hint);
+  check(fake.made.size() == 2 &&
+            fake.made[1] == std::vector<int32_t>({950, 915, 911, 912, 801, 802}),
+        "kVgpu threads sit below kFrame and ahead of host and background library threads");
 }
 
 void test_workload_increase_on_idle_resume() {
@@ -328,6 +350,7 @@ int main() {
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
   test_workload_increase_on_idle_resume();
+  test_vgpu_threads_above_host_and_workers();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

@@ -740,7 +740,28 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
+// Look only in mapped dyld data segments. An absent or inconsistent section
+// leaves the initial record empty and does not change whether the image loads.
+static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped, Image* out) {
+  const char* name = reinterpret_cast<const char*>(seg + 8);
+  if (strncmp(name, "__DATA", 16) && strncmp(name, "__DATA_DIRTY", 16)) return;
+  uint32_t nsects = rd<uint32_t>(seg + 64);
+  if (nsects > (cmdsize - 72) / 80) return;  // segment_command_64 followed by section_64
+  uint64_t base = rd<uint64_t>(seg + 24), span = rd<uint64_t>(seg + 32);
+  if (mapped < base) return;
+  for (uint32_t i = 0; i < nsects; ++i) {
+    const uint8_t* sect = seg + 72 + i * 80;
+    if (memcmp(sect, "__all_image_info", 16) || memcmp(sect + 16, seg + 8, 16)) continue;
+    uint64_t addr = rd<uint64_t>(sect + 32), size = rd<uint64_t>(sect + 40);
+    if (!size || size > span || addr < base || addr - base > span - size) continue;
+    out->all_image_info_addr = mapped + (addr - base);
+    out->all_image_info_size = size;
+    return;
+  }
+}
+
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
+  *out = Image{};
   char host[path::kMax], canonical[path::kMax];
   if (int e = path::resolve(guest_path, true, host, canonical)) return e;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
@@ -924,6 +945,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         }
         vm::mark(vmaddr, vmsize, true);
         memobj::bump_maps_gen();
+        if (filetype == 7 && !out->all_image_info_addr) find_dyld_info(c, size, vmaddr, out);
         ILOG(kLoad, "exe %s %#llx+%#llx prot %u", name, (unsigned long long)vmaddr,
              (unsigned long long)vmsize, initprot);
       }

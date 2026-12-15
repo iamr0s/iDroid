@@ -62,7 +62,8 @@
     <string name="phantom_item">子进程限制</string>
     <string name="phantom_off">已解除</string>
     <string name="phantom_adb_confirmed">已用 ADB 解除（按你的确认）</string>
-    <string name="phantom_on">开启中：iOS 会被结束</string>
+    <string name="phantom_on">尚未确认限制是否解除</string>
+    <string name="phantom_adb_verify">已经用过 ADB？请运行下方命令核对。若显示 max_phantom_processes=2147483647，即使仍有警告，也可以点击下方的“%1$s”。否则，请按提示解除限制。</string>
     <string name="phantom_not_needed">这个 Android 版本没有这项限制。</string>
     <string name="phantom_how_settings">在开发者选项中打开<b>停用子进程限制</b>（Disable child process restrictions），然后回到这里。</string>
     <string name="phantom_how_devoptions">开发者选项还没有打开。进入<b>关于手机</b>，连续点按<b>版本号</b>（有些手机是系统版本号）七次，然后回到这里。</string>
@@ -140,6 +141,13 @@
     <string name="ipa_pick">安装 IPA</string>
     <string name="ipa_pick_detail">从安卓本地选择 .ipa 或 .tipa 文件并安装到 %1$s</string>
     <string name="share_install">iDroid 助手</string>
+    <string name="folder_title">安卓共享目录</string>
+    <string name="folder_detail">选择允许 iOS 应用只读访问的目录，然后在 iOS 的 iDroid 助手中连接。已下载的副本会保留在 iOS 中。</string>
+    <string name="folder_selected">当前共享：%1$s。停止共享后，已下载的副本仍会保留在 iOS 中。</string>
+    <string name="folder_choose">选择目录</string>
+    <string name="folder_stop">停止共享</string>
+    <string name="folder_ready">已授权。请在 iOS 的 iDroid 助手中连接安卓目录。</string>
+    <string name="folder_failed">无法保留目录读取权限</string>
     <string name="share_detail">管理 iOS 助手，用于分享安装 IPA、TIPA 和传递剪贴板文字</string>
     <string name="share_detail_pad">管理 iPad 助手，用于分享安装 IPA、TIPA 文件</string>
     <string name="helper_install_pad">在 iPad 中安装 iDroid 助手，以便从分享菜单安装 IPA、TIPA 文件？</string>
@@ -226,6 +234,10 @@
     <string name="settings_refresh_60_detail">60 Hz：画面更平稳，也更省电</string>
     <string name="settings_refresh_30">30 Hz（低配设备）</string>
     <string name="settings_refresh_30_detail">30 Hz：对较慢的处理器负担最小</string>
+    <string name="settings_gpu_driver">GPU 驱动</string>
+    <string name="settings_gpu_driver_auto">自动</string>
+    <string name="settings_gpu_driver_turnip">Turnip</string>
+    <string name="settings_gpu_driver_system">系统驱动</string>
     <string name="settings_turnip_mode">Turnip GPU 模式</string>
     <string name="settings_turnip_detail">%1$s · 下次启动时生效</string>
     <string name="settings_turnip_safe">安全模式（禁用 UBWC）</string>
@@ -269,7 +281,7 @@
     <string name="diag_none">本次应用运行期间没有本地启动记录。</string>
     <string name="diag_ended">已结束</string>
     <string name="diag_host">可用内存  %1$d / %2$d MiB\n安卓温控状态  %3$s</string>
-    <string name="diag_boot">启动至今  %1$s\n进程启动  %2$s\n面板连接  %3$s\n首次观测到画面  %4$s\n桌面就绪信号  %5$s\n请求渲染模式  %9$s\n\n距上次画面更新  %6$s\n最近采样  %7$s fps（%8$s 前）\n\n仅面板可见时采样。静止画面可能没有更新。</string>
+    <string name="diag_boot">启动至今  %1$s\n进程启动  %2$s\n面板连接  %3$s\n首次观测到画面  %4$s\n桌面就绪信号  %5$s\n请求渲染模式  %9$s\n\n距上次画面更新  %6$s\n最近采样  %7$s fps（%8$s 前）\nAndroid 屏幕刷新率  %10$s Hz\n\n仅面板可见时采样。静止画面可能没有更新。</string>
     <string-array name="diag_heat"><item>正常</item><item>轻度</item><item>中度</item><item>严重</item><item>临界</item><item>紧急</item><item>关机</item></string-array>
 
     <string name="exit_title">最近一次客体异常</string>

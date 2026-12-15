@@ -43,6 +43,8 @@ uint32_t task_port_name(int task, int32_t pid = -1);
 // Published deferred reclamation ring range per task (for mach_vm_deferred_reclamation_buffer_query).
 void set_reclaim_buffer(uint64_t addr, uint64_t size);
 bool get_reclaim_buffer(int task, uint64_t* addr, uint64_t* size);
+// A send right to the restricted task_name port.
+uint32_t task_name_port_name(int task, int32_t expected_pid);
 // Task special ports (TASK_BOOTSTRAP_PORT 4, ...): get inserts a send right into this
 // task's space; set takes a name from this task's space.
 int special_port_get(int task, int which, uint32_t* name);

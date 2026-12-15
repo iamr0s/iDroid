@@ -20,6 +20,7 @@
 #include "../../kernel/ipc.h"
 #include "../../kernel/kevent.h"
 #include "../../kernel/proc.h"
+#include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/threads.h"
 #include "../../kernel/trap.h"
@@ -42,10 +43,21 @@ void clear_ready_hook(uint32_t, uint64_t) {}
 
 namespace proc {
 static std::atomic<uint32_t> g_proc_events{0};
-int32_t self_pid() { return 1; }
+static std::atomic<uint32_t> g_child_scans{0}, g_execs{0};
+int32_t self_pid() { return 100; }
 std::atomic<uint32_t>* events_word() { return &g_proc_events; }
-bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
-bool poll_children() { return false; }
+bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status) {
+  if (pid != 101) return false;
+  *execs = g_execs.load();
+  *forks = 0;
+  *exited = false;
+  *status = 0;
+  return true;
+}
+bool poll_children() {
+  ++g_child_scans;
+  return false;
+}
 }  // namespace proc
 
 namespace threads {
@@ -217,6 +229,28 @@ int main() {
   sleep_ms(3200);
   int ticks2 = trap::g_necp_ticks.load();
   check(ticks2 == ticks1, "NECP route tick stops once route watch clears");
+
+  // 5. A leaf process ignores foreign process events until the first EVFILT_PROC.
+  shm::wake_all(&proc::g_proc_events);
+  sleep_ms(50);
+  check(proc::g_child_scans.load() == 0, "foreign process event does not wake an unused process watcher");
+  Kevent64 watch{}, event{};
+  watch.ident = 101;
+  watch.filter = -5;          // EVFILT_PROC
+  watch.flags = 0x41;         // EV_ADD | EV_RECEIPT
+  watch.fflags = 0x20000000;  // NOTE_EXEC
+  uint64_t proc_args[8] = {kq, reinterpret_cast<uint64_t>(&watch), 1, reinterpret_cast<uint64_t>(&event), 1, 0,
+                           reinterpret_cast<uint64_t>(&to), 0};
+  auto added = kevent::kevent(ctx, 369, proc_args);
+  check(!added.err && added.v0 == 1 && event.flags == 0x4000 && !event.data, "EVFILT_PROC registered");
+  // Send immediately: the watcher may still be switching from the local to the shared futex.
+  ++proc::g_execs;
+  shm::wake_all(&proc::g_proc_events);
+  proc_args[1] = proc_args[2] = 0;
+  auto note = kevent::kevent(ctx, 369, proc_args);
+  check(!note.err && note.v0 == 1 && event.ident == watch.ident && event.fflags == watch.fflags &&
+            !(event.flags & 0x4000),
+        "first EVFILT_PROC delivers NOTE_EXEC");
 
   return failures ? 1 : 0;
 }

@@ -17,21 +17,35 @@
 #
 # The toolchains are the ones the sources' rust-toolchain.toml files name (rustup installs
 # them). IDROID_GPU_CHECK names another directory than build/gpu-patches.
+# IDROID_GPU_PATCH_REPOS narrows which series to check (default: "metal2vulkan reims-vgpu").
+# IDROID_GPU_PATCH_BASE names a base commit (e.g. HEAD^1 on a PR): commits before the first
+# patch that differs from the base are skipped (all commits run if the pin, prepare files, or
+# metal2vulkan under reims-vgpu changed).
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 SRC=${IDROID_GPU_CHECK:-$REPO/build/gpu-patches}
+REPOS=${IDROID_GPU_PATCH_REPOS:-metal2vulkan reims-vgpu}
 [ $# -gt 0 ] || set -- series commits
 sources() { IDROID_GPU_SRC=$SRC "$REPO/scripts/gpu-sources.sh" "$@"; }
+has_repo() { echo " $REPOS " | grep -q " $1 "; }
 
 series() {
     mkdir -p "$SRC"
+    local need=$REPOS
+    # reims-vgpu builds against metal2vulkan beside it, so checking reims-vgpu needs both.
+    if has_repo reims-vgpu && ! has_repo metal2vulkan; then
+        need="metal2vulkan $need"
+    fi
     # Twice: the first clones or brings a kept copy up to the patches, the second says whether
     # what is there now reads as them.
-    sources reims-vgpu metal2vulkan
-    sources reims-vgpu metal2vulkan
+    # shellcheck disable=SC2086
+    sources $need
+    # shellcheck disable=SC2086
+    sources $need
     # And a save changes no file: what is committed is what the commits give, byte for byte
     # but for a hunk's function name, which a save leaves as it was written.
-    sources save reims-vgpu metal2vulkan
+    # shellcheck disable=SC2086
+    sources save $need
     if [ -n "$(git -C "$REPO" status --porcelain -- gpu/patches)" ]; then
         echo "test-gpu-patches.sh: a save changes gpu/patches:" >&2
         git -C "$REPO" status --short -- gpu/patches >&2
@@ -39,13 +53,76 @@ series() {
     fi
 }
 
+# first_changed_patch NAME: 1-based index of the first patch in gpu/patches/NAME that differs
+# from IDROID_GPU_PATCH_BASE (1 if anything earlier or external changed; 0 if unchanged).
+first_changed_patch() {
+    local name=$1 base=${IDROID_GPU_PATCH_BASE:-}
+    if [ -z "$base" ] || ! git -C "$REPO" rev-parse -q --verify "$base^{commit}" >/dev/null 2>&1; then
+        echo 1
+        return 0
+    fi
+    if [ -n "$(git -C "$REPO" status --porcelain -- gpu/patches gpu/sources.lock)" ]; then
+        echo 1
+        return 0
+    fi
+    local base_pin cur_pin
+    base_pin=$(git -C "$REPO" show "$base:gpu/sources.lock" 2>/dev/null | grep "^$name " || true)
+    cur_pin=$(grep "^$name " "$REPO/gpu/sources.lock" || true)
+    if [ "$base_pin" != "$cur_pin" ]; then
+        echo 1
+        return 0
+    fi
+    if ! git -C "$REPO" diff --quiet "$base" HEAD -- "gpu/patches/$name" ":!gpu/patches/$name/*.patch"; then
+        echo 1
+        return 0
+    fi
+    if [ "$name" = reims-vgpu ]; then
+        local base_m2v cur_m2v
+        base_m2v=$(git -C "$REPO" show "$base:gpu/sources.lock" 2>/dev/null | grep "^metal2vulkan " || true)
+        cur_m2v=$(grep "^metal2vulkan " "$REPO/gpu/sources.lock" || true)
+        if [ "$base_m2v" != "$cur_m2v" ] || ! git -C "$REPO" diff --quiet "$base" HEAD -- gpu/patches/metal2vulkan; then
+            echo 1
+            return 0
+        fi
+    fi
+    local tmp_base tmp_head i=1 start=0 b_line h_line
+    tmp_base=$(mktemp)
+    tmp_head=$(mktemp)
+    git -C "$REPO" ls-tree "$base" -- "gpu/patches/$name/" | awk '$4 ~ /\.patch$/ {print $3, $4}' | LC_ALL=C sort -k2 > "$tmp_base"
+    git -C "$REPO" ls-tree HEAD -- "gpu/patches/$name/" | awk '$4 ~ /\.patch$/ {print $3, $4}' | LC_ALL=C sort -k2 > "$tmp_head"
+    while true; do
+        b_line=$(sed -n "${i}p" "$tmp_base")
+        h_line=$(sed -n "${i}p" "$tmp_head")
+        if [ -z "$h_line" ]; then
+            start=0
+            break
+        fi
+        if [ "$b_line" != "$h_line" ]; then
+            start=$i
+            break
+        fi
+        i=$((i + 1))
+    done
+    rm -f "$tmp_base" "$tmp_head"
+    echo "$start"
+}
+
 # commits NAME PACKAGE...: cargo check of the packages and their tests at each commit of NAME's
 # series, the working copy back on its branch at the end.
 commits() {
-    local name=$1 dir=$SRC/$1 n=0 failed=0 c
+    local name=$1 dir=$SRC/$1 n=0 failed=0 c start
     shift
+    start=$(first_changed_patch "$name")
+    if [ "$start" = 0 ]; then
+        echo "$name: unchanged since $IDROID_GPU_PATCH_BASE, skipping commits"
+        return 0
+    fi
+    if [ "$start" -gt 1 ]; then
+        echo "$name: skipping commits 1..$((start - 1)) (unchanged since $IDROID_GPU_PATCH_BASE)"
+    fi
     for c in $(git -C "$dir" rev-list --reverse refs/idroid/base..idroid); do
         n=$((n + 1))
+        if [ "$n" -lt "$start" ]; then continue; fi
         git -C "$dir" checkout -q --detach "$c"
         if (cd "$dir" && CARGO_TARGET_DIR=$SRC/target-$name cargo check -q --tests \
             $(printf -- '-p %s ' "$@")) > "$SRC/check.log" 2>&1; then
@@ -65,14 +142,22 @@ for what in "$@"; do
     case $what in
     series) series ;;
     commits)
-        for name in reims-vgpu metal2vulkan; do
-            if [ ! -d "$SRC/$name/.git" ]; then
-                echo "test-gpu-patches.sh: no $SRC/$name (the series check makes it)" >&2
+        if has_repo metal2vulkan; then
+            if [ ! -d "$SRC/metal2vulkan/.git" ]; then
+                echo "test-gpu-patches.sh: no $SRC/metal2vulkan (the series check makes it)" >&2
                 exit 1
             fi
-        done
-        commits metal2vulkan metal2vulkan metal2vulkan-runtime || status=1
-        commits reims-vgpu reims-vgpu-vulkan reims-vgpu-graphics || status=1
+            commits metal2vulkan metal2vulkan metal2vulkan-runtime || status=1
+        fi
+        if has_repo reims-vgpu; then
+            for name in reims-vgpu metal2vulkan; do
+                if [ ! -d "$SRC/$name/.git" ]; then
+                    echo "test-gpu-patches.sh: no $SRC/$name (the series check makes it)" >&2
+                    exit 1
+                fi
+            done
+            commits reims-vgpu reims-vgpu-vulkan reims-vgpu-graphics || status=1
+        fi
         ;;
     *)
         echo "test-gpu-patches.sh: $what is neither series nor commits" >&2

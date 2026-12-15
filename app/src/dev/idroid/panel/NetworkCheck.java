@@ -54,7 +54,7 @@ final class NetworkCheck {
             current.observe(a);
             return;
         }
-        AlertDialog.Builder dialog = new AlertDialog.Builder(a).setTitle(R.string.net_check)
+        AlertDialog.Builder dialog = Dialogs.builder(a).setTitle(R.string.net_check)
                 .setNegativeButton(android.R.string.cancel, null);
         if (current != null && current.device == device) {
             dialog.setMessage(a.getString(R.string.net_previous, current.unseen)).show();
@@ -70,7 +70,7 @@ final class NetworkCheck {
     }
 
     private void observe(Activity a) {
-        AlertDialog dialog = new AlertDialog.Builder(a).setTitle(R.string.net_check)
+        AlertDialog dialog = Dialogs.builder(a).setTitle(R.string.net_check)
                 .setMessage(host(a) + a.getString(R.string.net_in_progress, device.system))
                 .setPositiveButton(android.R.string.ok, null).show();
         dialog.setOwnerActivity(a);

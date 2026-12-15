@@ -17,34 +17,13 @@ Upstream-Status: Pending
 Signed-off-by: beeper32 <256769088+beeper32@users.noreply.github.com>
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/cache.rs      |   9 +-
  crates/metal2vulkan-runtime/src/render.rs     |   9 +
  .../src/render_encoder.rs                     |  82 +++++++
  .../metal2vulkan-runtime/src/tests/fetch.rs   | 226 +++++++++++++++++-
  .../src/tests/indirect.rs                     |   2 +
  .../metal2vulkan-runtime/src/tests/labels.rs  |   2 +
- 6 files changed, 315 insertions(+), 15 deletions(-)
+ 5 files changed, 312 insertions(+), 9 deletions(-)
 
-diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index 784988530109433f64f2b74df188c825c6b91c6e..c401f50660cb64b266ed173fd108323a35aeeb22 100644
---- a/crates/metal2vulkan-runtime/src/cache.rs
-+++ b/crates/metal2vulkan-runtime/src/cache.rs
-@@ -1840,12 +1840,9 @@ impl Caches {
-             return None;
-         }
-         let written = lock(&self.pipelines).written;
--        let path = self
--            .blob_to_write()
--            .filter(|_| {
--                size > written
--                    && size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS)
--            })?;
-+        let path = self.blob_to_write().filter(|_| {
-+            size > written && size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS)
-+        })?;
-         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-         counters.read_cache_data();
-         // SAFETY: the cache is the device's.
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
 index 7e62f3f6aa063c000afd196c80973165b00a3f4c..5a1d9bd94218fbb3d4d1da5729a9668cb3948605 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs

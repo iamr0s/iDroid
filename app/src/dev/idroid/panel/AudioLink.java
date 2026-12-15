@@ -162,7 +162,12 @@ final class AudioLink {
                     try {
                         n = in.read(buf, carry, buf.length - carry);
                     } catch (SocketTimeoutException e) {
-                        if (trackActive) {
+                        n = 0;
+                    }
+                    // A clean speaker close can follow the final PCM write immediately.
+                    // Drain on EOF too, before release discards the queued frames.
+                    if (n <= 0) {
+                        if (trackActive && running) {
                             // Older releases wait for a full buffer before starting. Finish
                             // priming short clips with silence so their first frames play.
                             if (Build.VERSION.SDK_INT < 31 && written < bufFrames) {
@@ -181,7 +186,16 @@ final class AudioLink {
                             long remaining = written - played - Math.max(0, delta);
                             if (remaining > 0 && now < drainDeadline) {
                                 int waitMs = (int) Math.min(IDLE_MS, (remaining * 1000 + rate - 1) / rate);
-                                s.setSoTimeout(Math.max(1, waitMs));
+                                if (n < 0) {
+                                    // EOF reads return immediately. Wait for the head instead.
+                                    try {
+                                        Thread.sleep(waitMs);
+                                    } catch (InterruptedException stop) {
+                                        return;
+                                    }
+                                } else {
+                                    s.setSoTimeout(waitMs);
+                                }
                                 continue;
                             }
                             track.stop();
@@ -195,9 +209,9 @@ final class AudioLink {
                             played = 0;
                             s.setSoTimeout(0);
                         }
+                        if (n < 0) break;
                         continue;
                     }
-                    if (n < 0) break;
                     if (drainDeadline != 0) {
                         drainDeadline = 0;
                         if (trackActive) s.setSoTimeout(IDLE_MS);

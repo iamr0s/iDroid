@@ -10,6 +10,7 @@ import android.os.Bundle;
 import android.widget.Toast;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 
 /**
  * An IPA file shared to iDroid (ACTION_SEND, SEND_MULTIPLE) or opened with it (ACTION_VIEW),
@@ -123,8 +124,11 @@ public final class InstallActivity extends Activity {
                 if (stream instanceof Uri) out.add((Uri) stream);
             } else {
                 ArrayList<?> streams = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+                // As with ClipData, each URI should create one job in first-seen order.
+                LinkedHashSet<Uri> unique = new LinkedHashSet<>();
                 if (streams != null) for (Object stream : streams)
-                    if (stream instanceof Uri) out.add((Uri) stream);
+                    if (stream instanceof Uri) unique.add((Uri) stream);
+                out.addAll(unique);
             }
         }
         return out;

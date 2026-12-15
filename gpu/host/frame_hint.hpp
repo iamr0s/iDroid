@@ -26,10 +26,13 @@
 // This is an ordinary session. Try every thread first, even on devices that advertise a
 // smaller limit for graphics pipeline sessions. Some devices refuse the full set (47 threads
 // on a OnePlus CPH2651) but accept the advertised count (5). After a refusal, try that count if
-// smaller, then halve down to one. Prefer the thread reporting the frame, then the frame-critical
-// pipeline threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`, `gpu-service`,
-// `display-link`), then the host's own threads, then the library's background workers (its
-// shader compile pool): under a cap of five the window thread must not fall behind them.
+// smaller, then halve down to one. Prefer the thread reporting the frame, then the window and
+// core translation/display threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`,
+// `gpu-service`, `display-link`), then frame-critical vGPU control/queue/lane/surface threads
+// (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`, `rvg-queue-*`, `rvg-lane-*`, `rvg-surfaces-*`),
+// then the host's own threads, then the library's background workers (its shader compile pool and
+// age timers): under a cap of five neither early-TID vGPU threads nor workers displace core frame
+// threads.
 //
 // Never hand over more than 32 ids, however many threads there are: a refusal is recoverable,
 // but one vendor's powerhal copies the ids into a 128-byte field (32 ids) without checking the
@@ -67,10 +70,29 @@ class FrameHint {
   using NotifyWorkloadIncrease = int (*)(void* session, bool cpu, bool gpu, const char* debug_name);
 
  public:
-  // What a thread is, for the fallback ranking: the window that draws the frame, a thread
-  // that carries the frame through translation or display, the host's other threads, and the
-  // library's background workers.
-  enum class ThreadKind { kWindow, kFrame, kHost, kLibrary };
+  // What a thread is, for the fallback ranking: the window that draws the frame, a core
+  // translation/display thread, a frame-critical vGPU control/queue/lane/surface thread, the
+  // host's other threads, and the library's background workers.
+  enum class ThreadKind { kWindow, kFrame, kVgpu, kHost, kLibrary };
+
+  // Accept numbered workers and the unnumbered names proposed in #1802.
+  static ThreadKind classify_comm(const char* comm) {
+    const auto matches_worker = [comm](const char* prefix, size_t length) {
+      return strncmp(comm, prefix, length) == 0 &&
+             (comm[length] == '-' || comm[length] == '\n' || comm[length] == '\0');
+    };
+    if (strncmp(comm, "reims-vgpu.wind", 15) == 0) return ThreadKind::kWindow;
+    if (strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0 ||
+        strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0)
+      return ThreadKind::kFrame;
+    if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
+        strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker("rvg-queue", 9) ||
+        matches_worker("rvg-lane", 8) || strncmp(comm, "rvg-surfaces-", 13) == 0)
+      return ThreadKind::kVgpu;
+    if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0)
+      return ThreadKind::kLibrary;
+    return ThreadKind::kHost;
+  }
 
   // The hint service's functions, this process's threads and clock, and what each of those
   // threads is: the platform's below, a test's where it gives them.
@@ -158,17 +180,14 @@ class FrameHint {
 
   // What `tid` is, from one comm read: `reims-vgpu.wind` draws the window; the translator's
   // submit and completion threads and this host's service and display threads carry the frame;
-  // the rest of the library's threads wait on the host's calls (its compile pool and queues,
-  // cut to the 15 bytes a thread's name keeps).
+  // `reims-vgpu.graphics-*` control, refresh, ring0, queue, lane, and surface threads (shortened
+  // on Linux to `rvg-*` inside `thread_times.rs`) form their own tier below core frame threads so
+  // early TIDs cannot evict them on capped devices; the rest of the library's `rvg-*` /
+  // `reims-vgpu*` threads are background workers.
   static ThreadKind thread_kind(int32_t tid) {
     char comm[64] = {};
     if (!thread_comm(tid, comm)) return ThreadKind::kHost;
-    if (strncmp(comm, "reims-vgpu.wind", 15) == 0) return ThreadKind::kWindow;
-    if (strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0 ||
-        strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0)
-      return ThreadKind::kFrame;
-    if (strncmp(comm, "reims-vgpu", 10) == 0) return ThreadKind::kLibrary;
-    return ThreadKind::kHost;
+    return classify_comm(comm);
   }
 
   // Whether the hint service's functions and manager are here: looked up once.
@@ -220,12 +239,13 @@ class FrameHint {
   }
 
   // Rank threads only on fallback: the thread reporting the frame, the window thread that
-  // draws it, the other frame-critical pipeline threads, the host's other threads, then the
-  // library's background workers. Within each group keep current members ahead of new
-  // arrivals, so a new host thread can replace a library worker without displacing a peer.
+  // draws it, the core translation/display threads, the frame-critical vGPU threads, the host's
+  // other threads, then the library's background workers. Within each group keep current members
+  // ahead of new arrivals, so a new thread of a tier can replace a lower tier without displacing a
+  // peer.
   std::vector<int32_t> preferred() const {
-    std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_host,
-        fresh_host, held_library, fresh_library;
+    std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_vgpu,
+        fresh_vgpu, held_host, fresh_host, held_library, fresh_library;
     std::vector<int32_t> chosen;
     const int32_t self = seams_.self();
     for (int32_t tid : all_) {
@@ -242,6 +262,9 @@ class FrameHint {
         case ThreadKind::kFrame:
           list = held ? &held_frame : &fresh_frame;
           break;
+        case ThreadKind::kVgpu:
+          list = held ? &held_vgpu : &fresh_vgpu;
+          break;
         case ThreadKind::kLibrary:
           list = held ? &held_library : &fresh_library;
           break;
@@ -251,8 +274,8 @@ class FrameHint {
       }
       list->push_back(tid);
     }
-    for (const auto* list : {&held_window, &fresh_window, &held_frame, &fresh_frame, &held_host,
-                             &fresh_host, &held_library, &fresh_library})
+    for (const auto* list : {&held_window, &fresh_window, &held_frame, &fresh_frame, &held_vgpu,
+                             &fresh_vgpu, &held_host, &fresh_host, &held_library, &fresh_library})
       chosen.insert(chosen.end(), list->begin(), list->end());
     return chosen;
   }

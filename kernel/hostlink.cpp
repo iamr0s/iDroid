@@ -349,7 +349,13 @@ void* serve_client(void* arg) {
   uint32_t seen_host = g_host_changes;
   pthread_mutex_unlock(&g_lock);
   pthread_t reader;
-  create_host_thread(&reader, nullptr, touch_main, &client);
+  const int err = create_host_thread(&reader, nullptr, touch_main, &client);
+  if (err != 0) {
+    // 只有输入线程会报告对端断开。创建失败后不能等待它或 join 未初始化的句柄。
+    logf("ikernel: panel link: cannot start input reader: errno %d", err);
+    close(fd);
+    return nullptr;
+  }
   std::vector<uint8_t> out;
   uint64_t sent_hash = 0, scanned_at = 0;
   int sent_power = -1;
@@ -535,7 +541,10 @@ void* listen_main(void*) {
         continue;
       }
       pthread_t thread;
-      if (create_host_thread(&thread, nullptr, serve_client, reinterpret_cast<void*>(static_cast<intptr_t>(fd))) != 0) {
+      const int err = create_host_thread(&thread, nullptr, serve_client,
+                                         reinterpret_cast<void*>(static_cast<intptr_t>(fd)));
+      if (err != 0) {
+        logf("ikernel: panel link: cannot start client thread: errno %d", err);
         close(fd);
         continue;
       }
@@ -1368,12 +1377,23 @@ int volume_open(bool cloexec) {
 
 void start() {
   if (!served() || g_started.exchange(true)) return;
+  // changed() 每帧都可能调用。仅获得启动权的线程读写重试时间，避免失败时逐帧创建线程和刷日志。
+  static uint64_t retry_at = 0;
+  if (retry_at && now_ms() < retry_at) {
+    g_started = false;
+    return;
+  }
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  create_host_thread(&t, &attr, listen_main, nullptr);
+  const int err = create_host_thread(&t, &attr, listen_main, nullptr);
   pthread_attr_destroy(&attr);
+  if (err != 0) {
+    retry_at = now_ms() + 1000;
+    g_started = false;
+    logf("ikernel: panel link: cannot start listener: errno %d", err);
+  }
 }
 
 bool serve_battery(const char* path) {

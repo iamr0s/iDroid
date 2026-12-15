@@ -42,7 +42,41 @@ public class LogTailTest {
         }
     }
 
+    private static File archive(File dir, int value) throws IOException {
+        return LogShare.archive(dir, out -> {
+            out.putNextEntry(new ZipEntry("sample"));
+            out.write(value);
+        });
+    }
+
+    private static void rotation() throws IOException {
+        File dir = Files.createTempDirectory("share").toFile();
+        try {
+            File first = archive(dir, 1);
+            try {
+                LogShare.archive(dir, out -> { throw new IOException("write failed"); });
+                throw new AssertionError("failure swallowed");
+            } catch (IOException expected) {
+                if (!first.isFile() || dir.list().length != 1) throw new AssertionError("failed retry");
+            }
+            File second = archive(dir, 2);
+            if (LogProvider.uri(first).equals(LogProvider.uri(second))) throw new AssertionError("same URI");
+            try (ZipInputStream in = new ZipInputStream(Files.newInputStream(first.toPath()))) {
+                if (in.getNextEntry() == null || in.read() != 1) throw new AssertionError("first changed");
+            }
+            // Two exports in the same clock tick must retain the most recently shared file.
+            if (!first.setLastModified(second.lastModified())) throw new AssertionError("mtime");
+            File third = archive(dir, 3);
+            if (first.exists() || !second.isFile() || !third.isFile() || dir.list().length != 2)
+                throw new AssertionError("rotation");
+        } finally {
+            for (File file : dir.listFiles()) file.delete();
+            dir.delete();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        rotation();
         FutureTask<Void> task = new FutureTask<>(() -> {
             check("aaa\nbbb\n", 6, null, "");
             check("aaa\nbbb\n", 6, "new\n", "bbb\n");

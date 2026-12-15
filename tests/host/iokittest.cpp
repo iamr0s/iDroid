@@ -869,19 +869,27 @@ int main() {
   expect("cursor_pos fallback panel width", static_cast<int32_t>(g_cursor_rec.pw), 1170);
   expect("cursor_pos visible", g_cursor_rec.visible ? 1 : 0, 1);
 
-  const int32_t c_dst2[4] = {120, 210, 128, 128};
-  expect("SwapEnd cursor move same pixels", sendSwap(c_ids, c_dst2, 2), 0);
-  expect("cursor_image hashed skip", g_cursor_rec.img_calls, 1);
-  expect("cursor_pos updated x", g_cursor_rec.x, 120);
-
   const uint32_t d_ids[5] = {2, 7, 0, 0, 0};
   const int32_t zero_dst[4] = {0, 0, 0, 0};
   expect("SwapEnd desktop-only preserves cursor", sendSwap(d_ids, zero_dst, 1), 0);
   expect("desktop swap ran present", g_changed_calls, 1);
   expect("cursor still visible after desktop swap", g_cursor_rec.visible ? 1 : 0, 1);
 
-  const uint32_t h_ids[5] = {3, 0, 0, 0, 0};
+  const uint32_t move_ids[5] = {3, 7, 9, 0, 0};
+  const int32_t c_dst2[4] = {120, 210, 128, 128};
+  expect("SwapEnd cursor move with retained desktop ID", sendSwap(move_ids, c_dst2, 2), 0);
+  expect("cursor move did not re-present desktop", g_changed_calls, 1);
+  expect("cursor_image hashed skip", g_cursor_rec.img_calls, 1);
+  expect("cursor_pos updated x", g_cursor_rec.x, 120);
+
+  const uint32_t both_ids[5] = {4, 7, 9, 0, 0};
+  expect("SwapEnd desktop and cursor", sendSwap(both_ids, c_dst1, 3), 0);
+  expect("combined swap presented desktop", g_changed_calls, 2);
+  expect("combined swap moved cursor", g_cursor_rec.x, 100);
+
+  const uint32_t h_ids[5] = {5, 7, 0, 0, 0};
   expect("SwapEnd cursor hide", sendSwap(h_ids, zero_dst, 2), 0);
+  expect("cursor hide did not re-present desktop", g_changed_calls, 2);
   expect("cursor hidden", g_cursor_rec.visible ? 1 : 0, 0);
   g_test_mac = false;
 

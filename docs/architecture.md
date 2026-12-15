@@ -299,8 +299,10 @@ the app's network access:
 
 In launcher Settings for an iPhone or iPad, **Network diagnostics** first shows
 Android's validation and VPN state. Only **Run check** asks the running guest's
-`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` and, on success,
-send a single HTTPS HEAD to `https://example.com/`. The session uses no cookies,
+`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` with libc and
+send a single HTTPS HEAD to `https://example.com/` even if libc returns no address.
+URLSession can resolve independently. A lookup taking ten seconds or more still
+ends the check before HTTPS. The session uses no cookies,
 credentials or cache and declines redirects. The site can see the public source IP.
 The guest writes one status byte per stage to a fresh private file beside the
 root through `/dev/idroid-network-report`. The report contains no addresses.
