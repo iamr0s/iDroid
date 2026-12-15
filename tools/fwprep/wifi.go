@@ -73,6 +73,30 @@ func syncWifiService(root string, enable bool) error {
 	}
 
 	if enable {
+		staleIDs := map[string]bool{}
+		for k, v := range services {
+			if k == wifiServiceID || k == wanServiceID {
+				continue
+			}
+			if sm, ok := v.(map[string]any); ok {
+				if ifm, ok := sm["Interface"].(map[string]any); ok {
+					if dn, ok := ifm["DeviceName"].(string); ok && (dn == "en0" || dn == "en1") {
+						staleIDs[k] = true
+					}
+				}
+			}
+		}
+		if len(staleIDs) > 0 {
+			setSvc, _ := netMap["Service"].(map[string]any)
+			for sid := range staleIDs {
+				delete(services, sid)
+				if setSvc != nil {
+					delete(setSvc, sid)
+				}
+			}
+			changed = true
+		}
+
 		ensureNetService := func(svcID, devName, hw, userLabel string) {
 			svc, _ := services[svcID].(map[string]any)
 			if svc == nil {
@@ -101,6 +125,31 @@ func syncWifiService(root string, enable bool) error {
 					entry["UserDefinedName"] = userLabel
 					changed = true
 				}
+			}
+			if _, ok := svc["DNS"].(map[string]any); !ok {
+				svc["DNS"] = map[string]any{}
+				changed = true
+			}
+			ipv4Proto, _ := svc["IPv4"].(map[string]any)
+			if ipv4Proto == nil {
+				ipv4Proto = map[string]any{}
+				svc["IPv4"] = ipv4Proto
+				changed = true
+			}
+			if ipv4Proto["ConfigMethod"] != "DHCP" {
+				ipv4Proto["ConfigMethod"] = "DHCP"
+				changed = true
+			}
+			if _, ok := svc["IPv6"].(map[string]any); !ok {
+				svc["IPv6"] = map[string]any{"ConfigMethod": "Automatic"}
+				changed = true
+			}
+			if _, ok := svc["Proxies"].(map[string]any); !ok {
+				svc["Proxies"] = map[string]any{
+					"ExceptionsList": []any{"*.local", "169.254/16"},
+					"FTPPassive":     1,
+				}
+				changed = true
 			}
 			setSvc, _ := netMap["Service"].(map[string]any)
 			if setSvc == nil {
@@ -136,7 +185,7 @@ func syncWifiService(root string, enable bool) error {
 		newOrder := make([]any, 0, len(curOrder)+2)
 		newOrder = append(newOrder, wanServiceID, wifiServiceID)
 		for _, item := range curOrder {
-			if s, ok := item.(string); ok && (s == wanServiceID || s == wifiServiceID) {
+			if s, ok := item.(string); ok && (s == wanServiceID || s == wifiServiceID || staleIDs[s]) {
 				continue
 			}
 			newOrder = append(newOrder, item)

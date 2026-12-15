@@ -626,6 +626,32 @@ final class GuestFiles {
                 changed = true;
             }
 
+            // Prune auto-generated duplicate services for en0/en1 so WiFiKit, EthernetSettings,
+            // and configd IPMonitor all bind to dev.idroid.en0 and dev.idroid.en1 consistently.
+            java.util.List<String> staleIds = new java.util.ArrayList<>();
+            for (java.util.Map.Entry<String, Object> ent : services.entrySet()) {
+                String k = ent.getKey();
+                if ("dev.idroid.en0".equals(k) || "dev.idroid.en1".equals(k)) continue;
+                if (ent.getValue() instanceof java.util.Map) {
+                    Object ifObj = ((java.util.Map<String, Object>) ent.getValue()).get("Interface");
+                    if (ifObj instanceof java.util.Map) {
+                        Object dn = ((java.util.Map<String, Object>) ifObj).get("DeviceName");
+                        if ("en0".equals(dn) || "en1".equals(dn)) {
+                            staleIds.add(k);
+                        }
+                    }
+                }
+            }
+            if (!staleIds.isEmpty()) {
+                java.util.Map<String, Object> setSvc = (netMap.get("Service") instanceof java.util.Map)
+                        ? (java.util.Map<String, Object>) netMap.get("Service") : null;
+                for (String sid : staleIds) {
+                    services.remove(sid);
+                    if (setSvc != null) setSvc.remove(sid);
+                }
+                changed = true;
+            }
+
             changed |= ensureOneNetService(services, netMap, "dev.idroid.en1", "en1", "Ethernet", "Ethernet");
             changed |= ensureOneNetService(services, netMap, "dev.idroid.en0", "en0", "AirPort", "Wi-Fi");
 
@@ -651,6 +677,7 @@ final class GuestFiles {
             newOrder.add("dev.idroid.en0");
             for (Object item : curOrder) {
                 if ("dev.idroid.en1".equals(item) || "dev.idroid.en0".equals(item)) continue;
+                if (item instanceof String && staleIds.contains((String) item)) continue;
                 newOrder.add(item);
             }
             if (!newOrder.equals(curOrder)) {
@@ -692,6 +719,37 @@ final class GuestFiles {
         if (!"Ethernet".equals(iface.get("Type"))) { iface.put("Type", "Ethernet"); changed = true; }
         if (!svc.containsKey("UserDefinedName")) { svc.put("UserDefinedName", userLabel); changed = true; }
         if (!iface.containsKey("UserDefinedName")) { iface.put("UserDefinedName", userLabel); changed = true; }
+
+        if (!(svc.get("DNS") instanceof java.util.Map)) {
+            svc.put("DNS", new java.util.LinkedHashMap<String, Object>());
+            changed = true;
+        }
+        java.util.Map<String, Object> ipv4Proto = (svc.get("IPv4") instanceof java.util.Map)
+                ? (java.util.Map<String, Object>) svc.get("IPv4") : null;
+        if (ipv4Proto == null) {
+            ipv4Proto = new java.util.LinkedHashMap<>();
+            svc.put("IPv4", ipv4Proto);
+            changed = true;
+        }
+        if (!"DHCP".equals(ipv4Proto.get("ConfigMethod"))) {
+            ipv4Proto.put("ConfigMethod", "DHCP");
+            changed = true;
+        }
+        java.util.Map<String, Object> ipv6Proto = (svc.get("IPv6") instanceof java.util.Map)
+                ? (java.util.Map<String, Object>) svc.get("IPv6") : null;
+        if (ipv6Proto == null) {
+            ipv6Proto = new java.util.LinkedHashMap<>();
+            ipv6Proto.put("ConfigMethod", "Automatic");
+            svc.put("IPv6", ipv6Proto);
+            changed = true;
+        }
+        if (!(svc.get("Proxies") instanceof java.util.Map)) {
+            java.util.Map<String, Object> proxies = new java.util.LinkedHashMap<>();
+            proxies.put("ExceptionsList", new java.util.ArrayList<Object>(Arrays.asList("*.local", "169.254/16")));
+            proxies.put("FTPPassive", Integer.valueOf(1));
+            svc.put("Proxies", proxies);
+            changed = true;
+        }
 
         java.util.Map<String, Object> setSvc = (netMap.get("Service") instanceof java.util.Map)
                 ? (java.util.Map<String, Object>) netMap.get("Service") : null;

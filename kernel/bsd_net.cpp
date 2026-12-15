@@ -1647,6 +1647,49 @@ uint32_t control_to_guest(msghdr& msg, uint8_t* dst, uint32_t room, bool* trunca
       memcpy(dst + at + 8, &type, 4);
       memcpy(dst + at + kDarwinCmsgHeader, pkt6, 20);
       at = std::min(room, darwin_cmsg_align(clen) + at);
+    } else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TTL &&
+               c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+      // XNU ip_savecontrol emits IP_RECVTTL (24) with a 1-byte u_char TTL payload.
+      uint32_t clen = kDarwinCmsgHeader + 1;
+      if (room < at + clen) {
+        *truncated = true;
+        continue;
+      }
+      int ttl_val = 0;
+      memcpy(&ttl_val, CMSG_DATA(c), sizeof ttl_val);
+      uint8_t ttl_u8 = static_cast<uint8_t>(ttl_val);
+      int32_t level = IPPROTO_IP, type = 24;  // Darwin IP_RECVTTL
+      memcpy(dst + at, &clen, 4);
+      memcpy(dst + at + 4, &level, 4);
+      memcpy(dst + at + 8, &type, 4);
+      dst[at + kDarwinCmsgHeader] = ttl_u8;
+      at = std::min(room, darwin_cmsg_align(clen) + at);
+    } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == 52 /*Linux IPV6_HOPLIMIT*/ &&
+               c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+      uint32_t clen = kDarwinCmsgHeader + 4;
+      if (room < at + clen) {
+        *truncated = true;
+        continue;
+      }
+      int32_t level = IPPROTO_IPV6, type = 47;  // Darwin IPV6_HOPLIMIT
+      memcpy(dst + at, &clen, 4);
+      memcpy(dst + at + 4, &level, 4);
+      memcpy(dst + at + 8, &type, 4);
+      memcpy(dst + at + kDarwinCmsgHeader, CMSG_DATA(c), 4);
+      at = std::min(room, darwin_cmsg_align(clen) + at);
+    } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == 67 /*Linux IPV6_TCLASS*/ &&
+               c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+      uint32_t clen = kDarwinCmsgHeader + 4;
+      if (room < at + clen) {
+        *truncated = true;
+        continue;
+      }
+      int32_t level = IPPROTO_IPV6, type = 36;  // Darwin IPV6_TCLASS
+      memcpy(dst + at, &clen, 4);
+      memcpy(dst + at + 4, &level, 4);
+      memcpy(dst + at + 8, &type, 4);
+      memcpy(dst + at + kDarwinCmsgHeader, CMSG_DATA(c), 4);
+      at = std::min(room, darwin_cmsg_align(clen) + at);
     }
   }
   if (msg.msg_flags & MSG_CTRUNC) *truncated = true;
@@ -2103,6 +2146,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     constexpr int kSoLinger = 0x0080;
     constexpr int kSoOobInline = 0x0100;
     constexpr int kSoReusePort = 0x0200;
+    constexpr int kSoTimestamp = 0x0400;
+    constexpr int kSoTimestampMonotonic = 0x0800;
     constexpr int kSoSndBuf = 0x1001;
     constexpr int kSoRcvBuf = 0x1002;
     constexpr int kSoSndLowat = 0x1003;
@@ -2129,6 +2174,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     constexpr int kSoExtBkIdle = 0x1114;
     constexpr int kSoNetServiceType = 0x1116;
     constexpr int kSoNetSvcMarkingLevel = 0x1119;
+    constexpr int kSoTimestampContinuous = 0x111f;
     constexpr int kSoNecpListenUuid = 0x1120;
     constexpr int kSoNoWakeFromSleep = 0x10000;
     constexpr int kSoNoApnFallbk = 0x20000;
@@ -2156,6 +2202,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
         break;
+      case kSoTimestamp:
+      case kSoTimestampMonotonic:
+      case kSoTimestampContinuous:
       case kSoNoAddrErr:
       case kSoRestrictions:
       case kSoTrafficClass:
@@ -2312,8 +2361,20 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         }
         return Sys::ok();
       }
+      case 20:  // Darwin IPV6_2292HOPLIMIT
+      case 37:  // Darwin IPV6_RECVHOPLIMIT
+        opt = 51 /*Linux IPV6_RECVHOPLIMIT*/;
+        break;
       case 27: opt = IPV6_V6ONLY; break;
+      case 35: opt = 66 /*Linux IPV6_RECVTCLASS*/; break;
       case 36: opt = IPV6_TCLASS; break;
+      case 47: opt = 52 /*Linux IPV6_HOPLIMIT*/; break;
+      case 42:  // Darwin IPV6_USE_MIN_MTU
+      case 62:  // Darwin IPV6_DONTFRAG
+      case 63:  // Darwin IPV6_PREFER_TEMPADDR
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
       case kDarwinIpv62292PktInfo:
       case kDarwinIpv6RecvPktInfo:
         opt = kLinuxIpv6RecvPktInfo;
@@ -2397,6 +2458,17 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   if (!get) {
     if (a[4] && !vm::range_in_guest(a[3], a[4])) return Sys::fail(d::EFAULT_);
+    // Darwin SO_REUSEPORT (0x0200) allows UDP multicast/broadcast port sharing
+    // across processes of any UID (e.g. mDNSResponder binding :5353 alongside
+    // Android host mDNS services), whereas Linux SO_REUSEPORT rejects cross-UID
+    // binds with EADDRINUSE unless SO_REUSEADDR is also set.
+    if (level == SOL_SOCKET && opt == SO_REUSEPORT) {
+      int stype = 0;
+      socklen_t slen = sizeof stype;
+      if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) && stype == SOCK_DGRAM) {
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, gp<void>(a[3]), a[4]);
+      }
+    }
     return host(setsockopt(fd, level, opt, gp<void>(a[3]), a[4]));
   }
   if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
