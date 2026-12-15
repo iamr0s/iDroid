@@ -44,6 +44,8 @@
 #include "vm.h"
 #include "wifi.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
+
 namespace idroid::iokit {
 
 // Optional CLI override for the built-in panel geometry (--panel WxH[@PPI]); 0 falls back to identity::get().
@@ -3581,9 +3583,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // (backboardd virtualframebuffer / external displays) deadlocked in
         // commitAndWaitUntilSubmitted on the unsignaled event while holding the render server
         // mutex, freezing the display. Refuse calls that reference any GPU shared-event port, or
-        // come from backboardd (which falls back to Metal GPU blit while main-display YCbCr
-        // composition uses Composer::shown directly).
-        bool has_event_port = strstr(g_exe_path, "/backboardd") != nullptr;
+        // come from backboardd when Metal is available to it (so it falls back to Metal GPU blit,
+        // while main-display YCbCr composition uses Composer::shown directly and --gpu-not
+        // backboardd retains CPU scaler transfers).
+        const char* exe_base = strrchr(g_exe_path, '/');
+        bool has_event_port = gpu::present() && !gpu::kept_from_here() &&
+                              strcmp(exe_base ? exe_base + 1 : g_exe_path, "backboardd") == 0;
         if (!has_event_port) {
           for (uint64_t s : scalars) {
             if (s && s <= 0xffffffffu && swap_event_name(static_cast<uint32_t>(s))) {

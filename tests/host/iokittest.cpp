@@ -38,6 +38,8 @@
 // so is path resolution (kernel/path.cpp), which finds the registry.
 namespace idroid {
 
+char g_exe_path[1024] = {};
+
 static int g_thread_spawns = 0;
 int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) {
   ++g_thread_spawns;
