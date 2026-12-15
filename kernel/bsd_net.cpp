@@ -945,6 +945,8 @@ uint32_t host_ifindex_to_guest(uint32_t hif) {
   return hif;
 }
 
+char g_bt_socket[path::kMax] = {};
+
 // A connected datagram socket addressed to itself carries PF_ROUTE acknowledgements.
 // Linux allocates its unique local address (autobind). Its queue and address therefore
 // follow the socket through dup and fork without another descriptor to close or inherit.
@@ -1736,10 +1738,21 @@ struct Address {
     char name[kDarwinUnixPath + 1];
     memcpy(name, guest, n);
     name[n] = 0;
-    char ignored[path::kMax], resolved[path::kMax];
-    if (int e = path::resolve(name, !for_bind, ignored, resolved)) return e;
-    std::string host(path::root(), path::root_len());
-    host += resolved;
+    std::string host;
+    if (g_bt_socket[0] != '\0' &&
+        (strcmp(name, "/private/var/run/idroid-bt.sock") == 0 ||
+         strcmp(name, "/var/run/idroid-bt.sock") == 0)) {
+      host = g_bt_socket;
+    } else {
+      char ignored[path::kMax], resolved[path::kMax] = {};
+      if (int e = path::resolve(name, !for_bind, ignored, resolved)) return e;
+      if (g_bt_socket[0] != '\0' && strcmp(resolved, "/private/var/run/idroid-bt.sock") == 0) {
+        host = g_bt_socket;
+      } else {
+        host.assign(path::root(), path::root_len());
+        host += resolved;
+      }
+    }
     if (host.size() < sizeof un.sun_path) {
       memcpy(un.sun_path, host.c_str(), host.size() + 1);
       len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + host.size() + 1);
@@ -1795,7 +1808,11 @@ struct Address {
     size_t have = len > offsetof(sockaddr_un, sun_path) ? len - offsetof(sockaddr_un, sun_path) : 0;
     std::string_view host(un.sun_path, strnlen(un.sun_path, have));
     std::string_view root(path::root(), path::root_len());
-    if (!host.empty() && host.starts_with(root) &&
+    if (!host.empty() && g_bt_socket[0] != '\0' && host == g_bt_socket) {
+      static constexpr std::string_view kBtGuest = "/private/var/run/idroid-bt.sock";
+      memcpy(out + 2, kBtGuest.data(), kBtGuest.size());
+      n = static_cast<uint32_t>(2 + kBtGuest.size() + 1);
+    } else if (!host.empty() && host.starts_with(root) &&
         (host.size() == root.size() || host[root.size()] == '/')) {
       std::string_view guest = host.substr(root.size());
       if (guest.empty()) guest = "/";
@@ -4567,5 +4584,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_necp_client_action: *out = necp_action(a); return true;
     default: return false;
   }
+}
+
+void set_bt_socket(const char* host_path) {
+  if (!host_path) return;
+  snprintf(g_bt_socket, sizeof g_bt_socket, "%s", host_path);
 }
 }  // namespace idroid::trap

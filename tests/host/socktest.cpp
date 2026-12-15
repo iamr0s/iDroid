@@ -2268,6 +2268,56 @@ int main() {
     }
   }
 
+  // Verify --bt-socket transparent path redirection outside root/private/var/run.
+  {
+    const char* tmp_base = getenv("TMPDIR");
+    if (!tmp_base || !*tmp_base) tmp_base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+    std::string bt_host_sock = std::string(tmp_base) + "/idroid-bt-outside-" + std::to_string(getpid()) + ".sock";
+    unlink(bt_host_sock.c_str());
+    trap::set_bt_socket(bt_host_sock.c_str());
+
+    r = call(B_socket, {1 /*AF_UNIX*/, SOCK_STREAM, 0});
+    int bt_srv = static_cast<int>(r.v0);
+    check("socket(AF_UNIX) for bt_socket", r.err == 0 && bt_srv >= 0);
+
+    uint8_t sun[106] = {};
+    const char kGuestBtPath[] = "/private/var/run/idroid-bt.sock";
+    sun[0] = static_cast<uint8_t>(2 + sizeof(kGuestBtPath));
+    sun[1] = 1;  // AF_UNIX
+    memcpy(sun + 2, kGuestBtPath, sizeof(kGuestBtPath));
+    memcpy(gmem + kAddr, sun, sizeof sun);
+
+    r = call(B_bind, {static_cast<uint64_t>(bt_srv), G(kAddr), sizeof sun});
+    if (r.err == darwin::EACCES_) {
+      r = call(B_socket, {1 /*AF_UNIX*/, SOCK_STREAM, 0});
+      int bt_cli = static_cast<int>(r.v0);
+      r = call(B_connect, {static_cast<uint64_t>(bt_cli), G(kAddr), sizeof sun});
+      check("connect(/private/var/run/idroid-bt.sock) returns ENOENT when --bt-socket absent",
+            r.err == darwin::ENOENT_);
+      int marker = open(bt_host_sock.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+      if (marker >= 0) close(marker);
+      r = call(B_connect, {static_cast<uint64_t>(bt_cli), G(kAddr), sizeof sun});
+      check("connect(/private/var/run/idroid-bt.sock) redirects to --bt-socket outside root",
+            r.err == darwin::ECONNREFUSED_);
+      close(bt_cli);
+      close(bt_srv);
+      unlink(bt_host_sock.c_str());
+    } else {
+      check("bind(/private/var/run/idroid-bt.sock) redirects to --bt-socket",
+            r.err == 0 && access(bt_host_sock.c_str(), F_OK) == 0);
+      r = call(B_listen, {static_cast<uint64_t>(bt_srv), 4});
+      check("listen(bt_srv)", r.err == 0);
+
+      r = call(B_socket, {1 /*AF_UNIX*/, SOCK_STREAM, 0});
+      int bt_cli = static_cast<int>(r.v0);
+      r = call(B_connect, {static_cast<uint64_t>(bt_cli), G(kAddr), sizeof sun});
+      check("connect(/private/var/run/idroid-bt.sock) reaches redirected --bt-socket", r.err == 0);
+      close(bt_cli);
+      close(bt_srv);
+      unlink(bt_host_sock.c_str());
+    }
+  }
+
   if (failures) {
     fprintf(stderr, "socktest: %d failed\n", failures);
     return 1;

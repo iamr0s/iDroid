@@ -303,7 +303,10 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         visible = self;
-        if (!Device.current(this).ios()) WifiLink.stop();
+        if (!Device.current(this).ios()) {
+            WifiLink.stop();
+            HostBluetooth.stop();
+        }
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             WifiLink.stop();
             startActivity(new android.content.Intent(this, SetupActivity.class));
@@ -314,6 +317,10 @@ public final class MainActivity extends Activity {
         powerManager = getSystemService(android.os.PowerManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
+        if (Device.current(this).ios()) {
+            WifiLink.start(this);
+            HostBluetooth.start(this);
+        }
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
         end = restart -> {
@@ -358,7 +365,12 @@ public final class MainActivity extends Activity {
         }
         link = new PanelLink(panel, this);
         panel.setLink(link);
-        if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
+        if (device.ios()) {
+            boolean askingLocation = !LocationLink.granted(this)
+                    && !getSharedPreferences("panel", MODE_PRIVATE).getBoolean("location-asked", false);
+            LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
+            if (!askingLocation) HostBluetooth.ask(this);  // nearby devices, for iOS's Bluetooth bridge (asked once)
+        }
         if (device.ios()) {
             homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)), () -> {
                 if (orientationLock != null) orientationLock.onHomeReady();
@@ -898,6 +910,7 @@ public final class MainActivity extends Activity {
             macControls.updateHardwareKeyboard(getResources().getConfiguration());
         }
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
+        if (Device.current(this).ios()) HostBluetooth.onResume(this);
         updatePip();
         applyPanelBrightness();
         applyImmersiveMode();
@@ -1162,8 +1175,12 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
-        else if (request == LocationLink.REQUEST && Device.current(this).ios())
+        else if (request == LocationLink.REQUEST && Device.current(this).ios()) {
             LocationLink.start(this);
+            HostBluetooth.ask(this);
+        } else if (request == HostBluetooth.REQUEST && Device.current(this).ios()) {
+            HostBluetooth.onPermissionResult(this);
+        }
     }
 
     /** Seeds macOS with Android's current media volume whenever the volume link connects. */

@@ -151,6 +151,8 @@ final class Kernel {
         if (device.ios()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
+            cmd.add("--bt-socket");
+            cmd.add(HostBluetooth.socketPath(c).getPath());
         }
         // Read once so a change during startup takes effect on the next boot.
         File root = new File(home, "root");
@@ -439,7 +441,10 @@ final class Kernel {
      */
     static synchronized void switchTo(Context c, Device d) {
         BackgroundService.stop();
-        WifiLink.stop();
+        if (!d.ios()) {
+            WifiLink.stop();
+            HostBluetooth.stop();
+        }
         ExitReport.finish();
         killAll();
         stats = null;
@@ -778,6 +783,7 @@ final class Kernel {
     static synchronized void shutdown() {
         BackgroundService.stop();
         WifiLink.stop();
+        HostBluetooth.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();

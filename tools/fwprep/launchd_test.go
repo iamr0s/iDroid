@@ -3266,6 +3266,88 @@ func TestLocationJob(t *testing.T) {
 	}
 }
 
+func TestBtJob(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	libexec := filepath.Join(root, "usr/libexec")
+	cache := filepath.Join(xpc, "launchd.plist")
+	daemon := filepath.Join(libexec, "idroid-bt")
+	for _, d := range []string{xpc, libexec} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const otherService = "com.apple.server.bluetooth.le.att.xpc"
+	if err := writePlist(cache, map[string]any{
+		"LaunchDaemons": map[string]any{
+			stockBtJobKey: map[string]any{
+				"Label": "com.apple.bluetoothd",
+				"MachServices": map[string]any{
+					btGeneralService: true,
+					otherService:     true,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(daemon, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	read := func() map[string]any {
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc["LaunchDaemons"].(map[string]any)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	lds := read()
+	if job := lds[btJobKey]; !reflect.DeepEqual(job, btJob()) {
+		t.Fatalf("bt job = %#v", job)
+	}
+	stockServices := lds[stockBtJobKey].(map[string]any)["MachServices"].(map[string]any)
+	if _, ok := stockServices[btGeneralService]; ok {
+		t.Fatalf("stock bluetoothd still owns %s", btGeneralService)
+	}
+	if stockServices[otherService] != true {
+		t.Fatalf("stock bluetoothd lost unrelated service %s", otherService)
+	}
+	// Once there, the cache is left as it is.
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(cache, old, old); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(cache)
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.Stat(cache); !after.ModTime().Equal(before.ModTime()) {
+		t.Error("the cache was written again")
+	}
+	// Without the daemon, the job is removed and stock bluetoothd regains the service.
+	if err := os.Remove(daemon); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	lds = read()
+	if _, ok := lds[btJobKey]; ok {
+		t.Fatal("the bt job stayed without its daemon")
+	}
+	stockServices = lds[stockBtJobKey].(map[string]any)["MachServices"].(map[string]any)
+	if stockServices[btGeneralService] != true || stockServices[otherService] != true {
+		t.Fatalf("stock bluetoothd services not restored: %#v", stockServices)
+	}
+}
+
 func TestEnsureMacDisplayOverride(t *testing.T) {
 	root := t.TempDir()
 	// Mark as macOS root for jobCmd without requiring a full launchd cache.

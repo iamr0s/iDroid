@@ -747,6 +747,9 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
+const btJobKey = "/System/Library/LaunchDaemons/dev.idroid.bt.plist"
+const stockBtJobKey = "/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"
+const btGeneralService = "com.apple.server.bluetooth.general.xpc"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
@@ -771,18 +774,32 @@ func locationJob() map[string]any {
 	}
 }
 
-// Bump whenever installerJob, locationJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v1"
+func btJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.bt",
+		"ProgramArguments": []any{"/usr/libexec/idroid-bt"},
+		"UserName":         "mobile",
+		"MachServices": map[string]any{
+			btGeneralService: true,
+		},
+		"RunAtLoad": true,
+		"KeepAlive": true,
+	}
+}
+
+// Bump whenever installerJob, locationJob, btJob, or the DNS job definition changes.
+const ownJobsStampVersion = "own-v2"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
 	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	_, btErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-bt"))
 	var ino uint64
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		ino = sys.Ino
 	}
-	return fmt.Sprintf("%s dns=%t loc=%t size=%d mtime=%d ino=%d\n",
-		ownJobsStampVersion, dnsErr == nil, locErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+	return fmt.Sprintf("%s dns=%t loc=%t bt=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, dnsErr == nil, locErr == nil, btErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
 }
 
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
@@ -875,6 +892,22 @@ func ownJobs(root string, lds map[string]any) bool {
 		lds[locationJobKey] = job
 	} else if os.IsNotExist(err) && lds[locationJobKey] != nil {
 		delete(lds, locationJobKey)
+		changed = true
+	}
+	// The Bluetooth bridge daemon (guest/bt), where the app has put it there (and
+	// bluetoothd then gives up com.apple.server.bluetooth.general.xpc while retaining
+	// its other services).
+	stockBt, _ := lds[stockBtJobKey].(map[string]any)
+	btServices, _ := stockBt["MachServices"].(map[string]any)
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-bt"))
+	if err == nil && btServices != nil {
+		job := btJob()
+		changed = changed || btServices[btGeneralService] != nil || !reflect.DeepEqual(lds[btJobKey], job)
+		delete(btServices, btGeneralService)
+		lds[btJobKey] = job
+	} else if os.IsNotExist(err) && lds[btJobKey] != nil && btServices != nil {
+		delete(lds, btJobKey)
+		btServices[btGeneralService] = true
 		changed = true
 	}
 	return changed
