@@ -1358,12 +1358,32 @@ Value carplay_hid_props(int node) {
   return d;
 }
 
+bool motion_sensor_rate_override(int node, uint32_t* out_us);
+
 const Value& node_properties(int node, Value& snapshot) {
   if (is_carplay_hid_node(node)) {
     snapshot = carplay_hid_props(node);
     return snapshot;
   }
   const Value& props = g_nodes[node].props;
+  uint32_t rate_us = 0;
+  if (motion_sensor_rate_override(node, &rate_us)) {
+    snapshot = props;
+    Value nv;
+    nv.t = Value::kNumber;
+    nv.num = rate_us;
+    nv.bits = 64;
+    bool updated = false;
+    for (auto& kv : snapshot.dict) {
+      if (kv.first == "ReportInterval") {
+        kv.second = nv;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) snapshot.dict.push_back({"ReportInterval", nv});
+    return snapshot;
+  }
   if (g_nodes[node].cls == "IOBlockStorageDriver") {
     auto& io = proc::transfers();
     Value stats;
@@ -1944,6 +1964,8 @@ void swap_end(Swap swap) {
   g_swaps_changed.notify_all();
 }
 
+void reset_hid_after_fork();
+
 }  // namespace
 
 void reset_after_fork() {
@@ -1959,6 +1981,7 @@ void reset_after_fork() {
   new (&g_swaps_changed) std::condition_variable();
   g_swaps.clear();
   g_swaps_pid = 0;
+  reset_hid_after_fork();
 }
 
 namespace {
@@ -2021,6 +2044,7 @@ std::vector<PointerButtons> g_pointer_buttons;  // only connections holding phys
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
+  if (g_hid.capacity() < 32) g_hid.reserve(32);
   for (auto& h : g_hid)
     if (h.node == node) return &h;
   HidService h;
@@ -2412,7 +2436,8 @@ struct CompassMotionReport {
   float heading_accuracy_deg; // +0x48: heading accuracy in degrees
   float mag_bias[3];          // +0x4C..0x57: hard-iron bias (uT); calibrated = mag_raw - mag_bias
   float mag_bias_var[3];      // +0x58..0x63: bias estimate variance
-  uint8_t trailer[8];         // +0x64..0x6B
+  float mount_angle_deg;      // +0x64: < 0.0f (-1.0f) = default unrotated mount in CLCompass7 (0x101091610)
+  uint32_t trailer;           // +0x68..0x6B
 };
 static_assert(sizeof(CompassMotionReport) == 108);
 
@@ -2491,6 +2516,7 @@ void compass_motion_from_host(int node, const float* m, uint32_t cal_level, uint
   e.report.mag_bias_var[0] = 1.0f;
   e.report.mag_bias_var[1] = 1.0f;
   e.report.mag_bias_var[2] = 1.0f;
+  e.report.mount_angle_deg = -1.0f;
   if (g_latest_compass_motion) {
     shm::Hold hold(g_latest_compass_motion->lock);
     g_latest_compass_motion->time_ns = time_ns ? time_ns : now_ns();
@@ -2558,24 +2584,24 @@ void motion_properties(int node, const Request& rq) {
   const MotionSensor* m = motion_sensor_of(node);
   if (!m) return;
   const uint64_t us = interval->integer();
-  {
-    std::lock_guard<std::mutex> hold(g_hid_lock);
-    Value nv;
-    nv.t = Value::kNumber;
-    nv.num = us;
-    nv.bits = 64;
-    bool updated = false;
-    for (auto& kv : g_nodes[node].props.dict) {
-      if (kv.first == "ReportInterval") {
-        kv.second = nv;
-        updated = true;
-        break;
-      }
-    }
-    if (!updated) g_nodes[node].props.dict.push_back({"ReportInterval", nv});
-  }
+  // Never mutate g_nodes[node].props after load() (it is read lock-free by FastPath and
+  // property queries); store ReportInterval in hostlink's shared sensor table and overlay
+  // it on thread-local snapshots in node_properties().
   ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)us);
   hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(us));
+}
+
+bool motion_sensor_rate_override(int node, uint32_t* out_us) {
+  const MotionSensor* m = motion_sensor_of(node);
+  return m && hostlink::sensor_interval_of(m->sensor, out_us);
+}
+
+void reset_hid_after_fork() {
+  new (&g_hid_lock) std::mutex();
+  g_hid.clear();
+  g_pointer_buttons.clear();
+  memset(g_fingers, 0, sizeof g_fingers);
+  g_trackpad = {};
 }
 
 // Lock held. Motion from another connection must not release buttons held by this one.

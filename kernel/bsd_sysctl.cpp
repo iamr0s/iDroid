@@ -312,6 +312,7 @@ struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
+constexpr int kLocationDemandOid = 0x1ffb;  // net.idroid.location.demand (bypassing g_dyn)
 constexpr int kLocationWaitOid = 0x1ffc;  // net.idroid.location.wait (futex wait, bypassing g_dyn)
 constexpr int kLocationOid = 0x1ffd;  // net.idroid.location (bypassing g_dyn)
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
@@ -320,6 +321,7 @@ constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
 constexpr char kLocationName[] = "net.idroid.location";
 constexpr char kLocationWaitName[] = "net.idroid.location.wait";
+constexpr char kLocationDemandName[] = "net.idroid.location.demand";
 
 Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
   if (newp) return Sys::fail(d::EPERM_);
@@ -393,6 +395,37 @@ Sys location_value(const uint64_t* a, bool blocking_wait = false) {
   if (!copy_out(a[2], &v, sizeof v)) return Sys::fail(d::EFAULT_);
   uint64_t sz = sizeof v;
   return copy_out(a[3], &sz, sizeof sz) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
+Sys location_demand_sysctl(const uint64_t* a) {
+  if (!location_reader()) return Sys::fail(d::EPERM_);
+  uint32_t cur = sensors::location_demand() ? 1u : 0u;
+  if (a[3]) {
+    if (!a[2]) {
+      uint64_t sz = sizeof cur;
+      if (!copy_out(a[3], &sz, sizeof sz)) return Sys::fail(d::EFAULT_);
+    } else {
+      uint64_t cap = 0;
+      if (!copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+      if (cap < sizeof cur) {
+        uint64_t sz = sizeof cur;
+        if (!copy_out(a[3], &sz, sizeof sz)) return Sys::fail(d::EFAULT_);
+        return Sys::fail(d::ENOMEM_);
+      }
+      if (!copy_out(a[2], &cur, sizeof cur)) return Sys::fail(d::EFAULT_);
+      uint64_t sz = sizeof cur;
+      if (!copy_out(a[3], &sz, sizeof sz)) return Sys::fail(d::EFAULT_);
+    }
+  } else if (a[2]) {
+    return Sys::fail(d::EFAULT_);
+  }
+  if (a[4]) {
+    if (a[5] != sizeof(uint32_t)) return Sys::fail(d::EINVAL_);
+    uint32_t want = 0;
+    if (!copy_in(&want, a[4], sizeof want)) return Sys::fail(d::EFAULT_);
+    sensors::set_location_demand(want != 0);
+  }
+  return Sys::ok();
 }
 Dyn g_dyn[64];
 int g_ndyn;
@@ -557,6 +590,13 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       if (!copy_out(a[3], &l, 8)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
+    if (nl == sizeof(kLocationDemandName) - 1 && !memcmp(nm, kLocationDemandName, nl)) {
+      int oid = kLocationDemandOid;
+      if (!copy_out(a[2], &oid, 4)) return Sys::fail(d::EFAULT_);
+      uint64_t l = 4;
+      if (!copy_out(a[3], &l, 8)) return Sys::fail(d::EFAULT_);
+      return Sys::ok();
+    }
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
     if (!e && nl < sizeof g_dyn[0].name) {
@@ -594,6 +634,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
   if (n == 1 && name[0] == kLocationOid) return location_value(a, false);
   if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, true);
+  if (n == 1 && name[0] == kLocationDemandOid) return location_demand_sysctl(a);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -636,6 +677,7 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1])) return location_value(a, false);
   if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1])) return location_value(a, true);
+  if (a[1] == sizeof(kLocationDemandName) - 1 && !memcmp(nm, kLocationDemandName, a[1])) return location_demand_sysctl(a);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);

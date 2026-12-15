@@ -151,4 +151,26 @@ final class MotionAxes {
         double d = Math.abs(a - b) % 360;
         return d > 180 ? 360 - d : d;
     }
+
+    /**
+     * Clamps stationary GNSS speed jitter (< 0.3 m/s) to 0 m/s; -1 when speed is unknown.
+     */
+    static float filterSpeed(boolean hasSpeed, float speedMetersPerSec) {
+        if (!hasSpeed || !(speedMetersPerSec >= 0f) || !Float.isFinite(speedMetersPerSec)) return -1f;
+        return speedMetersPerSec < 0.3f ? 0f : speedMetersPerSec;
+    }
+
+    /**
+     * Emits GNSS course (degrees [0, 360) clockwise from True North) only while moving at
+     * >= 1.0 m/s (~3.6 km/h). Android fused/GPS providers keep hasBearing() == true with stale
+     * or noisy bearings when standing still, which causes map apps (e.g. Amap 2D/3D) to fight
+     * compass heading 4 times per second.
+     */
+    static float filterCourse(boolean hasBearing, float bearingDeg, boolean hasSpeed, float speedMetersPerSec) {
+        if (!hasBearing || !hasSpeed || !(speedMetersPerSec >= 1.0f) || !Float.isFinite(bearingDeg)) {
+            return -1f;
+        }
+        float c = bearingDeg % 360f;
+        return c < 0f ? c + 360f : (c >= 360f ? 0f : c);
+    }
 }

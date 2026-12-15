@@ -831,7 +831,6 @@ public final class MainActivity extends Activity {
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(releaseModifiersIfUnfocused);
         if (macControls != null) macControls.releaseAllModifiers();
-        BackgroundService.setPanelVisible(this, false);
         if (!Device.current(this).ios()) LocationLink.stop(this);
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
@@ -841,7 +840,10 @@ public final class MainActivity extends Activity {
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
+        // Disconnect the foreground panel link before BackgroundService connects headlessLink
+        // so two PanelLink / MotionSensors clients never stream concurrently to ikernel.
         link.stop();
+        BackgroundService.setPanelVisible(this, false);
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();
         link = new PanelLink(panel, this);

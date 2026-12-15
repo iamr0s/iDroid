@@ -11,6 +11,7 @@ import android.net.LocalSocketAddress;
 import android.os.BatteryManager;
 import android.os.Build;
 
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -194,11 +195,21 @@ final class BatteryLink {
             socket = s;
         }
         new Thread(() -> {
+            byte[] pkt = new byte[8];
             try {
-                while (s.getInputStream().read() >= 0) {
+                DataInputStream in = new DataInputStream(s.getInputStream());
+                while (true) {
+                    in.readFully(pkt);
+                    ByteBuffer b = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN);
+                    int magic = b.getInt();
+                    int val = b.getInt();
+                    if (magic == LocationLink.DEMAND_MAGIC) {
+                        LocationLink.setGuestDemand(app, val != 0);
+                    }
                 }
             } catch (IOException ignored) {
             }
+            LocationLink.setGuestDemand(app, false);
             lost(s);
         }, "battery-link-watch").start();
         return s;

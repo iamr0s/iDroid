@@ -92,10 +92,22 @@ bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
 namespace hostlink {
 int g_refresh_hz = 60;
 static InputSink deliver_input;
+static uint32_t g_test_sensor_us[kSensors + 1] = {};
+static uint32_t g_test_sensor_mask = 0;
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
-void sensor_interval(Sensor, uint32_t) {}
+void sensor_interval(Sensor s, uint32_t us) {
+  if (s >= 1 && s <= kSensors) {
+    g_test_sensor_us[s] = us;
+    g_test_sensor_mask |= (1u << s);
+  }
+}
+bool sensor_interval_of(Sensor s, uint32_t* out_us) {
+  if (s < 1 || s > kSensors || !(g_test_sensor_mask & (1u << s))) return false;
+  if (out_us) *out_us = g_test_sensor_us[s];
+  return true;
+}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
 void changed(bool) {}
 }  // namespace hostlink
@@ -597,7 +609,7 @@ int main() {
       // Verify exact vendor header & 108-byte CMDeviceMotionReport::Compass offsets.
       uint16_t upage = 0, usage = 0, status = 0;
       uint32_t rlen = 0;
-      float heading = 0, acc = 0, mag_y = 0;
+      float heading = 0, acc = 0, mag_y = 0, mount_angle = 0;
       memcpy(&upage, fp_ev + 44, 2);
       memcpy(&usage, fp_ev + 46, 2);
       memcpy(&rlen, fp_ev + 52, 4);
@@ -606,9 +618,21 @@ int main() {
       memcpy(&mag_y, rep + 0x14, 4);
       memcpy(&heading, rep + 0x44, 4);
       memcpy(&acc, rep + 0x48, 4);
+      memcpy(&mount_angle, rep + 0x64, 4);
       if (upage != 0xFF0C || usage != 0x04 || rlen != 108) _exit(20);
       if (rep[0] != 2 || rep[1] != 5 || status != 0x271Cu) _exit(21);
-      if (mag_y != 35.0f || heading != 123.5f || acc != 11.0f) _exit(22);
+      if (mag_y != 35.0f || heading != 123.5f || acc != 11.0f || mount_angle != -1.0f) _exit(22);
+
+      // Verify dynamic ReportInterval snapshot overlay (zero g_nodes mutation).
+      hostlink::sensor_interval(hostlink::kCompassMotion, 25000);
+      std::string ri_req, ri_out;
+      putCStr(ri_req, "ReportInterval");
+      put32(ri_req, 16);
+      if (ask(2812, static_cast<uint32_t>(cm_node), ri_req, &ri_out) != 0) _exit(23);
+      uint64_t ri_val = 0;
+      if (ri_out.size() < 12 || u32At(ri_out, 0) != 8) _exit(24);
+      memcpy(&ri_val, ri_out.data() + 4, 8);
+      if (ri_val != 25000) _exit(25);
       _exit(0);
     }
     int status = 0;

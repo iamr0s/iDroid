@@ -16,6 +16,8 @@ namespace {
 struct Shared {
   shm::Lock lock;
   std::atomic<uint32_t> fix_generation{0};
+  std::atomic<uint32_t> guest_demand{0};
+  std::atomic<uint32_t> demand_gen{0};
   Fix fix{};
   int64_t fix_at_ns = 0;  // CLOCK_BOOTTIME, when Android made the fix
 };
@@ -90,6 +92,32 @@ bool wait_location(uint32_t seen_generation, int timeout_ms, Fix* out, uint32_t*
   const int64_t age = boottime_ns() - g_shared->fix_at_ns;
   *age_ms = age > 0 ? age / 1000000 : 0;
   return true;
+}
+
+void set_location_demand(bool active) {
+  if (!g_shared) return;
+  const uint32_t want = active ? 1u : 0u;
+  if (g_shared->guest_demand.exchange(want, std::memory_order_acq_rel) != want) {
+    g_shared->demand_gen.fetch_add(1, std::memory_order_release);
+    shm::futex_wake_all(&g_shared->demand_gen);
+  }
+}
+
+bool location_demand(uint32_t* generation) {
+  if (!g_shared) {
+    if (generation) *generation = 0;
+    return false;
+  }
+  if (generation) *generation = g_shared->demand_gen.load(std::memory_order_acquire);
+  return g_shared->guest_demand.load(std::memory_order_acquire) != 0;
+}
+
+std::atomic<uint32_t>* demand_generation() {
+  return g_shared ? &g_shared->demand_gen : nullptr;
+}
+
+void wake_demand_watchers() {
+  if (g_shared) shm::futex_wake_all(&g_shared->demand_gen);
 }
 
 }  // namespace idroid::sensors

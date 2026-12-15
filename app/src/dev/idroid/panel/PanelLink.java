@@ -61,6 +61,7 @@ final class PanelLink {
     private final PanelOutbox outbox = new PanelOutbox();
     private volatile boolean running = true;
     private volatile boolean headless;
+    private volatile boolean powerOn = true;
     private boolean started;
     private int port = PORT;
     private volatile Socket socket;
@@ -74,8 +75,9 @@ final class PanelLink {
         this.context = context;
     }
 
-    void setHeadless(boolean headless) {
+    synchronized void setHeadless(boolean headless) {
         this.headless = headless;
+        if (sensors != null) sensors.setScreenActive(!headless && powerOn);
     }
 
     synchronized void start(int port) {
@@ -83,6 +85,7 @@ final class PanelLink {
         this.port = port;
         started = true;
         sensors = new MotionSensors(context, this);
+        sensors.setScreenActive(!headless && powerOn);
         reader = new Thread(this::readLoop, "panel-link-in");
         writer = new Thread(this::writeLoop, "panel-link-out");
         reader.start();
@@ -247,8 +250,10 @@ final class PanelLink {
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt();
                     if (magic == POWER) {
+                        powerOn = a != 0;
+                        sensors.setScreenActive(!headless && powerOn);
                         if (b > 0) listener.onRefreshRate(b);
-                        listener.onPower(a != 0);
+                        listener.onPower(powerOn);
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {

@@ -188,6 +188,44 @@ public final class MotionAxesTest {
             check(nearDeg(MotionAxes.headingFromEnuQuaternion(enu), h),
                   "upright 90° portrait compass heading avoids gimbal lock at " + h + "°");
         }
+
+        // 4. Verify R_z(-90 deg) ENU -> NWU conversion preserves device-frame gravity [0, 0, -1]
+        //    identically across arbitrary 3D pitch/roll/yaw attitudes (so switching 6-axis
+        //    DEVICE_MOTION 0xFF0C/0x05 to north-referenced NWU for Amap 2D/3D keeps identical
+        //    pitch/roll/gravity for non-compass 6-axis apps).
+        float[] tilted = {0.8535534f, 0.3535534f, 0.3535534f, 0.1464466f};
+        MotionAxes.remapQuaternion(MotionAxes.ROTATION_0, tilted, enu);
+        MotionAxes.enuToNwuQuaternion(enu, nwu);
+        float ex = enu[0], ey = enu[1], ez = enu[2], ew = enu[3];
+        float nx = nwu[0], ny = nwu[1], nz = nwu[2], nw = nwu[3];
+        float gEnuX = -2f * (ex * ez - ew * ey);
+        float gEnuY = -2f * (ey * ez + ew * ex);
+        float gEnuZ = -(1f - 2f * (ex * ex + ey * ey));
+        float gNwuX = -2f * (nx * nz - nw * ny);
+        float gNwuY = -2f * (ny * nz + nw * nx);
+        float gNwuZ = -(1f - 2f * (nx * nx + ny * ny));
+        check(near(gEnuX, gNwuX) && near(gEnuY, gNwuY) && near(gEnuZ, gNwuZ),
+              "ENU -> NWU preserves device-frame gravity vector identically");
+    }
+
+    private static void testGnssCourseAndSpeedFilter() {
+        check(near(MotionAxes.filterSpeed(false, 5f), -1f), "missing speed reports -1");
+        check(near(MotionAxes.filterSpeed(true, 0.18f), 0f), "stationary speed jitter < 0.3 m/s clamps to 0");
+        check(near(MotionAxes.filterSpeed(true, 3.5f), 3.5f), "moving speed passes through");
+
+        // Stationary or slow walk (< 1.0 m/s): stale Android bearing must NOT override compass heading.
+        check(near(MotionAxes.filterCourse(true, 247f, true, 0f), -1f),
+              "stationary stale Android bearing is suppressed (-1) so Amap uses compass heading");
+        check(near(MotionAxes.filterCourse(true, 132f, true, 0.6f), -1f),
+              "sub-1 m/s noisy bearing is suppressed (-1)");
+        check(near(MotionAxes.filterCourse(true, 90f, false, 0f), -1f),
+              "bearing without speed is suppressed (-1)");
+        check(near(MotionAxes.filterCourse(false, 90f, true, 8f), -1f),
+              "missing bearing reports -1");
+        check(near(MotionAxes.filterCourse(true, 275.5f, true, 1.5f), 275.5f),
+              "moving >= 1.0 m/s emits normalized true course");
+        check(near(MotionAxes.filterCourse(true, -15f, true, 5.0f), 345f),
+              "negative bearing wraps to [0, 360)");
     }
 
     public static void main(String[] args) {
@@ -195,6 +233,7 @@ public final class MotionAxesTest {
         testFoldablePortraitAndLandscapeGravity();
         testQuaternionRemap();
         testEnuToNwuAndCompassHeading();
+        testGnssCourseAndSpeedFilter();
         if (failures > 0) {
             System.err.println(failures + " failed");
             System.exit(1);

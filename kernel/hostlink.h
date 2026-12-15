@@ -178,6 +178,9 @@ void power(bool on);
 
 // How often iOS wants a motion sensor's samples (microseconds between them, 0: none).
 void sensor_interval(Sensor sensor, uint32_t us);
+// True once the guest has explicitly configured ReportInterval for `sensor`, storing the
+// latest interval (microseconds, 0: off) in *out_us.
+bool sensor_interval_of(Sensor sensor, uint32_t* out_us);
 
 // The picture: what the framebuffer shows now, BGRA8 or RGBA16F rows. The link
 // reads it between lock and unlock (lock: false if there is none), when it is told the

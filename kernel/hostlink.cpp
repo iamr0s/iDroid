@@ -71,8 +71,10 @@ std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
 std::atomic<void (*)()> g_scanout_unlock{nullptr};
 bool g_power = true;
 uint32_t g_sensor_us[kSensors + 1] = {};  // fallback when init() was not called (unit tests)
+uint32_t g_sensor_set_mask = 0;
 struct SharedSensorRates {
   std::atomic<uint32_t> us[kSensors + 1];
+  std::atomic<uint32_t> set_mask{0};
   std::atomic<uint32_t> gen{0};
 };
 SharedSensorRates* g_shared_sensors = nullptr;
@@ -418,11 +420,14 @@ void* listen_main(void*) {
 
 // ---- the battery ----
 
-constexpr uint32_t kBatteryMagic = 0x54424449;   // 'IDBT'
-constexpr uint32_t kLocationMagic = 0x434c4449;  // 'IDLC' (kernel/sensors.h)
+constexpr uint32_t kBatteryMagic = 0x54424449;         // 'IDBT'
+constexpr uint32_t kLocationMagic = 0x434c4449;        // 'IDLC' (kernel/sensors.h)
+constexpr uint32_t kLocationDemandMagic = 0x524c4449;  // 'IDLR' (server -> client: u32 magic, u32 active)
 std::mutex g_battery_fds_lock;
 int g_battery_listener = -1;
 int g_battery_client = -1;
+int g_battery_wake = -1;
+std::atomic<bool> g_battery_stop{false};
 
 bool valid_battery_report(const battery::Report& r) {
   return r.percent >= 0 && r.percent <= 100 &&
@@ -434,16 +439,41 @@ bool valid_battery_report(const battery::Report& r) {
          r.charge >= -1 && r.cycles >= -1;
 }
 
+void* battery_demand_watch(void* arg) {
+  const int wake = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  auto* gen = sensors::demand_generation();
+  if (!gen) return nullptr;
+  uint32_t seen = gen->load(std::memory_order_acquire);
+  while (!g_battery_stop.load(std::memory_order_acquire)) {
+    const uint32_t now = gen->load(std::memory_order_acquire);
+    if (now != seen) {
+      seen = now;
+      const uint64_t one = 1;
+      ssize_t w = write(wake, &one, sizeof one);
+      if (w < 0 && errno == EBADF) break;
+      continue;
+    }
+    shm::wait(gen, seen, -1);
+  }
+  return nullptr;
+}
+
 // The fuel gauge's readings, from one client at a time, for as long as the system runs.
 void* battery_main(void*) {
   const int ls = g_battery_listener;
+  const int wake = g_battery_wake;
   const uid_t uid = getuid();
   while (true) {
-    pollfd ready{ls, POLLIN, 0};
-    if (poll(&ready, 1, -1) < 0) {
+    pollfd accept_fds[2] = {{ls, POLLIN, 0}, {wake, POLLIN, 0}};
+    if (poll(accept_fds, wake >= 0 ? 2 : 1, -1) < 0) {
       if (errno == EINTR) continue;
       break;
     }
+    if (wake >= 0 && (accept_fds[1].revents & POLLIN)) {
+      uint64_t val = 0;
+      while (read(wake, &val, sizeof val) > 0) {}
+    }
+    if (!(accept_fds[0].revents & POLLIN)) continue;
     int fd;
     {
       // The listener is nonblocking so fork only waits for the descriptor
@@ -459,34 +489,67 @@ void* battery_main(void*) {
     ucred peer{};
     socklen_t len = sizeof peer;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
+      timeval tv{2, 0};
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+      int sent_demand = -1;
+      auto flush_demand = [&]() -> bool {
+        const int want = sensors::location_demand() ? 1 : 0;
+        if (want == sent_demand) return true;
+        uint32_t pkt[2] = {kLocationDemandMagic, static_cast<uint32_t>(want)};
+        if (!write_all(fd, pkt, sizeof pkt)) return false;
+        sent_demand = want;
+        return true;
+      };
       // Each record is its magic, then a body whose size the magic gives.
       static_assert(sizeof(sensors::Report) >= sizeof(battery::Report));
       uint8_t record[4 + sizeof(sensors::Report)];
       size_t have = 0, need = 4;
-      while (true) {
-        ssize_t r = recv(fd, record + have, need - have, 0);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        have += static_cast<size_t>(r);
-        if (have < need) continue;
-        uint32_t magic;
-        memcpy(&magic, record, 4);
-        if (need == 4) {
-          if (magic == kBatteryMagic) need += sizeof(battery::Report);
-          else if (magic == kLocationMagic) need += sizeof(sensors::Report);
-          else break;
-          continue;
-        }
-        have = 0;
-        need = 4;
-        if (magic == kBatteryMagic) {
-          battery::Report reading;
-          memcpy(&reading, record + 4, sizeof reading);
-          if (valid_battery_report(reading)) battery::report(reading);
-        } else {
-          sensors::Report report;
-          memcpy(&report, record + 4, sizeof report);
-          sensors::report_location(report);
+      if (flush_demand()) {
+        while (true) {
+          pollfd fds[2] = {{fd, POLLIN, 0}, {wake, POLLIN, 0}};
+          if (poll(fds, wake >= 0 ? 2 : 1, -1) < 0) {
+            if (errno == EINTR) continue;
+            break;
+          }
+          if (wake >= 0 && (fds[1].revents & POLLIN)) {
+            uint64_t val = 0;
+            while (read(wake, &val, sizeof val) > 0) {}
+            if (!flush_demand()) break;
+          }
+          if (!(fds[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+          bool closed = false;
+          while (true) {
+            ssize_t r = recv(fd, record + have, need - have, MSG_DONTWAIT);
+            if (r == 0) { closed = true; break; }
+            if (r < 0) {
+              if (errno == EINTR) continue;
+              if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+              closed = true;
+              break;
+            }
+            have += static_cast<size_t>(r);
+            if (have < need) continue;
+            uint32_t magic;
+            memcpy(&magic, record, 4);
+            if (need == 4) {
+              if (magic == kBatteryMagic) need += sizeof(battery::Report);
+              else if (magic == kLocationMagic) need += sizeof(sensors::Report);
+              else { closed = true; break; }
+              continue;
+            }
+            have = 0;
+            need = 4;
+            if (magic == kBatteryMagic) {
+              battery::Report reading;
+              memcpy(&reading, record + 4, sizeof reading);
+              if (valid_battery_report(reading)) battery::report(reading);
+            } else {
+              sensors::Report report;
+              memcpy(&report, record + 4, sizeof report);
+              sensors::report_location(report);
+            }
+          }
+          if (closed) break;
         }
       }
     }
@@ -494,9 +557,12 @@ void* battery_main(void*) {
     close(fd);
     g_battery_client = -1;
   }
+  g_battery_stop.store(true, std::memory_order_release);
+  sensors::wake_demand_watchers();
   std::lock_guard<std::mutex> hold(g_battery_fds_lock);
-  close(ls);
-  g_battery_listener = -1;
+  if (ls >= 0) close(ls);
+  if (wake >= 0) close(wake);
+  g_battery_listener = g_battery_wake = -1;
   return nullptr;
 }
 
@@ -1473,20 +1539,35 @@ void start() {
 bool serve_battery(const char* path) {
   int fd = listen_unix(path, "battery");
   if (fd < 0) return false;
+  int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  g_battery_stop.store(false, std::memory_order_release);
+  g_battery_listener = fd;
+  g_battery_wake = wake;
+  pthread_t wt{};
+  bool have_wt = false;
+  if (wake >= 0 && sensors::demand_generation()) {
+    if (create_host_thread(&wt, nullptr, battery_demand_watch,
+                           reinterpret_cast<void*>(static_cast<intptr_t>(wake))) == 0)
+      have_wt = true;
+  }
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  g_battery_listener = fd;
   int err = create_host_thread(&t, &attr, battery_main, nullptr);
   pthread_attr_destroy(&attr);
   if (err != 0) {
     logf("ikernel: battery link: cannot start listener: errno %d", err);
+    g_battery_stop.store(true, std::memory_order_release);
+    sensors::wake_demand_watchers();
+    if (have_wt) pthread_join(wt, nullptr);
+    if (wake >= 0) close(wake);
     close(fd);
-    g_battery_listener = -1;
+    g_battery_listener = g_battery_wake = -1;
     unlink(path);
     return false;
   }
+  if (have_wt) pthread_detach(wt);
   return true;
 }
 
@@ -1496,7 +1577,8 @@ void battery_after_fork(bool child) {
   if (child) {
     if (g_battery_client >= 0) close(g_battery_client);
     if (g_battery_listener >= 0) close(g_battery_listener);
-    g_battery_client = g_battery_listener = -1;
+    if (g_battery_wake >= 0) close(g_battery_wake);
+    g_battery_client = g_battery_listener = g_battery_wake = -1;
   }
   g_battery_fds_lock.unlock();
 }
@@ -1810,8 +1892,10 @@ void power(bool on) {
 
 void sensor_interval(Sensor sensor, uint32_t us) {
   if (sensor < 1 || sensor > kSensors) return;
+  const uint32_t bit = 1u << sensor;
   if (g_shared_sensors) {
     uint32_t prev = g_shared_sensors->us[sensor].exchange(us, std::memory_order_acq_rel);
+    g_shared_sensors->set_mask.fetch_or(bit, std::memory_order_release);
     if (prev != us) {
       g_shared_sensors->gen.fetch_add(1, std::memory_order_release);
       shm::futex_wake_all(&g_shared_sensors->gen);
@@ -1823,8 +1907,24 @@ void sensor_interval(Sensor sensor, uint32_t us) {
   }
   pthread_mutex_lock(&g_lock);
   g_sensor_us[sensor] = us;
+  g_sensor_set_mask |= bit;
   pthread_cond_broadcast(&g_cond);
   pthread_mutex_unlock(&g_lock);
+}
+
+bool sensor_interval_of(Sensor sensor, uint32_t* out_us) {
+  if (sensor < 1 || sensor > kSensors) return false;
+  const uint32_t bit = 1u << sensor;
+  if (g_shared_sensors) {
+    if (!(g_shared_sensors->set_mask.load(std::memory_order_acquire) & bit)) return false;
+    if (out_us) *out_us = g_shared_sensors->us[sensor].load(std::memory_order_acquire);
+    return true;
+  }
+  pthread_mutex_lock(&g_lock);
+  bool set = (g_sensor_set_mask & bit) != 0;
+  if (set && out_us) *out_us = g_sensor_us[sensor];
+  pthread_mutex_unlock(&g_lock);
+  return set;
 }
 
 void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {

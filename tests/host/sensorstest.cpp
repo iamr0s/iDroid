@@ -100,6 +100,17 @@ int main() {
   check(woke && wgen == 4 && wf.latitude > 31.23 && wf.latitude < 31.24,
         "wait_location wakes via futex on fresh report");
 
+  uint32_t dgen = 99;
+  check(!sensors::location_demand(&dgen) && dgen == 0, "location demand starts idle (gen 0)");
+  sensors::set_location_demand(false);
+  check(!sensors::location_demand(&dgen) && dgen == 0, "idempotent false demand keeps generation");
+  sensors::set_location_demand(true);
+  check(sensors::location_demand(&dgen) && dgen == 1, "enabling location demand advances generation");
+  sensors::set_location_demand(true);
+  check(sensors::location_demand(&dgen) && dgen == 1, "idempotent true demand keeps generation");
+  sensors::set_location_demand(false);
+  check(!sensors::location_demand(&dgen) && dgen == 2, "disabling location demand advances generation");
+
   if (failures) {
     printf("%d failed\n", failures);
     return 1;

@@ -9,6 +9,7 @@
 // it: the raw fix bypasses CoreLocation's authorization, so an app must ask locationd,
 // which answers as the user allowed.
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 namespace idroid::sensors {
@@ -52,5 +53,14 @@ bool location(Fix* out, uint32_t* generation, int64_t* age_ms);
 // then copies out the latest fix (0% idle CPU, sub-millisecond delivery).
 bool wait_location(uint32_t seen_generation, int timeout_ms, Fix* out, uint32_t* generation,
                    int64_t* age_ms);
+
+// Event-driven iOS Location Services demand (reported by guest/location via
+// sysctl("net.idroid.location.demand") when locationd clients/technologies start or stop),
+// forwarded over the battery link as 8-byte 'IDLR' records so Android only runs active GNSS
+// while iOS actually wants live fixes.
+void set_location_demand(bool active);
+bool location_demand(uint32_t* generation = nullptr);
+std::atomic<uint32_t>* demand_generation();
+void wake_demand_watchers();
 
 }  // namespace idroid::sensors

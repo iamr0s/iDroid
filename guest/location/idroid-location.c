@@ -15,11 +15,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #else
+typedef void* pthread_t;
+typedef long ssize_t;
 #define F_OK 0
 #define O_WRONLY 0x0001
 #define O_CREAT 0x0200
@@ -33,11 +36,15 @@ int* __error(void);
 
 int access(const char*, int);
 int open(const char*, int, ...);
+ssize_t read(int, void*, size_t);
 int close(int);
 unsigned int sleep(unsigned int);
 int sysctlbyname(const char*, void*, size_t*, void*, size_t);
 void* dlopen(const char*, int);
 void* dlsym(void*, const char*);
+char* strstr(const char*, const char*);
+int pthread_create(pthread_t*, const void*, void* (*)(void*), void*);
+int pthread_detach(pthread_t);
 #define isfinite(x) __builtin_isfinite(x)
 #endif
 
@@ -69,7 +76,13 @@ typedef void (*fn_pool_pop_t)(void*);
 typedef void (*fn_objc_rel_t)(void*);
 
 typedef void* (*msg_id0_t)(void*, void*);
+typedef void* (*msg_id_id_t)(void*, void*, void*);
+typedef void* (*msg_id_idx_t)(void*, void*, uintptr_t);
+typedef void* (*msg_id_cstr_t)(void*, void*, const char*);
 typedef void* (*msg_id_dbl_t)(void*, void*, double);
+typedef uintptr_t (*msg_uint0_t)(void*, void*);
+typedef int (*msg_int0_t)(void*, void*);
+typedef const char* (*msg_cstr0_t)(void*, void*);
 typedef uint8_t (*msg_bool0_t)(void*, void*);
 typedef uint8_t (*msg_bool_sel_t)(void*, void*, void*);
 typedef void (*msg_void0_t)(void*, void*);
@@ -77,6 +90,12 @@ typedef void (*msg_void_bool_t)(void*, void*, uint8_t);
 typedef void (*msg_void_id_t)(void*, void*, void*);
 typedef void* (*msg_init_loc_t)(void*, void*, CLLocationCoordinate2D, double, double, double,
                                 double, double, void*);
+
+typedef uint32_t (*fn_notify_reg_fd_t)(const char*, int*, int, int*);
+typedef uint32_t (*fn_notify_get_state_t)(int, uint64_t*);
+typedef void* (*fn_cl_copy0_t)(void);
+
+#define kNotifyReuse 1
 
 static struct {
   fn_get_class_t get_class;
@@ -90,6 +109,7 @@ static struct {
   void* cls_loc_mgr;
   void* cls_loc;
   void* cls_date;
+  void* cls_str;
 
   void* sel_new;
   void* sel_alloc;
@@ -104,7 +124,26 @@ static struct {
   void* sel_flush;
   void* sel_start;
   void* sel_stop;
+  void* sel_str_utf8;
+  void* sel_utf8;
+  void* sel_count;
+  void* sel_all_keys;
+  void* sel_obj_at;
+  void* sel_obj_for_key;
+  void* sel_bool_val;
+  void* sel_int_val;
 } g_rt;
+
+static struct {
+  fn_notify_reg_fd_t reg_fd;
+  fn_notify_get_state_t get_state;
+  fn_cl_copy0_t copy_techs;
+  fn_cl_copy0_t copy_apps;
+  int notify_fd;
+  int tok_statusbar;
+  int tok_tech;
+  int tok_apps;
+} g_demand = {NULL, NULL, NULL, NULL, -1, -1, -1, -1};
 
 static int init_runtime(void) {
   void* h_objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
@@ -124,6 +163,7 @@ static int init_runtime(void) {
   g_rt.cls_loc_mgr = g_rt.get_class("CLLocationManager");
   g_rt.cls_loc = g_rt.get_class("CLLocation");
   g_rt.cls_date = g_rt.get_class("NSDate");
+  g_rt.cls_str = g_rt.get_class("NSString");
   if (!g_rt.cls_sim_mgr || !g_rt.cls_loc_mgr || !g_rt.cls_loc || !g_rt.cls_date) return 0;
 
   g_rt.sel_new = g_rt.sel("new");
@@ -140,10 +180,125 @@ static int init_runtime(void) {
   g_rt.sel_flush = g_rt.sel("flush");
   g_rt.sel_start = g_rt.sel("startLocationSimulation");
   g_rt.sel_stop = g_rt.sel("stopLocationSimulation");
+  g_rt.sel_str_utf8 = g_rt.sel("stringWithUTF8String:");
+  g_rt.sel_utf8 = g_rt.sel("UTF8String");
+  g_rt.sel_count = g_rt.sel("count");
+  g_rt.sel_all_keys = g_rt.sel("allKeys");
+  g_rt.sel_obj_at = g_rt.sel("objectAtIndex:");
+  g_rt.sel_obj_for_key = g_rt.sel("objectForKey:");
+  g_rt.sel_bool_val = g_rt.sel("boolValue");
+  g_rt.sel_int_val = g_rt.sel("intValue");
+
+  void* h_sys = dlopen("/usr/lib/libSystem.B.dylib", RTLD_NOW);
+  if (h_sys) {
+    g_demand.reg_fd = (fn_notify_reg_fd_t)dlsym(h_sys, "notify_register_file_descriptor");
+    g_demand.get_state = (fn_notify_get_state_t)dlsym(h_sys, "notify_get_state");
+  }
+  g_demand.copy_techs = (fn_cl_copy0_t)dlsym(h_cl, "CLCopyTechnologiesInUse");
+  g_demand.copy_apps = (fn_cl_copy0_t)dlsym(h_cl, "CLCopyAppsUsingLocation");
 
   msg_bool_sel_t inst_resp = (msg_bool_sel_t)g_rt.msg_send;
   if (!inst_resp(g_rt.cls_sim_mgr, g_rt.sel_inst_responds, g_rt.sel_append)) return 0;
   return 1;
+}
+
+static uint32_t query_location_demand(void) {
+  if (g_demand.get_state && g_demand.tok_statusbar != -1) {
+    uint64_t sb = 0;
+    if (g_demand.get_state(g_demand.tok_statusbar, &sb) == 0 && sb != 0) return 1u;
+  }
+  void* pool = g_rt.pool_push ? g_rt.pool_push() : NULL;
+  uint32_t active = 0u;
+  msg_uint0_t u0 = (msg_uint0_t)g_rt.msg_send;
+
+  if (g_demand.copy_techs) {
+    void* techs = g_demand.copy_techs();
+    if (techs) {
+      if (u0(techs, g_rt.sel_count) > 0) active = 1u;
+      if (g_rt.release) g_rt.release(techs);
+    }
+  }
+  if (!active && g_demand.copy_apps && g_rt.cls_str) {
+    void* apps = g_demand.copy_apps();
+    if (apps) {
+      msg_id0_t id0 = (msg_id0_t)g_rt.msg_send;
+      msg_id_idx_t id_at = (msg_id_idx_t)g_rt.msg_send;
+      msg_id_id_t id_key = (msg_id_id_t)g_rt.msg_send;
+      msg_id_cstr_t mk_str = (msg_id_cstr_t)g_rt.msg_send;
+      msg_bool_sel_t resp = (msg_bool_sel_t)g_rt.msg_send;
+      msg_cstr0_t cstr0 = (msg_cstr0_t)g_rt.msg_send;
+      msg_bool0_t b0 = (msg_bool0_t)g_rt.msg_send;
+      msg_int0_t i0 = (msg_int0_t)g_rt.msg_send;
+
+      void* k_in_use = mk_str(g_rt.cls_str, g_rt.sel_str_utf8, "LocationServicesInUse");
+      void* k_level = mk_str(g_rt.cls_str, g_rt.sel_str_utf8, "InUseLevel");
+      void* keys = resp(apps, g_rt.sel_responds, g_rt.sel_all_keys)
+                       ? id0(apps, g_rt.sel_all_keys)
+                       : NULL;
+      uintptr_t n = keys ? u0(keys, g_rt.sel_count) : 0;
+      for (uintptr_t i = 0; i < n; ++i) {
+        void* key = id_at(keys, g_rt.sel_obj_at, i);
+        if (!key) continue;
+        if (resp(key, g_rt.sel_responds, g_rt.sel_utf8)) {
+          const char* ks = cstr0(key, g_rt.sel_utf8);
+          if (ks && strstr(ks, "idroid-location")) continue;
+        }
+        void* info = id_key(apps, g_rt.sel_obj_for_key, key);
+        if (!info || !resp(info, g_rt.sel_responds, g_rt.sel_obj_for_key)) continue;
+        void* v_use = k_in_use ? id_key(info, g_rt.sel_obj_for_key, k_in_use) : NULL;
+        if (v_use && resp(v_use, g_rt.sel_responds, g_rt.sel_bool_val) &&
+            b0(v_use, g_rt.sel_bool_val)) {
+          active = 1u;
+          break;
+        }
+        void* v_lvl = k_level ? id_key(info, g_rt.sel_obj_for_key, k_level) : NULL;
+        if (v_lvl && resp(v_lvl, g_rt.sel_responds, g_rt.sel_int_val) &&
+            i0(v_lvl, g_rt.sel_int_val) > 0) {
+          active = 1u;
+          break;
+        }
+      }
+      if (g_rt.release) g_rt.release(apps);
+    }
+  }
+  if (pool && g_rt.pool_pop) g_rt.pool_pop(pool);
+  return active;
+}
+
+static void* demand_watch_main(void* unused) {
+  (void)unused;
+  uint32_t last = 0xffffffffu;
+  for (;;) {
+    uint32_t cur = query_location_demand();
+    if (cur != last) {
+      if (sysctlbyname("net.idroid.location.demand", NULL, NULL, &cur, sizeof cur) == 0)
+        last = cur;
+    }
+    int fired = 0;
+    ssize_t r = read(g_demand.notify_fd, &fired, sizeof fired);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+  }
+  return NULL;
+}
+
+static void start_demand_watcher(void) {
+  if (!g_demand.reg_fd) return;
+  int fd = -1;
+  int flags = 0;
+  if (g_demand.reg_fd("com.apple.locationd.statusbar", &fd, flags, &g_demand.tok_statusbar) == 0 &&
+      fd >= 0) {
+    flags = kNotifyReuse;
+  }
+  if (g_demand.reg_fd("com.apple.locationd.techstatus", &fd, flags, &g_demand.tok_tech) == 0 &&
+      fd >= 0) {
+    flags = kNotifyReuse;
+  }
+  (void)g_demand.reg_fd("com.apple.locationd.appstatus", &fd, flags, &g_demand.tok_apps);
+  if (fd < 0) return;
+  g_demand.notify_fd = fd;
+  pthread_t t;
+  if (pthread_create(&t, NULL, demand_watch_main, NULL) == 0) pthread_detach(t);
 }
 
 static void enable_once(void) {
@@ -224,8 +379,11 @@ int main(void) {
   msg_void_id_t vid = (msg_void_id_t)g_rt.msg_send;
 
   void* sim = id0(g_rt.cls_sim_mgr, g_rt.sel_new);
+  enable_once();
   if (outer_pool && g_rt.pool_pop) g_rt.pool_pop(outer_pool);
   if (!sim) return 0;
+
+  start_demand_watcher();
 
   uint32_t sent = 0;
   uint32_t wait_gen = 0;

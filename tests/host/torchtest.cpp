@@ -57,6 +57,9 @@ void report(const Report&) {}
 }  // namespace battery
 namespace sensors {
 void report_location(const Report&) {}
+bool location_demand(uint32_t* gen) { if (gen) *gen = 0; return false; }
+std::atomic<uint32_t>* demand_generation() { return nullptr; }
+void wake_demand_watchers() {}
 }  // namespace sensors
 namespace wifi {
 void report(const Report&) {}
