@@ -80,6 +80,7 @@ final class Kernel {
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if (current == Device.PHONE && video == null)
                 video = VideoDecoderLink.reattach(home(c));
+            if (current.ios()) HostVideoEncoder.getInstance().start();
             return State.RUNNING;
         }
         synchronized (bootLock) {
@@ -122,6 +123,7 @@ final class Kernel {
         if (device.ios()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
+            HostVideoEncoder.getInstance().start();
         }
         // Read once so a change during startup takes effect on the next boot.
         boolean camera = device != Device.PHONE || !safe && c.getSharedPreferences("panel", Context.MODE_PRIVATE)

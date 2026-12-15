@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <string>
 #include <string_view>
@@ -40,6 +42,7 @@
 #include "identity.h"
 #include "iokit.h"
 #include "torch.h"
+#include "venc_shm.h"
 #include "wifi.h"
 #include "darwin.h"
 #include "download.h"
@@ -2286,6 +2289,404 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // is a setter, not a query for an existing quarantine attribute.
         if (call == 181) return Sys::ok();
         return Sys::fail(d::ENOATTR_);     // no quarantine attribute on proc/file
+      }
+      if (policy && strcmp(policy, "iDroidVT") == 0) {
+        struct VtShmSession {
+          pthread_mutex_t io_mtx = PTHREAD_MUTEX_INITIALIZER;
+          bool used = false;
+          int sock_fd = -1;
+          int req_efd = -1;
+          int done_efd = -1;
+          uint64_t guest_va = 0;
+          uint64_t map_len = 0;
+        };
+        static pthread_mutex_t vt_shm_mtx = PTHREAD_MUTEX_INITIALIZER;
+        static VtShmSession vt_shm_table[16]{};
+
+        if (call == 10) {  // VT_SHM_OPEN
+          IdroidVtShmOpenArgs args{};
+          if (!a[2] || !vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          memcpy(&args, gp<uint8_t>(a[2]), sizeof args);
+
+          int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+          if (s < 0) return Sys::fail(d::EIO_);
+          sockaddr_un addr{};
+          addr.sun_family = AF_UNIX;
+          addr.sun_path[0] = '\0';
+          constexpr size_t kNameLen = sizeof(IDROID_VENC_SOCK_NAME) - 1;
+          memcpy(addr.sun_path + 1, IDROID_VENC_SOCK_NAME, kNameLen);
+          socklen_t alen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + kNameLen);
+          if (connect(s, reinterpret_cast<sockaddr*>(&addr), alen) != 0) {
+            close(s);
+            return Sys::fail(d::ECONNREFUSED_);
+          }
+          ucred peer{};
+          socklen_t plen = sizeof(peer);
+          if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &peer, &plen) != 0 || peer.uid != getuid()) {
+            close(s);
+            return Sys::fail(d::EACCES_);
+          }
+          IdroidVencHello hello{IDROID_VENC_HELLO_MAGIC, args.width, args.height, args.fps,
+                                args.bitrate, args.codec_fourcc};
+          if (send(s, &hello, sizeof hello, MSG_NOSIGNAL) != sizeof hello) {
+            close(s);
+            return Sys::fail(d::EIO_);
+          }
+          IdroidVencReply rep{-1, 0};
+          iovec iov{&rep, sizeof rep};
+          alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 3)] = {};
+          msghdr msg{};
+          msg.msg_iov = &iov;
+          msg.msg_iovlen = 1;
+          msg.msg_control = cbuf;
+          msg.msg_controllen = sizeof cbuf;
+          ssize_t nr;
+          do {
+            nr = recvmsg(s, &msg, MSG_CMSG_CLOEXEC);
+          } while (nr < 0 && errno == EINTR);
+          int fds[3] = {-1, -1, -1};
+          for (cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+                cm->cmsg_len >= CMSG_LEN(sizeof(int) * 3)) {
+              memcpy(fds, CMSG_DATA(cm), sizeof fds);
+              break;
+            }
+          }
+          auto close_fds = [&] {
+            for (int fd : fds) if (fd >= 0) close(fd);
+            close(s);
+          };
+          if (nr != sizeof rep || rep.status != 0 || rep.total_shm_bytes < sizeof(IdroidVencShmHeader) ||
+              fds[0] < 0 || fds[1] < 0 || fds[2] < 0) {
+            close_fds();
+            return Sys::fail(d::ENOTSUP_);
+          }
+          uint64_t map_len = vm::round_up(rep.total_shm_bytes);
+          uint64_t gva = vm::allocate(map_len, vm::kAllocHint);
+          if (!gva) {
+            close_fds();
+            return Sys::fail(d::ENOMEM_);
+          }
+          void* mr = mmap(reinterpret_cast<void*>(gva), rep.total_shm_bytes,
+                          PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fds[0], 0);
+          close(fds[0]);
+          fds[0] = -1;
+          if (mr == MAP_FAILED) {
+            vm::release(gva, map_len);
+            close_fds();
+            return Sys::fail(d::ENOMEM_);
+          }
+          vm::mark(gva, map_len, true);
+
+          int slot_idx = -1;
+          pthread_mutex_lock(&vt_shm_mtx);
+          for (int i = 0; i < 16; ++i) {
+            if (!vt_shm_table[i].used) {
+              vt_shm_table[i].used = true;
+              vt_shm_table[i].sock_fd = s;
+              vt_shm_table[i].req_efd = fds[1];
+              vt_shm_table[i].done_efd = fds[2];
+              vt_shm_table[i].guest_va = gva;
+              vt_shm_table[i].map_len = map_len;
+              slot_idx = i;
+              break;
+            }
+          }
+          pthread_mutex_unlock(&vt_shm_mtx);
+          if (slot_idx < 0) {
+            vm::release(gva, map_len);
+            close_fds();
+            return Sys::fail(d::ENOMEM_);
+          }
+          args.handle_out = slot_idx;
+          args.guest_va_out = gva;
+          args.total_bytes_out = rep.total_shm_bytes;
+          memcpy(gp<uint8_t>(a[2]), &args, sizeof args);
+          return Sys::ok(0);
+        }
+        if (call == 11) {  // VT_SHM_ENCODE_WAIT
+          int32_t handle = -1;
+          if (!a[2] || !vm::range_in_guest(a[2], sizeof handle)) return Sys::fail(d::EFAULT_);
+          memcpy(&handle, gp<uint8_t>(a[2]), sizeof handle);
+          if (handle < 0 || handle >= 16) return Sys::fail(d::EBADF_);
+          VtShmSession& sess = vt_shm_table[handle];
+          pthread_mutex_lock(&sess.io_mtx);
+          pthread_mutex_lock(&vt_shm_mtx);
+          int req_efd = sess.used ? sess.req_efd : -1;
+          int done_efd = sess.used ? sess.done_efd : -1;
+          pthread_mutex_unlock(&vt_shm_mtx);
+          if (req_efd < 0 || done_efd < 0) {
+            pthread_mutex_unlock(&sess.io_mtx);
+            return Sys::fail(d::EBADF_);
+          }
+          uint64_t one = 1;
+          if (write(req_efd, &one, sizeof one) != sizeof one) {
+            pthread_mutex_unlock(&sess.io_mtx);
+            return Sys::fail(d::EIO_);
+          }
+          pollfd pfd{done_efd, POLLIN, 0};
+          int pr;
+          do {
+            pr = poll(&pfd, 1, 2500);
+          } while (pr < 0 && errno == EINTR);
+          if (pr <= 0 || !(pfd.revents & POLLIN)) {
+            pthread_mutex_unlock(&sess.io_mtx);
+            return Sys::fail(d::ETIMEDOUT_);
+          }
+          uint64_t ack = 0;
+          ssize_t rd = read(done_efd, &ack, sizeof ack);
+          pthread_mutex_unlock(&sess.io_mtx);
+          if (rd != sizeof ack) return Sys::fail(d::EIO_);
+          return Sys::ok(0);
+        }
+        if (call == 12) {  // VT_SHM_CLOSE
+          int32_t handle = -1;
+          if (!a[2] || !vm::range_in_guest(a[2], sizeof handle)) return Sys::fail(d::EFAULT_);
+          memcpy(&handle, gp<uint8_t>(a[2]), sizeof handle);
+          if (handle >= 0 && handle < 16) {
+            VtShmSession& sess = vt_shm_table[handle];
+            pthread_mutex_lock(&sess.io_mtx);
+            pthread_mutex_lock(&vt_shm_mtx);
+            bool active = sess.used;
+            int sock_fd = sess.sock_fd;
+            int req_efd = sess.req_efd;
+            int done_efd = sess.done_efd;
+            uint64_t guest_va = sess.guest_va;
+            uint64_t map_len = sess.map_len;
+            if (active) {
+              sess.used = false;
+              sess.sock_fd = -1;
+              sess.req_efd = -1;
+              sess.done_efd = -1;
+              sess.guest_va = 0;
+              sess.map_len = 0;
+            }
+            pthread_mutex_unlock(&vt_shm_mtx);
+            if (active) {
+              auto* hdr = reinterpret_cast<IdroidVencShmHeader*>(guest_va);
+              hdr->closing.store(1, std::memory_order_release);
+              uint64_t one = 1;
+              (void)write(req_efd, &one, sizeof one);
+              close(req_efd);
+              close(done_efd);
+              close(sock_fd);
+              vm::release(guest_va, map_len);
+            }
+            pthread_mutex_unlock(&sess.io_mtx);
+          }
+          return Sys::ok(0);
+        }
+        if (call == 2) {
+          if (a[2] && vm::range_in_guest(a[2], 1)) {
+            char msg[512]{};
+            const char* src = gstr(a[2]);
+            size_t i = 0;
+            for (; i + 1 < sizeof msg && vm::range_in_guest(a[2] + i, 1); ++i) {
+              char ch = src[i];
+              if (!ch) break;
+              msg[i] = ch;
+            }
+            while (i > 0 && (msg[i - 1] == '\n' || msg[i - 1] == '\r')) msg[--i] = 0;
+            if (i > 0) logf("idroid-vt (pid %d %s): %s", proc::self_pid(), g_exe_path, msg);
+          }
+          return Sys::ok();
+        }
+        if (call == 1) {
+          struct VtHookBatch {
+            uint64_t count;
+            uint64_t entries_addr;
+          };
+          struct VtHookEntry {
+            uint64_t target_va;
+            uint64_t replace_va;
+            uint64_t orig_va;
+          };
+          VtHookBatch batch{};
+          if (!vm::range_in_guest(a[2], sizeof batch)) return Sys::fail(d::EFAULT_);
+          memcpy(&batch, gp<uint8_t>(a[2]), sizeof batch);
+          if (batch.count == 0 || batch.count > 64) return Sys::fail(d::EINVAL_);
+          size_t entries_bytes = static_cast<size_t>(batch.count) * sizeof(VtHookEntry);
+          if (!vm::range_in_guest(batch.entries_addr, entries_bytes)) return Sys::fail(d::EFAULT_);
+
+          VtHookEntry entries[64]{};
+          memcpy(entries, gp<uint8_t>(batch.entries_addr), entries_bytes);
+
+          auto strip_pac = [](uint64_t p) -> uint64_t {
+            return p & 0x00007FFFFFFFFFFFULL;
+          };
+          auto encode_b_rel = [](uint64_t from, uint64_t to, uint32_t* out) -> bool {
+            int64_t delta = static_cast<int64_t>(to - from);
+            if ((delta & 3) != 0) return false;
+            int64_t rel = delta >> 2;
+            if (rel < -(1LL << 25) || rel >= (1LL << 25)) return false;
+            *out = 0x14000000u | (static_cast<uint32_t>(rel) & 0x03FFFFFFu);
+            return true;
+          };
+          auto alloc_near_rx_page = [](uint64_t target) -> uint64_t {
+            constexpr uint64_t kSpan = 0x07800000ULL;
+            uint64_t up_start = vm::round_up(target + 4);
+            if (up_start < vm::kGuestLo) up_start = vm::kGuestLo;
+            uint64_t up_end = target + kSpan;
+            if (up_end > vm::kNestingStart) up_end = vm::kNestingStart;
+            for (uint64_t p = up_start; p + vm::kPage <= up_end; p += vm::kPage) {
+              if (!vm::is_free(p, vm::kPage)) continue;
+              void* m = mmap(reinterpret_cast<void*>(p), vm::kPage, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+              if (m == MAP_FAILED) continue;
+              memset(m, 0, vm::kPage);
+              if (mprotect(m, vm::kPage, PROT_READ | PROT_EXEC) != 0) {
+                mmap(m, vm::kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+                continue;
+              }
+              vm::mark(p, vm::kPage, true);
+              return p;
+            }
+            uint64_t dn_end = (target > kSpan) ? (target - kSpan) : vm::kGuestLo;
+            if (dn_end < vm::kGuestLo) dn_end = vm::kGuestLo;
+            uint64_t dn_start = vm::round_down(target);
+            if (dn_start >= dn_end + vm::kPage) {
+              for (uint64_t p = dn_start - vm::kPage; p >= dn_end; p -= vm::kPage) {
+                if (vm::is_free(p, vm::kPage)) {
+                  void* m = mmap(reinterpret_cast<void*>(p), vm::kPage, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                  if (m != MAP_FAILED) {
+                    memset(m, 0, vm::kPage);
+                    if (mprotect(m, vm::kPage, PROT_READ | PROT_EXEC) == 0) {
+                      vm::mark(p, vm::kPage, true);
+                      return p;
+                    }
+                    mmap(m, vm::kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+                  }
+                }
+                if (p < dn_end + vm::kPage) break;
+              }
+            }
+            return 0;
+          };
+
+          uint64_t cur_island = 0;
+          uint32_t island_slots = 0;
+          uint32_t hooked = 0;
+
+          for (uint64_t i = 0; i < batch.count; ++i) {
+            uint64_t tva = strip_pac(entries[i].target_va);
+            uint64_t rva = strip_pac(entries[i].replace_va);
+            entries[i].orig_va = 0;
+            if (!tva || !rva || (tva & 3) != 0 || (rva & 3) != 0 ||
+                !vm::range_in_guest(tva, 8) || !vm::range_in_guest(rva, 4)) {
+              continue;
+            }
+            bool dup = false;
+            for (uint64_t j = 0; j < i; ++j) {
+              if (strip_pac(entries[j].target_va) == tva && entries[j].orig_va != 0) {
+                entries[i].orig_va = entries[j].orig_va;
+                ++hooked;
+                dup = true;
+                break;
+              }
+            }
+            if (dup) continue;
+
+            uint32_t b_to_stub = 0;
+            if (!cur_island || island_slots >= (vm::kPage / 64) ||
+                !encode_b_rel(tva, cur_island + static_cast<uint64_t>(island_slots) * 64ULL, &b_to_stub)) {
+              cur_island = alloc_near_rx_page(tva);
+              island_slots = 0;
+              if (!cur_island || !encode_b_rel(tva, cur_island, &b_to_stub)) continue;
+            }
+
+            uint64_t slot_va = cur_island + static_cast<uint64_t>(island_slots) * 64ULL;
+            uint32_t orig_insn = 0;
+            memcpy(&orig_insn, reinterpret_cast<const void*>(tva), 4);
+
+            alignas(8) uint8_t slot_buf[64]{};
+            auto* sw = reinterpret_cast<uint32_t*>(slot_buf);
+            sw[0] = 0x58000000u | (2u << 5) | 16u;  // ldr x16, [pc, #8]
+            sw[1] = 0xD61F0200u;                    // br x16
+            memcpy(slot_buf + 8, &rva, 8);
+
+            uint32_t* ow = sw + 4;
+            uint8_t* ob = slot_buf + 16;
+            uint64_t next_va = tva + 4;
+
+            if ((orig_insn & 0xFC000000u) == 0x14000000u) {
+              int64_t imm26 = static_cast<int32_t>(orig_insn << 6) >> 6;
+              uint64_t dest = tva + static_cast<uint64_t>(imm26 * 4);
+              ow[0] = 0x58000000u | (2u << 5) | 16u;
+              ow[1] = 0xD61F0200u;
+              memcpy(ob + 8, &dest, 8);
+            } else if ((orig_insn & 0xFC000000u) == 0x94000000u) {
+              int64_t imm26 = static_cast<int32_t>(orig_insn << 6) >> 6;
+              uint64_t dest = tva + static_cast<uint64_t>(imm26 * 4);
+              ow[0] = 0x58000000u | (4u << 5) | 16u;
+              ow[1] = 0xD63F0200u;
+              ow[2] = 0x58000000u | (4u << 5) | 16u;
+              ow[3] = 0xD61F0200u;
+              memcpy(ob + 16, &dest, 8);
+              memcpy(ob + 24, &next_va, 8);
+            } else if ((orig_insn & 0x1F000000u) == 0x10000000u) {
+              bool is_adrp = (orig_insn & 0x80000000u) != 0;
+              uint32_t rd = orig_insn & 0x1Fu;
+              int64_t immlo = (orig_insn >> 29) & 3u;
+              int64_t immhi = static_cast<int32_t>((orig_insn >> 5) & 0x7FFFFu);
+              if (immhi & (1LL << 18)) immhi -= (1LL << 19);
+              int64_t imm21 = (immhi << 2) | immlo;
+              uint64_t val = is_adrp ? ((tva & ~0xFFFull) + static_cast<uint64_t>(imm21 * 4096LL))
+                                     : (tva + static_cast<uint64_t>(imm21));
+              uint32_t tmp = (rd == 16u) ? 17u : 16u;
+              ow[0] = (rd == 31u) ? 0xD503201Fu : (0x58000000u | (4u << 5) | rd);
+              ow[1] = 0x58000000u | (5u << 5) | tmp;
+              ow[2] = 0xD61F0000u | (tmp << 5);
+              ow[3] = 0xD503201Fu;
+              memcpy(ob + 16, &val, 8);
+              memcpy(ob + 24, &next_va, 8);
+            } else if ((orig_insn & 0xFF000010u) == 0x54000000u ||
+                       (orig_insn & 0x7E000000u) == 0x34000000u ||
+                       (orig_insn & 0x7E000000u) == 0x36000000u) {
+              uint64_t branch_dest = 0;
+              uint32_t rewritten = 0;
+              if ((orig_insn & 0x7E000000u) == 0x36000000u) {
+                int64_t imm14 = static_cast<int32_t>((orig_insn >> 5) & 0x3FFFu);
+                if (imm14 & (1LL << 13)) imm14 -= (1LL << 14);
+                branch_dest = tva + static_cast<uint64_t>(imm14 * 4);
+                rewritten = (orig_insn & 0xFFF8001Fu) | (4u << 5);
+              } else {
+                int64_t imm19 = static_cast<int32_t>((orig_insn >> 5) & 0x7FFFFu);
+                if (imm19 & (1LL << 18)) imm19 -= (1LL << 19);
+                branch_dest = tva + static_cast<uint64_t>(imm19 * 4);
+                rewritten = (orig_insn & 0xFF00001Fu) | (4u << 5);
+              }
+              ow[0] = rewritten;
+              ow[1] = 0x58000000u | (5u << 5) | 16u;
+              ow[2] = 0xD61F0200u;
+              ow[3] = 0xD503201Fu;
+              ow[4] = 0x58000000u | (4u << 5) | 16u;
+              ow[5] = 0xD61F0200u;
+              memcpy(ob + 24, &next_va, 8);
+              memcpy(ob + 32, &branch_dest, 8);
+            } else {
+              ow[0] = orig_insn;
+              ow[1] = 0x58000000u | (3u << 5) | 16u;
+              ow[2] = 0xD61F0200u;
+              ow[3] = 0xD503201Fu;
+              memcpy(ob + 16, &next_va, 8);
+            }
+
+            if (!vm::write_code(slot_va, slot_buf, sizeof slot_buf)) continue;
+            if (!vm::write_code(tva, &b_to_stub, 4)) continue;
+
+            entries[i].orig_va = slot_va + 16ULL;
+            ++island_slots;
+            ++hooked;
+          }
+
+          memcpy(gp<uint8_t>(batch.entries_addr), entries, entries_bytes);
+          logf("ikernel: iDroidVT hooked %u/%llu VideoToolbox exports in pid %d (%s) island=%#llx",
+               hooked, (unsigned long long)batch.count, proc::self_pid(), g_exe_path,
+               (unsigned long long)cur_island);
+          return Sys::ok(hooked);
+        }
+        return Sys::fail(d::ENOSYS_);
       }
       ILOG(kMissing, "__mac_syscall %s %u", policy ? policy : "?", call);
       return Sys::fail(d::ENOSYS_);
