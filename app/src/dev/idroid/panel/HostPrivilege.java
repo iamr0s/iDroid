@@ -599,6 +599,7 @@ final class HostPrivilege {
                 grantRuntimePermissions(appContext);
                 resolveBluetoothMac(appContext);
                 WifiLink.refresh();
+                HostBluetooth.refreshFromHost();
                 notifyListeners();
             } finally {
                 syncingPrivilege.set(false);

@@ -1241,7 +1241,7 @@ void report(const Report& r) {
 
     g_shared->generation.fetch_add(1, std::memory_order_release);
 
-    if (!first) {
+    {
       bool prev_assoc = prev.powered && prev.associated;
       bool now_assoc = now_eff.powered && now_eff.associated;
       if (prev.powered != now_eff.powered) {

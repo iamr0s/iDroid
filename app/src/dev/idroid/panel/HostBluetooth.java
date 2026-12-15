@@ -410,6 +410,31 @@ final class HostBluetooth {
         if (t != null) t.start();
     }
 
+    private volatile long lastHostRefreshMs;
+
+    /**
+     * Asynchronously reconciles host Bluetooth adapter power and bonded/connected devices
+     * (e.g. on foreground resume or privilege ready), debounced to avoid redundant work.
+     */
+    static void refreshFromHost() {
+        HostBluetooth inst = instance;
+        if (inst == null || !inst.running) return;
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - inst.lastHostRefreshMs < 1000L) return;
+        inst.lastHostRefreshMs = now;
+        new Thread(() -> {
+            if (!inst.running) return;
+            try {
+                if (HostPrivilege.isAvailable()) {
+                    inst.virtualPowerOverride = null;
+                }
+                inst.refreshBondedDevices(true);
+                inst.broadcastAdapterState();
+            } catch (Throwable ignored) {
+            }
+        }, "bt-host-sync").start();
+    }
+
     void onPermissionsGranted() {
         if (!running) return;
         initProfileProxies();

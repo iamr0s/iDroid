@@ -121,7 +121,9 @@ final class WifiLink {
     private ConnectivityManager.NetworkCallback networkCallback;
     private ConnectivityManager.NetworkCallback specifierCallback;
     private BroadcastReceiver receiver;
+    private Object scanResultsCallback;
     private WifiManager.MulticastLock multicastLock;
+    private volatile long lastAsyncRefreshMs;
 
     private WifiLink(Context c) {
         app = c;
@@ -151,6 +153,25 @@ final class WifiLink {
             cur = instance;
         }
         if (cur != null) cur.publishIfStarted();
+    }
+
+    /**
+     * Asynchronously reconciles host Wi-Fi state and scan cache (e.g. on foreground resume),
+     * off the UI thread and debounced to avoid redundant work.
+     */
+    static void refreshAsync() {
+        WifiLink cur;
+        synchronized (WifiLink.class) {
+            cur = instance;
+        }
+        if (cur == null) return;
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - cur.lastAsyncRefreshMs < 1000L) return;
+        cur.lastAsyncRefreshMs = now;
+        new Thread(() -> {
+            cur.publishIfStarted();
+            cur.publishScansIfStarted();
+        }, "wifi-host-sync").start();
     }
 
     /** Connects to an OEM head unit's 5GHz Wireless CarPlay SoftAP while keeping 5G/VPN default WAN. */
@@ -243,6 +264,25 @@ final class WifiLink {
         else
             app.registerReceiver(r, filter);
 
+        Object scanCb = null;
+        if (Build.VERSION.SDK_INT >= 30) {
+            WifiManager wm = app.getSystemService(WifiManager.class);
+            if (wm != null) {
+                try {
+                    WifiManager.ScanResultsCallback cb = new WifiManager.ScanResultsCallback() {
+                        @Override
+                        public void onScanResultsAvailable() {
+                            publishScansIfStarted();
+                        }
+                    };
+                    wm.registerScanResultsCallback(
+                            cmd -> new Thread(cmd, "wifi-scan-cb").start(), cb);
+                    scanCb = cb;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
         Thread t;
         Thread bt;
         synchronized (lock) {
@@ -251,9 +291,19 @@ final class WifiLink {
                     app.unregisterReceiver(r);
                 } catch (IllegalArgumentException ignored) {
                 }
+                if (Build.VERSION.SDK_INT >= 30 && scanCb instanceof WifiManager.ScanResultsCallback) {
+                    WifiManager wm = app.getSystemService(WifiManager.class);
+                    if (wm != null) {
+                        try {
+                            wm.unregisterScanResultsCallback((WifiManager.ScanResultsCallback) scanCb);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
                 return;
             }
             receiver = r;
+            scanResultsCallback = scanCb;
             t = new Thread(() -> run(gen), "wifi-link");
             bt = new Thread(() -> runBindServer(gen), "wifi-bind-server");
             worker = t;
@@ -289,6 +339,17 @@ final class WifiLink {
             specifierCallback = null;
             r = receiver;
             receiver = null;
+            Object scb = scanResultsCallback;
+            scanResultsCallback = null;
+            if (Build.VERSION.SDK_INT >= 30 && scb instanceof WifiManager.ScanResultsCallback) {
+                WifiManager wm = app.getSystemService(WifiManager.class);
+                if (wm != null) {
+                    try {
+                        wm.unregisterScanResultsCallback((WifiManager.ScanResultsCallback) scb);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
             s = socket;
             socket = null;
             bss = bindServer;
@@ -808,9 +869,11 @@ final class WifiLink {
         b.put(hwMac != null ? hwMac : new byte[6], 0, 6);
         b.put((byte) 0);
 
+        byte[] next = b.array();
         synchronized (lock) {
             if (!started) return;
-            latestReport = b.array();
+            if (latestReport != null && java.util.Arrays.equals(latestReport, next)) return;
+            latestReport = next;
             reportDirty = true;
             lock.notifyAll();
         }
