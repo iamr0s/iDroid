@@ -1,0 +1,76 @@
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
+name: Build iOS Artifacts (DNS + Metal Bundle)
+
+on:
+  push:
+    branches: [ci/build-ios-artifacts]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Select latest Xcode
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Using $XCODE_APP"
+          DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          SDK_VER=$(DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version)
+          echo "SDK_VER=$SDK_VER" >> "$GITHUB_ENV"
+          echo "iOS SDK version: $SDK_VER"
+      - name: Build idroid-dns
+        run: |
+          mkdir -p build/guest-dns
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min="${SDK_VER}" -O1 -Wall -fblocks \
+            -framework CoreFoundation -framework SystemConfiguration \
+            guest/dns/idroid-dns.c -o build/guest-dns/idroid-dns
+          codesign -f -s - --entitlements guest/dns/idroid-dns.entitlements build/guest-dns/idroid-dns
+          ls -lh build/guest-dns/idroid-dns
+      - name: Apply reims-vgpu patches and build iOS Metal bundle
+        run: |
+          scripts/gpu-sources.sh reims-vgpu
+          sed -i '' '$d' gpu/bundle/compat/RgfxIOSPrefix.h
+          printf '%s\n' \
+            '#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED < 270000' \
+            'typedef NSInteger MTLTensorPlaneType;' \
+            'typedef NSInteger MTLForwardProgressUsage;' \
+            '@class MTLTensorBufferAttachments;' \
+            '@interface MTLComputePipelineDescriptor (RgfxSdkCompat)' \
+            '@property(nonatomic) MTLForwardProgressUsage forwardProgressUsage;' \
+            '@end' \
+            '@interface MTLTextureViewDescriptor (RgfxSdkCompat)' \
+            '@property(nonatomic) float minLOD;' \
+            '@end' \
+            '#endif' \
+            '#endif' >> gpu/bundle/compat/RgfxIOSPrefix.h
+          tail -n 16 gpu/bundle/compat/RgfxIOSPrefix.h
+          IOS_MIN="${SDK_VER}" WATCHOS_MIN="${SDK_VER}" JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle || {
+            echo "=== COMPILE ERRORS ==="
+            for f in build/gpu/bundle/obj/*.log; do
+              [ -s "$f" ] && echo "--- $f ---" && cat "$f"
+            done
+            if [ -f build/gpu/bundle/reims-graphics.bundle/reims-graphics ]; then
+              echo "iOS bundle built successfully despite later target error!"
+            else
+              exit 1
+            fi
+          }
+      - name: Pack artifacts
+        run: |
+          mkdir -p build/ios-out
+          tar -cf build/ios-out/ios-artifacts.tar -C build \
+            guest-dns/idroid-dns \
+            gpu/bundle/reims-graphics.bundle
+          ls -lh build/ios-out/ios-artifacts.tar
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-artifacts
+          path: build/ios-out/ios-artifacts.tar
+          retention-days: 1
+          if-no-files-found: error
