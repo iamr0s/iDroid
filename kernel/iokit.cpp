@@ -2695,11 +2695,12 @@ void compass_motion_from_host(int node, const float* m, uint32_t cal_level, uint
   e.usage = kUsageCompassMotion;
   e.length = sizeof e.report;
   e.report.version = 2;
-  e.report.calibration_level = static_cast<int8_t>(cal_level > 5 ? 5 : cal_level);
+  const uint8_t level = static_cast<uint8_t>(cal_level > 5 ? 5 : cal_level);
+  e.report.calibration_level = static_cast<int8_t>(level);
   // Bit 8: initialized (required by CLCompass7), bit 9: gyroCalibration, bit 10: compassCalibration,
   // bit 13: north valid, bits 2..4: gravity/yaw/bias estimation active, bit 11 (course) = 0.
-  e.report.status = 0x271Cu;
-  e.report.cal_score = 1.0f;
+  e.report.status = level > 0 ? 0x271Cu : 0x031Cu;
+  e.report.cal_score = level > 0 ? static_cast<float>(level) / 5.0f : 0.0f;
   memcpy(e.report.attitude, m, 16);
   memcpy(e.report.rotation_rate, m + 4, 12);
   memcpy(e.report.user_acceleration, m + 7, 12);
