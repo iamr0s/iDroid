@@ -433,25 +433,30 @@ struct Lease {
 static struct {
   int libs_ready;
   int store_ready;
-  int use_en1;
-  uint16_t if_index;
-  const char* if_name;
+  int has_en1;
+  int active_is_en1;
   int have_state;
   struct Lease last;
   dispatch_queue_t queue;
   void* store;
   void* store_name;
-  void* setup_if_key;
-  void* if_link_key;
-  void* if_ipv4_key;
-  void* svc_ipv4_key;
-  void* svc_dns_key;
+  void* en1_setup_if_key;
+  void* en1_if_link_key;
+  void* en0_if_ipv4_key;
+  void* en0_svc_ipv4_key;
+  void* en0_svc_dns_key;
+  void* en1_if_ipv4_key;
+  void* en1_svc_ipv4_key;
+  void* en1_svc_dns_key;
   void* global_ipv4_key;
   void* global_dns_key;
   void* servers_key;
   void* pif_key;
   void* loopback_str;
-  void* if_name_str;
+  void* en0_name_str;
+  void* en1_name_str;
+  void* en0_svc_str;
+  void* en1_svc_str;
   const void* cf_true;
   const void* arr_cbs;
   const void* dict_kcbs;
@@ -482,27 +487,34 @@ static int detect_en1_present(void) {
   return ok;
 }
 
-static int read_wan_lease(struct Lease* out) {
-  memset(out, 0, sizeof *out);
-  int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) return -1;
+static int read_if_ipv4(int fd, const char* ifname, uint32_t* addr_be, uint32_t* mask_be) {
+  *addr_be = 0;
+  *mask_be = 0;
   uint8_t ifr[32];
   memset(ifr, 0, sizeof ifr);
-  memcpy(ifr, g_sc.if_name, 3);
+  memcpy(ifr, ifname, 3);
   if (ioctl(fd, 0xc0206921UL /* SIOCGIFADDR */, ifr) == 0) {
-    memcpy(&out->addr_be, ifr + 20, 4);
+    memcpy(addr_be, ifr + 20, 4);
   }
+  if (*addr_be == 0) return 0;
   memset(ifr, 0, sizeof ifr);
-  memcpy(ifr, g_sc.if_name, 3);
-  if (out->addr_be != 0 && ioctl(fd, 0xc0206925UL /* SIOCGIFNETMASK */, ifr) == 0) {
-    memcpy(&out->mask_be, ifr + 20, 4);
+  memcpy(ifr, ifname, 3);
+  if (ioctl(fd, 0xc0206925UL /* SIOCGIFNETMASK */, ifr) == 0) {
+    memcpy(mask_be, ifr + 20, 4);
   }
-  close(fd);
-  if (out->addr_be == 0) return 0;
-  if (out->mask_be == 0) out->mask_be = bswap32_u(0xffffff00u);
+  if (*mask_be == 0) *mask_be = bswap32_u(0xffffff00u);
+  return 1;
+}
 
-  // CTL_NET (4), PF_ROUTE (17), 0, AF_INET (2), NET_RT_FLAGS (2), RTF_GATEWAY (2).
-  int mib[6] = {4, 17, 0, 2, 2, 2};
+static int read_wan_lease(struct Lease* out, int* out_is_en1) {
+  memset(out, 0, sizeof *out);
+  *out_is_en1 = 0;
+
+  // Query CTL_NET (4), PF_ROUTE (17), 0, AF_INET (2), NET_RT_DUMP (1), 0 to
+  // find which interface (en0=4 or en1=5) currently holds the default route.
+  uint16_t route_idx = 0;
+  uint32_t route_gw = 0;
+  int mib[6] = {4, 17, 0, 2, 1, 0};
   uint8_t table[512];
   size_t size = sizeof table;
   if (sys_sysctl_read(mib, 6, table, &size) == 0 && size >= sizeof(struct RouteMessage)) {
@@ -522,19 +534,40 @@ static int read_wan_lease(struct Lease* out) {
       }
       const uint8_t* dst = found[0];
       const uint8_t* gw = found[1];
-      if (rtm->index == g_sc.if_index && dst && dst[0] >= 8 && dst[1] == 2 &&
-          gw && gw[0] >= 8 && gw[1] == 2) {
+      if ((rtm->index == 4 || (g_sc.has_en1 && rtm->index == 5)) &&
+          dst && dst[0] >= 8 && dst[1] == 2) {
         uint32_t dst_ip = 0;
         memcpy(&dst_ip, dst + 4, 4);
         if (dst_ip == 0) {
-          memcpy(&out->router_be, gw + 4, 4);
+          route_idx = rtm->index;
+          if (gw && gw[0] >= 8 && gw[1] == 2) memcpy(&route_gw, gw + 4, 4);
           break;
         }
       }
       off += rtm->msglen;
     }
   }
-  return 1;
+
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return -1;
+  int got = 0;
+  if (route_idx == 5 && g_sc.has_en1 && read_if_ipv4(fd, "en1", &out->addr_be, &out->mask_be)) {
+    *out_is_en1 = 1;
+    out->router_be = route_gw;
+    got = 1;
+  } else if (route_idx == 4 && read_if_ipv4(fd, "en0", &out->addr_be, &out->mask_be)) {
+    *out_is_en1 = 0;
+    out->router_be = route_gw;
+    got = 1;
+  } else if (g_sc.has_en1 && read_if_ipv4(fd, "en1", &out->addr_be, &out->mask_be)) {
+    *out_is_en1 = 1;
+    got = 1;
+  } else if (read_if_ipv4(fd, "en0", &out->addr_be, &out->mask_be)) {
+    *out_is_en1 = 0;
+    got = 1;
+  }
+  close(fd);
+  return got;
 }
 
 static void format_ipv4(uint32_t ip_be, char out[16]) {
@@ -558,6 +591,7 @@ static void reset_store(void) {
   }
   g_sc.store_ready = 0;
   g_sc.have_state = -1;
+  g_sc.active_is_en1 = -1;
 }
 
 static int ensure_store(void) {
@@ -567,11 +601,17 @@ static int ensure_store(void) {
     g_sc.store = g_sc.sc_create(NULL, g_sc.store_name, sc_changed_cb, NULL);
     if (!g_sc.store) return 0;
   }
-  const void* watch[4] = {
-      g_sc.svc_ipv4_key, g_sc.svc_dns_key,
-      g_sc.global_ipv4_key, g_sc.global_dns_key,
-  };
-  void* watch_arr = g_sc.cfarr(NULL, watch, 4, g_sc.arr_cbs);
+  const void* watch[6];
+  long n = 0;
+  watch[n++] = g_sc.en0_svc_ipv4_key;
+  watch[n++] = g_sc.en0_svc_dns_key;
+  watch[n++] = g_sc.global_ipv4_key;
+  watch[n++] = g_sc.global_dns_key;
+  if (g_sc.has_en1 && g_sc.en1_svc_ipv4_key && g_sc.en1_svc_dns_key) {
+    watch[n++] = g_sc.en1_svc_ipv4_key;
+    watch[n++] = g_sc.en1_svc_dns_key;
+  }
+  void* watch_arr = g_sc.cfarr(NULL, watch, n, g_sc.arr_cbs);
   if (watch_arr) {
     (void)g_sc.sc_notify(g_sc.store, watch_arr, NULL);
     g_sc.cfrel(watch_arr);
@@ -590,14 +630,18 @@ static int dns_dict_points_to_loopback(void* dict) {
   return (first && g_sc.cfequal(first, g_sc.loopback_str)) ? 1 : 0;
 }
 
-static int service_still_published(void) {
-  void* dns = g_sc.sc_copy(g_sc.store, g_sc.svc_dns_key);
+static int service_still_published(int is_en1) {
+  void* svc_dns_key = is_en1 ? g_sc.en1_svc_dns_key : g_sc.en0_svc_dns_key;
+  void* svc_ipv4_key = is_en1 ? g_sc.en1_svc_ipv4_key : g_sc.en0_svc_ipv4_key;
+  void* if_name_str = is_en1 ? g_sc.en1_name_str : g_sc.en0_name_str;
+
+  void* dns = g_sc.sc_copy(g_sc.store, svc_dns_key);
   if (!dns) return 0;
   int ok = dns_dict_points_to_loopback(dns);
   g_sc.cfrel(dns);
   if (!ok) return 0;
 
-  void* ipv4 = g_sc.sc_copy(g_sc.store, g_sc.svc_ipv4_key);
+  void* ipv4 = g_sc.sc_copy(g_sc.store, svc_ipv4_key);
   if (!ipv4) return 0;
   g_sc.cfrel(ipv4);
 
@@ -610,9 +654,9 @@ static int service_still_published(void) {
   void* gipv4 = g_sc.sc_copy(g_sc.store, g_sc.global_ipv4_key);
   if (!gipv4) return 0;
   int g_ipv4_ok = 1;
-  if (g_sc.pif_key && g_sc.if_name_str && g_sc.cfequal) {
+  if (g_sc.pif_key && if_name_str && g_sc.cfequal) {
     const void* pif = g_sc.cfdict_get(gipv4, g_sc.pif_key);
-    g_ipv4_ok = (pif && g_sc.cfequal(pif, g_sc.if_name_str)) ? 1 : 0;
+    g_ipv4_ok = (pif && g_sc.cfequal(pif, if_name_str)) ? 1 : 0;
   }
   g_sc.cfrel(gipv4);
   return g_ipv4_ok;
@@ -680,9 +724,9 @@ static void ensure_resolv_files(void) {
 }
 
 static void ensure_en1_setup_and_link(void) {
-  if (!g_sc.use_en1 || !g_sc.setup_if_key) return;
+  if (!g_sc.has_en1 || !g_sc.en1_setup_if_key) return;
   const uint32_t kUtf8 = 0x08000100u;
-  void* existing = g_sc.sc_copy(g_sc.store, g_sc.setup_if_key);
+  void* existing = g_sc.sc_copy(g_sc.store, g_sc.en1_setup_if_key);
   if (existing) {
     g_sc.cfrel(existing);
   } else {
@@ -697,7 +741,7 @@ static void ensure_en1_setup_and_link(void) {
       const void* iv[4] = {v_dev, v_eth, v_eth, v_eth};
       void* if_dict = g_sc.cfdict(NULL, ik, iv, 4, g_sc.dict_kcbs, g_sc.dict_vcbs);
       if (if_dict) {
-        const void* sk[1] = {g_sc.setup_if_key};
+        const void* sk[1] = {g_sc.en1_setup_if_key};
         const void* sv[1] = {if_dict};
         void* wrap = g_sc.cfdict(NULL, sk, sv, 1, g_sc.dict_kcbs, g_sc.dict_vcbs);
         if (wrap) {
@@ -715,8 +759,8 @@ static void ensure_en1_setup_and_link(void) {
     if (v_eth) g_sc.cfrel(v_eth);
   }
 
-  if (g_sc.if_link_key && g_sc.cf_true) {
-    void* cur_lk = g_sc.sc_copy(g_sc.store, g_sc.if_link_key);
+  if (g_sc.en1_if_link_key && g_sc.cf_true) {
+    void* cur_lk = g_sc.sc_copy(g_sc.store, g_sc.en1_if_link_key);
     if (cur_lk) {
       g_sc.cfrel(cur_lk);
     } else {
@@ -726,7 +770,7 @@ static void ensure_en1_setup_and_link(void) {
         const void* lv[1] = {g_sc.cf_true};
         void* ldict = g_sc.cfdict(NULL, lk, lv, 1, g_sc.dict_kcbs, g_sc.dict_vcbs);
         if (ldict) {
-          const void* mk[1] = {g_sc.if_link_key};
+          const void* mk[1] = {g_sc.en1_if_link_key};
           const void* mv[1] = {ldict};
           void* wrap = g_sc.cfdict(NULL, mk, mv, 1, g_sc.dict_kcbs, g_sc.dict_vcbs);
           if (wrap) {
@@ -746,22 +790,32 @@ static void sync_wan_service(void) {
   const uint32_t kUtf8 = 0x08000100u;
 
   struct Lease now;
-  int up = read_wan_lease(&now);
+  int is_en1 = 0;
+  int up = read_wan_lease(&now, &is_en1);
   if (up < 0) return;
 
   if (up == 0) {
     if (g_sc.have_state == 0) return;
-    const void* gone_keys[5] = {
-        g_sc.svc_ipv4_key, g_sc.svc_dns_key,
-        g_sc.global_ipv4_key, g_sc.global_dns_key,
-        g_sc.if_ipv4_key,
-    };
-    void* gone = g_sc.cfarr(NULL, gone_keys, g_sc.if_ipv4_key ? 5 : 4, g_sc.arr_cbs);
+    const void* gone_keys[9];
+    long gn = 0;
+    gone_keys[gn++] = g_sc.en0_svc_ipv4_key;
+    gone_keys[gn++] = g_sc.en0_svc_dns_key;
+    gone_keys[gn++] = g_sc.global_ipv4_key;
+    gone_keys[gn++] = g_sc.global_dns_key;
+    if (g_sc.en0_if_ipv4_key) gone_keys[gn++] = g_sc.en0_if_ipv4_key;
+    if (g_sc.has_en1) {
+      if (g_sc.en1_svc_ipv4_key) gone_keys[gn++] = g_sc.en1_svc_ipv4_key;
+      if (g_sc.en1_svc_dns_key) gone_keys[gn++] = g_sc.en1_svc_dns_key;
+      if (g_sc.en1_if_ipv4_key) gone_keys[gn++] = g_sc.en1_if_ipv4_key;
+      if (g_sc.en1_if_link_key) gone_keys[gn++] = g_sc.en1_if_link_key;
+    }
+    void* gone = g_sc.cfarr(NULL, gone_keys, gn, g_sc.arr_cbs);
     if (gone) {
       int ok = g_sc.sc_set_mult(g_sc.store, NULL, gone, NULL) ? 1 : 0;
       g_sc.cfrel(gone);
       if (ok) {
         g_sc.have_state = 0;
+        g_sc.active_is_en1 = -1;
         memset(&g_sc.last, 0, sizeof g_sc.last);
       } else {
         reset_store();
@@ -771,11 +825,12 @@ static void sync_wan_service(void) {
   }
 
   ensure_resolv_files();
-  ensure_en1_setup_and_link();
+  if (is_en1) ensure_en1_setup_and_link();
 
   if (g_sc.have_state == 1 &&
+      g_sc.active_is_en1 == is_en1 &&
       memcmp(&now, &g_sc.last, sizeof now) == 0 &&
-      service_still_published()) {
+      service_still_published(is_en1)) {
     return;
   }
 
@@ -812,23 +867,25 @@ static void sync_wan_service(void) {
     }
   }
 
+  void* if_name_val = is_en1 ? g_sc.en1_name_str : g_sc.en0_name_str;
+  void* svc_name_val = is_en1 ? g_sc.en1_svc_str : g_sc.en0_svc_str;
+
   void* ipv4_dict = NULL;
   void* s_ip = g_sc.cfstr(NULL, ip_str, kUtf8);
   void* s_mask = g_sc.cfstr(NULL, mask_str, kUtf8);
   void* s_gw = g_sc.cfstr(NULL, gw_str, kUtf8);
-  void* s_if = g_sc.cfstr(NULL, g_sc.if_name, kUtf8);
   void* k_addr = g_sc.cfstr(NULL, "Addresses", kUtf8);
   void* k_mask = g_sc.cfstr(NULL, "SubnetMasks", kUtf8);
   void* k_if = g_sc.cfstr(NULL, "InterfaceName", kUtf8);
   void* k_gw = g_sc.cfstr(NULL, "Router", kUtf8);
-  if (s_ip && s_mask && s_gw && s_if && k_addr && k_mask && k_if && k_gw) {
+  if (s_ip && s_mask && s_gw && if_name_val && k_addr && k_mask && k_if && k_gw) {
     const void* ip_el[1] = {s_ip};
     const void* mk_el[1] = {s_mask};
     void* a_ip = g_sc.cfarr(NULL, ip_el, 1, g_sc.arr_cbs);
     void* a_mk = g_sc.cfarr(NULL, mk_el, 1, g_sc.arr_cbs);
     if (a_ip && a_mk) {
       const void* ik[4] = {k_addr, k_mask, k_if, k_gw};
-      const void* iv[4] = {a_ip, a_mk, s_if, s_gw};
+      const void* iv[4] = {a_ip, a_mk, if_name_val, s_gw};
       ipv4_dict = g_sc.cfdict(NULL, ik, iv, now.router_be != 0 ? 4 : 3,
                               g_sc.dict_kcbs, g_sc.dict_vcbs);
     }
@@ -838,7 +895,6 @@ static void sync_wan_service(void) {
   if (s_ip) g_sc.cfrel(s_ip);
   if (s_mask) g_sc.cfrel(s_mask);
   if (s_gw) g_sc.cfrel(s_gw);
-  if (s_if) g_sc.cfrel(s_if);
   if (k_addr) g_sc.cfrel(k_addr);
   if (k_mask) g_sc.cfrel(k_mask);
   if (k_if) g_sc.cfrel(k_if);
@@ -848,47 +904,67 @@ static void sync_wan_service(void) {
   void* k_pif = g_sc.cfstr(NULL, "PrimaryInterface", kUtf8);
   void* k_psvc = g_sc.cfstr(NULL, "PrimaryService", kUtf8);
   void* k_ggw = g_sc.cfstr(NULL, "Router", kUtf8);
-  void* v_pif = g_sc.cfstr(NULL, g_sc.if_name, kUtf8);
-  void* v_psvc = g_sc.cfstr(NULL, g_sc.use_en1 ? "dev.idroid.en1" : "dev.idroid.en0", kUtf8);
   void* v_ggw = g_sc.cfstr(NULL, gw_str, kUtf8);
-  if (k_pif && k_psvc && k_ggw && v_pif && v_psvc && v_ggw) {
+  if (k_pif && k_psvc && k_ggw && if_name_val && svc_name_val && v_ggw) {
     const void* gk[3] = {k_pif, k_psvc, k_ggw};
-    const void* gv[3] = {v_pif, v_psvc, v_ggw};
+    const void* gv[3] = {if_name_val, svc_name_val, v_ggw};
     global_ipv4_dict = g_sc.cfdict(NULL, gk, gv, now.router_be != 0 ? 3 : 2,
                                    g_sc.dict_kcbs, g_sc.dict_vcbs);
   }
   if (k_pif) g_sc.cfrel(k_pif);
   if (k_psvc) g_sc.cfrel(k_psvc);
   if (k_ggw) g_sc.cfrel(k_ggw);
-  if (v_pif) g_sc.cfrel(v_pif);
-  if (v_psvc) g_sc.cfrel(v_psvc);
   if (v_ggw) g_sc.cfrel(v_ggw);
 
   if (ipv4_dict && dns_dict) {
+    void* active_svc_ipv4 = is_en1 ? g_sc.en1_svc_ipv4_key : g_sc.en0_svc_ipv4_key;
+    void* active_svc_dns = is_en1 ? g_sc.en1_svc_dns_key : g_sc.en0_svc_dns_key;
+    void* active_if_ipv4 = is_en1 ? g_sc.en1_if_ipv4_key : g_sc.en0_if_ipv4_key;
+
     const void* m_keys[5];
     const void* m_vals[5];
     long n = 0;
-    m_keys[n] = g_sc.svc_ipv4_key; m_vals[n] = ipv4_dict; n++;
-    m_keys[n] = g_sc.svc_dns_key;  m_vals[n] = dns_dict;  n++;
-    if (g_sc.if_ipv4_key) {
-      m_keys[n] = g_sc.if_ipv4_key; m_vals[n] = ipv4_dict; n++;
+    m_keys[n] = active_svc_ipv4; m_vals[n] = ipv4_dict; n++;
+    m_keys[n] = active_svc_dns;  m_vals[n] = dns_dict;  n++;
+    if (active_if_ipv4) {
+      m_keys[n] = active_if_ipv4; m_vals[n] = ipv4_dict; n++;
     }
     if (global_ipv4_dict) {
       m_keys[n] = g_sc.global_ipv4_key; m_vals[n] = global_ipv4_dict; n++;
       m_keys[n] = g_sc.global_dns_key;  m_vals[n] = dns_dict;         n++;
     }
+
+    // Atomically remove the inactive interface's stale service keys.
+    void* remove_arr = NULL;
+    if (g_sc.has_en1) {
+      const void* rm_keys[4];
+      long rn = 0;
+      if (is_en1) {
+        rm_keys[rn++] = g_sc.en0_svc_ipv4_key;
+        rm_keys[rn++] = g_sc.en0_svc_dns_key;
+      } else {
+        if (g_sc.en1_svc_ipv4_key) rm_keys[rn++] = g_sc.en1_svc_ipv4_key;
+        if (g_sc.en1_svc_dns_key) rm_keys[rn++] = g_sc.en1_svc_dns_key;
+        if (g_sc.en1_if_ipv4_key) rm_keys[rn++] = g_sc.en1_if_ipv4_key;
+        if (g_sc.en1_if_link_key) rm_keys[rn++] = g_sc.en1_if_link_key;
+      }
+      if (rn > 0) remove_arr = g_sc.cfarr(NULL, rm_keys, rn, g_sc.arr_cbs);
+    }
+
     void* both = g_sc.cfdict(NULL, m_keys, m_vals, n,
                              g_sc.dict_kcbs, g_sc.dict_vcbs);
     if (both) {
-      int ok = g_sc.sc_set_mult(g_sc.store, both, NULL, NULL) ? 1 : 0;
+      int ok = g_sc.sc_set_mult(g_sc.store, both, remove_arr, NULL) ? 1 : 0;
       g_sc.cfrel(both);
       if (ok) {
         g_sc.have_state = 1;
+        g_sc.active_is_en1 = is_en1;
         g_sc.last = now;
       } else {
         reset_store();
       }
     }
+    if (remove_arr) g_sc.cfrel(remove_arr);
   }
 
   if (global_ipv4_dict) g_sc.cfrel(global_ipv4_dict);
@@ -960,36 +1036,40 @@ static void start_service_publisher(void) {
       return;
     }
 
-    g_sc.use_en1 = detect_en1_present();
-    g_sc.if_name = g_sc.use_en1 ? "en1" : "en0";
-    g_sc.if_index = g_sc.use_en1 ? 5 : 4;
+    g_sc.has_en1 = detect_en1_present();
 
     const uint32_t kUtf8 = 0x08000100u;
     g_sc.store_name = g_sc.cfstr(NULL, "dev.idroid.dns", kUtf8);
-    if (g_sc.use_en1) {
-      g_sc.setup_if_key = g_sc.cfstr(NULL, "Setup:/Network/Service/dev.idroid.en1/Interface", kUtf8);
-      g_sc.if_link_key = g_sc.cfstr(NULL, "State:/Network/Interface/en1/Link", kUtf8);
-      g_sc.if_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Interface/en1/IPv4", kUtf8);
-      g_sc.svc_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en1/IPv4", kUtf8);
-      g_sc.svc_dns_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en1/DNS", kUtf8);
-    } else {
-      g_sc.if_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Interface/en0/IPv4", kUtf8);
-      g_sc.svc_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en0/IPv4", kUtf8);
-      g_sc.svc_dns_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en0/DNS", kUtf8);
+    g_sc.en0_if_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Interface/en0/IPv4", kUtf8);
+    g_sc.en0_svc_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en0/IPv4", kUtf8);
+    g_sc.en0_svc_dns_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en0/DNS", kUtf8);
+    if (g_sc.has_en1) {
+      g_sc.en1_setup_if_key = g_sc.cfstr(NULL, "Setup:/Network/Service/dev.idroid.en1/Interface", kUtf8);
+      g_sc.en1_if_link_key = g_sc.cfstr(NULL, "State:/Network/Interface/en1/Link", kUtf8);
+      g_sc.en1_if_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Interface/en1/IPv4", kUtf8);
+      g_sc.en1_svc_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en1/IPv4", kUtf8);
+      g_sc.en1_svc_dns_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en1/DNS", kUtf8);
     }
     g_sc.global_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Global/IPv4", kUtf8);
     g_sc.global_dns_key = g_sc.cfstr(NULL, "State:/Network/Global/DNS", kUtf8);
     g_sc.servers_key = g_sc.cfstr(NULL, "ServerAddresses", kUtf8);
     g_sc.pif_key = g_sc.cfstr(NULL, "PrimaryInterface", kUtf8);
     g_sc.loopback_str = g_sc.cfstr(NULL, "127.0.0.1", kUtf8);
-    g_sc.if_name_str = g_sc.cfstr(NULL, g_sc.if_name, kUtf8);
+    g_sc.en0_name_str = g_sc.cfstr(NULL, "en0", kUtf8);
+    g_sc.en1_name_str = g_sc.cfstr(NULL, "en1", kUtf8);
+    g_sc.en0_svc_str = g_sc.cfstr(NULL, "dev.idroid.en0", kUtf8);
+    g_sc.en1_svc_str = g_sc.cfstr(NULL, "dev.idroid.en1", kUtf8);
 
-    if (!g_sc.store_name || !g_sc.svc_ipv4_key || !g_sc.svc_dns_key ||
-        !g_sc.global_ipv4_key || !g_sc.global_dns_key || !g_sc.servers_key) {
+    if (!g_sc.store_name || !g_sc.en0_svc_ipv4_key || !g_sc.en0_svc_dns_key ||
+        !g_sc.global_ipv4_key || !g_sc.global_dns_key || !g_sc.servers_key ||
+        !g_sc.en0_name_str || !g_sc.en0_svc_str ||
+        (g_sc.has_en1 && (!g_sc.en1_svc_ipv4_key || !g_sc.en1_svc_dns_key ||
+                          !g_sc.en1_name_str || !g_sc.en1_svc_str))) {
       return;
     }
 
     g_sc.have_state = -1;
+    g_sc.active_is_en1 = -1;
     g_sc.libs_ready = 1;
     sync_wan_service();
     start_necp_watcher();

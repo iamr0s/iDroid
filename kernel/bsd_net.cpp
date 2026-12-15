@@ -353,7 +353,7 @@ ssize_t icmp_recv_packet(int fd, uint8_t* dst_buf, size_t dst_cap, int flags,
   return static_cast<ssize_t>(std::min<size_t>(dst_cap, total));
 }
 
-uint32_t wan_ifindex() { return wifi::enabled() ? kWanInterfaceIndex : kInterfaceIndex; }
+uint32_t wan_ifindex() { return net_wan_ifindex(); }
 bool valid_guest_ifindex(uint32_t idx) {
   return idx == kInterfaceIndex || (wifi::enabled() && idx == kWanInterfaceIndex);
 }
@@ -2448,7 +2448,8 @@ struct NecpState {
   size_t nflows = 0;
   bool signalled = false;
   bool up = false;
-  uint32_t source = 0;  // the IPv4 source address the clients last heard of
+  uint32_t source = 0;   // the IPv4 source address the clients last heard of
+  uint32_t ifindex = 0;  // the WAN interface index (4=en0 or 5=en1) the clients last heard of
   NecpClient client[4096];
   NecpFlow flow[16384];
   std::span<NecpClient> clients() { return {client, nclients.load()}; }
@@ -2533,15 +2534,16 @@ void stop_unused_route_watch() {
 void refresh_route() {
   const uint32_t source = net_ipv4_source();
   const bool up = source != 0;
+  const uint32_t ifindex = up ? wan_ifindex() : 0;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
-    // A VPN can take the default path without it going down: the route stays up
-    // while its source address changes. Compare that too, so clients re-evaluate
-    // their flows instead of keeping the old path.
-    if (up == state.up && source == state.source) continue;
+    // A VPN or Wi-Fi/cellular handover can change the default path or primary interface
+    // without it going down. Compare source and ifindex too so clients re-evaluate.
+    if (up == state.up && source == state.source && ifindex == state.ifindex) continue;
     state.up = up;
     state.source = source;
+    state.ifindex = ifindex;
     for (auto& c : state.clients()) c.read = false;
     state.sync(desc.fds.front().number);
   }
