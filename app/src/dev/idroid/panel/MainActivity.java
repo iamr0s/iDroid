@@ -171,9 +171,8 @@ public final class MainActivity extends Activity {
         if (Device.current(this).ios()) {
             WifiLink.start(this);
             HostBluetooth.start(this);
-            UsbMuxLink.start(this);
+            if (UsbMuxLink.isPreferenceEnabled(this)) UsbMuxLink.start(this);
             HostVideoEncoder.getInstance().start();
-            AudioLink.ensureNativeStarted(this);
         }
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
@@ -749,7 +748,6 @@ public final class MainActivity extends Activity {
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
         final AudioLink startSound = new AudioLink();
         sound = startSound;
-        if (!mac && !watch) AudioLink.onForeground(this);
         syncMacDisplay();
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells

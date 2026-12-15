@@ -2,9 +2,6 @@
 
 package dev.idroid.panel;
 
-import android.Manifest;
-import android.content.Context;
-import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTimestamp;
@@ -51,36 +48,6 @@ final class AudioLink {
     private volatile HostSocket socket;
     private Thread thread;
     private volatile int latencyMs;
-    private boolean usingNative;
-
-    static boolean ensureNativeStarted(Context c) {
-        if (!DisplayLink.LOADED) return false;
-        try {
-            if (c != null) updateMicPermission(c);
-            return nativeStart();
-        } catch (UnsatisfiedLinkError e) {
-            return false;
-        }
-    }
-
-    static void updateMicPermission(Context c) {
-        if (!DisplayLink.LOADED || c == null) return;
-        boolean allowed = c.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                == PackageManager.PERMISSION_GRANTED;
-        try {
-            nativeSetMicAllowed(allowed);
-        } catch (UnsatisfiedLinkError ignored) {
-        }
-    }
-
-    static void onForeground(Context c) {
-        if (!DisplayLink.LOADED) return;
-        try {
-            if (c != null) updateMicPermission(c);
-            nativeOnForeground();
-        } catch (UnsatisfiedLinkError ignored) {
-        }
-    }
 
     /**
      * Current end-to-end speaker output latency in milliseconds while audio is actively playing,
@@ -99,18 +66,6 @@ final class AudioLink {
         if (!running || started || path == null) return;
         this.path = path;
         started = true;
-        if (DisplayLink.LOADED) {
-            try {
-                if (nativeStart()) {
-                    usingNative = true;
-                    nativeSetSpeakerEnabled(true);
-                    nativeOnForeground();
-                    latencyMs = DEFAULT_HAL_MS;
-                    return;
-                }
-            } catch (UnsatisfiedLinkError ignored) {
-            }
-        }
         thread = new Thread(this::run, "audio-link");
         thread.start();
     }
@@ -118,26 +73,17 @@ final class AudioLink {
     void stop() {
         HostSocket s;
         Thread t;
-        boolean nat;
         synchronized (this) {
             running = false;
             s = socket;
             t = thread;
-            nat = usingNative;
         }
         latencyMs = 0;
-        if (nat) return;
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
         if (t != null) t.interrupt();
     }
-
-    private static native boolean nativeStart();
-    private static native void nativeStop();
-    private static native void nativeOnForeground();
-    private static native void nativeSetSpeakerEnabled(boolean enabled);
-    private static native void nativeSetMicAllowed(boolean allowed);
 
     private void run() {
         byte[] header = new byte[16];

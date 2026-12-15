@@ -443,6 +443,7 @@ static struct {
   void* store_name;
   void* setup_if_key;
   void* if_link_key;
+  void* if_ipv4_key;
   void* svc_ipv4_key;
   void* svc_dns_key;
   void* global_ipv4_key;
@@ -750,11 +751,12 @@ static void sync_wan_service(void) {
 
   if (up == 0) {
     if (g_sc.have_state == 0) return;
-    const void* gone_keys[4] = {
+    const void* gone_keys[5] = {
         g_sc.svc_ipv4_key, g_sc.svc_dns_key,
         g_sc.global_ipv4_key, g_sc.global_dns_key,
+        g_sc.if_ipv4_key,
     };
-    void* gone = g_sc.cfarr(NULL, gone_keys, 4, g_sc.arr_cbs);
+    void* gone = g_sc.cfarr(NULL, gone_keys, g_sc.if_ipv4_key ? 5 : 4, g_sc.arr_cbs);
     if (gone) {
       int ok = g_sc.sc_set_mult(g_sc.store, NULL, gone, NULL) ? 1 : 0;
       g_sc.cfrel(gone);
@@ -863,15 +865,19 @@ static void sync_wan_service(void) {
   if (v_ggw) g_sc.cfrel(v_ggw);
 
   if (ipv4_dict && dns_dict) {
-    const void* m_keys[4] = {
-        g_sc.svc_ipv4_key, g_sc.svc_dns_key,
-        g_sc.global_ipv4_key, g_sc.global_dns_key,
-    };
-    const void* m_vals[4] = {
-        ipv4_dict, dns_dict,
-        global_ipv4_dict ? global_ipv4_dict : ipv4_dict, dns_dict,
-    };
-    void* both = g_sc.cfdict(NULL, m_keys, m_vals, global_ipv4_dict ? 4 : 2,
+    const void* m_keys[5];
+    const void* m_vals[5];
+    long n = 0;
+    m_keys[n] = g_sc.svc_ipv4_key; m_vals[n] = ipv4_dict; n++;
+    m_keys[n] = g_sc.svc_dns_key;  m_vals[n] = dns_dict;  n++;
+    if (g_sc.if_ipv4_key) {
+      m_keys[n] = g_sc.if_ipv4_key; m_vals[n] = ipv4_dict; n++;
+    }
+    if (global_ipv4_dict) {
+      m_keys[n] = g_sc.global_ipv4_key; m_vals[n] = global_ipv4_dict; n++;
+      m_keys[n] = g_sc.global_dns_key;  m_vals[n] = dns_dict;         n++;
+    }
+    void* both = g_sc.cfdict(NULL, m_keys, m_vals, n,
                              g_sc.dict_kcbs, g_sc.dict_vcbs);
     if (both) {
       int ok = g_sc.sc_set_mult(g_sc.store, both, NULL, NULL) ? 1 : 0;
@@ -963,9 +969,11 @@ static void start_service_publisher(void) {
     if (g_sc.use_en1) {
       g_sc.setup_if_key = g_sc.cfstr(NULL, "Setup:/Network/Service/dev.idroid.en1/Interface", kUtf8);
       g_sc.if_link_key = g_sc.cfstr(NULL, "State:/Network/Interface/en1/Link", kUtf8);
+      g_sc.if_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Interface/en1/IPv4", kUtf8);
       g_sc.svc_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en1/IPv4", kUtf8);
       g_sc.svc_dns_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en1/DNS", kUtf8);
     } else {
+      g_sc.if_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Interface/en0/IPv4", kUtf8);
       g_sc.svc_ipv4_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en0/IPv4", kUtf8);
       g_sc.svc_dns_key = g_sc.cfstr(NULL, "State:/Network/Service/dev.idroid.en0/DNS", kUtf8);
     }

@@ -53,7 +53,6 @@ final class Kernel {
                 HostBluetooth.start(c);
                 if (UsbMuxLink.isPreferenceEnabled(c)) UsbMuxLink.start(c);
                 HostVideoEncoder.getInstance().start();
-                AudioLink.ensureNativeStarted(c);
             }
             if (cur == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             return State.RUNNING;
@@ -94,7 +93,6 @@ final class Kernel {
             boolean usbEnabled = UsbMuxLink.isPreferenceEnabled(c);
             if (usbEnabled) UsbMuxLink.start(c);
             HostVideoEncoder.getInstance().start();
-            AudioLink.ensureNativeStarted(c);
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
             cmd.add("--bt-socket");

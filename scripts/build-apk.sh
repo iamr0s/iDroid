@@ -70,11 +70,10 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
 CXX="${CC}++"
 mkdir -p "$O/jni-obj"
 "$CC" -O2 -Wall -Wextra -fPIC -c app/jni/display.c -o "$O/jni-obj/display.o"
-"$CXX" -std=c++17 -O2 -Wall -Wextra -fPIC -c app/jni/audio_jni.cpp -o "$O/jni-obj/audio_jni.o"
 "$CXX" -std=c++17 -O2 -Wall -Wextra -fPIC -c app/jni/venc_jni.cpp -o "$O/jni-obj/venc_jni.o"
 "$CXX" -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" \
-  "$O/jni-obj/display.o" "$O/jni-obj/audio_jni.o" "$O/jni-obj/venc_jni.o" \
-  -laaudio -lmediandk -landroid -lnativewindow -llog -ldl -static-libstdc++
+  "$O/jni-obj/display.o" "$O/jni-obj/venc_jni.o" \
+  -lmediandk -landroid -lnativewindow -llog -ldl -static-libstdc++
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
@@ -184,7 +183,7 @@ fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
 for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns build/guest-location/idroid-location build/guest-bt/idroid-bt \
-              build/guest-vt/idroid-vt.dylib build/guest-gfx/idroid-gfx.dylib; do
+              build/guest-vt/idroid-vt.dylib; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else
@@ -192,11 +191,6 @@ for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns b
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
-if [ -d assets/metallib ]; then
-  mkdir -p "$O/assets/metallib"
-  cp assets/metallib/*.metallib "$O/assets/metallib/" 2>/dev/null || true
-  (cd "$O" && zip -q -r base.apk assets/metallib)
-fi
 if [ -f build/guest-dns/idroid-dns-mac ]; then
   mkdir -p "$O/assets/daemons-mac"
   cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"

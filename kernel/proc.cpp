@@ -76,7 +76,6 @@ pid_t fork_guest() {
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
-  hostlink::audio_shm_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
   errno = saved_errno;
@@ -274,39 +273,14 @@ int guest_env(const char* gpath, const char** out) {
     bool need_vt = (strcmp(gpath, "/usr/libexec/airplayd") == 0 ||
                     strcmp(gpath, "/usr/libexec/videocodecd") == 0 ||
                     strcmp(gpath, "/usr/libexec/idroid-vt-selftest") == 0);
-    const char* base = strrchr(gpath, '/');
-    base = base ? base + 1 : gpath;
-    const bool is_webkit_ext = (strcmp(base, "com.apple.WebKit.GPU") == 0 ||
-                                strcmp(base, "com.apple.WebKit.WebContent") == 0);
-    const bool is_appex = !is_webkit_ext && (strstr(gpath, ".appex/") != nullptr);
-    bool need_gfx = !is_appex &&
-                    (strncmp(gpath, "/Applications/", 14) == 0 ||
-                     strncmp(gpath, "/private/var/containers/Bundle/Application/", 43) == 0 ||
-                     strncmp(gpath, "/var/containers/Bundle/Application/", 35) == 0 ||
-                     strcmp(base, "CarPlayWallpaper") == 0 ||
-                     strcmp(base, "CarPlay") == 0 ||
-                     strcmp(base, "PosterBoard") == 0 ||
-                     strcmp(base, "SpringBoard") == 0 ||
-                     is_webkit_ext);
     char vt_host[path::kMax];
-    char gfx_host[path::kMax];
     bool has_vt = need_vt &&
                   path::resolve("/usr/libexec/idroid-vt.dylib", true, vt_host) == 0 &&
                   access(vt_host, R_OK) == 0;
-    bool has_gfx = need_gfx &&
-                   path::resolve("/usr/libexec/idroid-gfx.dylib", true, gfx_host) == 0 &&
-                   access(gfx_host, R_OK) == 0;
     static thread_local char dyld_insert_buf[256];
-    if (has_vt || has_gfx) {
-      size_t off = static_cast<size_t>(snprintf(dyld_insert_buf, sizeof dyld_insert_buf, "DYLD_INSERT_LIBRARIES="));
-      bool first = true;
-      auto append_lib = [&](const char* lib) {
-        off += static_cast<size_t>(snprintf(dyld_insert_buf + off, sizeof dyld_insert_buf - off,
-                                            "%s%s", first ? "" : ":", lib));
-        first = false;
-      };
-      if (has_vt) append_lib("/usr/libexec/idroid-vt.dylib");
-      if (has_gfx) append_lib("/usr/libexec/idroid-gfx.dylib");
+    if (has_vt) {
+      snprintf(dyld_insert_buf, sizeof dyld_insert_buf,
+               "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-vt.dylib");
       out[n++] = dyld_insert_buf;
     }
   }

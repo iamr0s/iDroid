@@ -33,9 +33,7 @@
 #include <ctime>
 #include <vector>
 
-#include "audio_shm.h"
 #include "battery.h"
-#include "sensors.h"
 #include "log.h"
 #include "pidfd.h"
 #include "sensors.h"
@@ -1041,197 +1039,6 @@ constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
 
 // What the guest's driver writes to `in` (one record per write), out to the socket's
 // client. Ends when the guest has closed the device.
-pthread_mutex_t g_audio_shm_lock = PTHREAD_MUTEX_INITIALIZER;
-IdroidAudioShm* g_audio_shm = nullptr;
-int g_audio_shm_peer_fd = -1;
-int g_audio_wake_efd = -1;
-int64_t g_last_shm_try_ns = 0;
-int64_t g_last_wake_ns = 0;
-
-int64_t audio_mono_ns() {
-  struct timespec ts{};
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
-}
-
-bool connect_audio_shm_fds(int* out_memfd, int* out_wake_efd, int* out_peer_sock) {
-  *out_memfd = -1;
-  if (out_wake_efd) *out_wake_efd = -1;
-  if (out_peer_sock) *out_peer_sock = -1;
-
-  int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  if (s < 0) return false;
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  addr.sun_path[0] = '\0';
-  constexpr size_t kNameLen = sizeof(IDROID_AUDIO_SOCK_NAME) - 1;
-  memcpy(addr.sun_path + 1, IDROID_AUDIO_SOCK_NAME, kNameLen);
-  socklen_t alen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + kNameLen);
-  if (connect(s, reinterpret_cast<sockaddr*>(&addr), alen) != 0) {
-    close(s);
-    return false;
-  }
-  ucred peer{};
-  socklen_t plen = sizeof(peer);
-  if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &peer, &plen) != 0 || peer.uid != getuid()) {
-    close(s);
-    return false;
-  }
-  uint32_t tag = 0;
-  iovec iov{&tag, sizeof(tag)};
-  alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 2)] = {};
-  msghdr msg{};
-  msg.msg_iov = &iov;
-  msg.msg_iovlen = 1;
-  msg.msg_control = cbuf;
-  msg.msg_controllen = sizeof(cbuf);
-  ssize_t n;
-  do {
-    n = recvmsg(s, &msg, MSG_CMSG_CLOEXEC);
-  } while (n < 0 && errno == EINTR);
-  if (n != sizeof(tag) || tag != IDROID_AUDIO_SHM_MAGIC) {
-    close(s);
-    return false;
-  }
-  int fds[2] = {-1, -1};
-  int nfds = 0;
-  for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
-      size_t payload = c->cmsg_len - CMSG_LEN(0);
-      int count = static_cast<int>(payload / sizeof(int));
-      if (count > 2) count = 2;
-      if (count > 0) {
-        memcpy(fds, CMSG_DATA(c), static_cast<size_t>(count) * sizeof(int));
-        nfds = count;
-      }
-      break;
-    }
-  }
-  int mem_fd = (nfds >= 1) ? fds[0] : -1;
-  int wake_fd = (nfds >= 2) ? fds[1] : -1;
-  if (mem_fd < 0) {
-    if (wake_fd >= 0) close(wake_fd);
-    close(s);
-    return false;
-  }
-  struct stat st{};
-  if (fstat(mem_fd, &st) != 0 || static_cast<size_t>(st.st_size) < sizeof(IdroidAudioShm)) {
-    close(mem_fd);
-    if (wake_fd >= 0) close(wake_fd);
-    close(s);
-    return false;
-  }
-  *out_memfd = mem_fd;
-  if (out_wake_efd) {
-    *out_wake_efd = wake_fd;
-  } else if (wake_fd >= 0) {
-    close(wake_fd);
-  }
-  if (out_peer_sock) {
-    fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
-    *out_peer_sock = s;
-  } else {
-    close(s);
-  }
-  return true;
-}
-
-void drop_audio_shm_locked() {
-  if (g_audio_shm) {
-    munmap(g_audio_shm, sizeof(IdroidAudioShm));
-    g_audio_shm = nullptr;
-  }
-  if (g_audio_wake_efd >= 0) {
-    close(g_audio_wake_efd);
-    g_audio_wake_efd = -1;
-  }
-  if (g_audio_shm_peer_fd >= 0) {
-    close(g_audio_shm_peer_fd);
-    g_audio_shm_peer_fd = -1;
-  }
-  g_last_shm_try_ns = 0;
-  g_last_wake_ns = 0;
-}
-
-IdroidAudioShm* ensure_audio_shm_locked() {
-  if (g_audio_shm && g_audio_shm_peer_fd >= 0) {
-    uint8_t b = 0;
-    ssize_t pr = recv(g_audio_shm_peer_fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-      drop_audio_shm_locked();
-    }
-  }
-  if (g_audio_shm) return g_audio_shm;
-
-  int64_t now = audio_mono_ns();
-  if (g_last_shm_try_ns && (now - g_last_shm_try_ns) < 500000000LL) return nullptr;
-  g_last_shm_try_ns = now;
-  int mfd = -1, efd = -1, pfd = -1;
-  if (connect_audio_shm_fds(&mfd, &efd, &pfd)) {
-    void* m = mmap(nullptr, sizeof(IdroidAudioShm), PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
-    close(mfd);
-    if (m != MAP_FAILED) {
-      auto* shm = static_cast<IdroidAudioShm*>(m);
-      if (shm->magic == IDROID_AUDIO_SHM_MAGIC) {
-        g_audio_shm = shm;
-        g_audio_wake_efd = efd;
-        g_audio_shm_peer_fd = pfd;
-      } else {
-        munmap(m, sizeof(IdroidAudioShm));
-        if (efd >= 0) close(efd);
-        if (pfd >= 0) close(pfd);
-      }
-    } else {
-      if (efd >= 0) close(efd);
-      if (pfd >= 0) close(pfd);
-    }
-  }
-  return g_audio_shm;
-}
-
-bool pcm_has_signal(const uint8_t* data, size_t len) {
-  const size_t n = len / sizeof(int16_t);
-  const int16_t* s = reinterpret_cast<const int16_t*>(data);
-  for (size_t i = 0; i < n; ++i) {
-    int32_t v = static_cast<int32_t>(s[i]);
-    if (v > 2 || v < -2) return true;
-  }
-  return false;
-}
-
-void spk_shm_push_locked(IdroidAudioShm* shm, const uint8_t* data, size_t len) {
-  if (!shm || !len || len > IDROID_AUDIO_RING_BYTES) return;
-  const bool has_sig = pcm_has_signal(data, len);
-  const uint32_t is_open = shm->spk_stream_open.load(std::memory_order_acquire);
-  if (!has_sig && !is_open) return;
-
-  const uint64_t w = shm->spk_write_pos.load(std::memory_order_relaxed);
-  const size_t idx = static_cast<size_t>(w & IDROID_AUDIO_RING_MASK);
-  const size_t first = IDROID_AUDIO_RING_BYTES - idx;
-  if (first >= len) {
-    memcpy(shm->spk_ring + idx, data, len);
-  } else {
-    memcpy(shm->spk_ring + idx, data, first);
-    memcpy(shm->spk_ring, data + first, len - first);
-  }
-  shm->spk_write_pos.store(w + len, std::memory_order_release);
-
-  if (has_sig) {
-    const int64_t now = audio_mono_ns();
-    shm->spk_last_signal_ns.store(now, std::memory_order_release);
-    const int64_t last_cb = shm->spk_last_cb_ns.load(std::memory_order_acquire);
-    const bool cb_stalled = is_open && last_cb > 0 && (now - last_cb) > 250000000LL;
-    if (!is_open || cb_stalled) {
-      if (cb_stalled) shm->spk_need_reopen.store(1, std::memory_order_release);
-      if (g_audio_wake_efd >= 0 && (now - g_last_wake_ns) > 80000000LL) {
-        g_last_wake_ns = now;
-        uint64_t one = 1;
-        (void)write(g_audio_wake_efd, &one, sizeof(one));
-      }
-    }
-  }
-}
-
 void* audio_main(void* arg) {
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   const int ls_unix = g_audio_socket ? listen_unix(g_audio_socket, "audio") : -1;
@@ -1266,23 +1073,13 @@ void* audio_main(void* arg) {
         break;
       }
     }
-    pthread_mutex_lock(&g_audio_shm_lock);
-    const int peer_fd = g_audio_shm_peer_fd;
-    pthread_mutex_unlock(&g_audio_shm_lock);
-
-    pollfd fds[5] = {{in, POLLIN, 0},
+    pollfd fds[4] = {{in, POLLIN, 0},
                      {ls_unix, POLLIN, 0},
                      {ls_tcp, POLLIN, 0},
-                     {client, static_cast<short>(POLLIN | (out.empty() ? 0 : POLLOUT)), 0},
-                     {peer_fd, POLLIN, 0}};
-    if (poll(fds, 5, -1) < 0) {
+                     {client, static_cast<short>(POLLIN | (out.empty() ? 0 : POLLOUT)), 0}};
+    if (poll(fds, 4, -1) < 0) {
       if (errno == EINTR) continue;
       break;
-    }
-    if (peer_fd >= 0 && (fds[4].revents & (POLLIN | POLLHUP | POLLERR))) {
-      pthread_mutex_lock(&g_audio_shm_lock);
-      if (g_audio_shm_peer_fd == peer_fd) drop_audio_shm_locked();
-      pthread_mutex_unlock(&g_audio_shm_lock);
     }
     if (fds[3].revents & (POLLIN | POLLHUP | POLLERR)) {
       // A client sends nothing: this is its end of the connection closing.
@@ -1317,29 +1114,8 @@ void* audio_main(void* arg) {
         queue_format();
         may_lag = static_cast<size_t>(f[1]) * f[2] * (f[3] / 8) / 5;
         logf("ikernel: speaker: %u Hz, %u channels, %u bits", f[1], f[2], f[3]);
-        pthread_mutex_lock(&g_audio_shm_lock);
-        if (IdroidAudioShm* shm = ensure_audio_shm_locked()) {
-          shm->spk_rate.store(f[1], std::memory_order_relaxed);
-          shm->spk_channels.store(f[2], std::memory_order_relaxed);
-          shm->spk_bits.store(f[3], std::memory_order_relaxed);
-          shm->spk_active.store(1, std::memory_order_release);
-        }
-        pthread_mutex_unlock(&g_audio_shm_lock);
-      } else {
-        pthread_mutex_lock(&g_audio_shm_lock);
-        if (IdroidAudioShm* shm = ensure_audio_shm_locked()) {
-          if (!shm->spk_active.load(std::memory_order_relaxed)) {
-            shm->spk_rate.store(format[1], std::memory_order_relaxed);
-            shm->spk_channels.store(format[2], std::memory_order_relaxed);
-            shm->spk_bits.store(format[3], std::memory_order_relaxed);
-            shm->spk_active.store(1, std::memory_order_release);
-          }
-          spk_shm_push_locked(shm, record.data(), static_cast<size_t>(r));
-        }
-        pthread_mutex_unlock(&g_audio_shm_lock);
-        if (client >= 0 && out.size() <= may_lag) {
-          out.insert(out.end(), record.data(), record.data() + r);
-        }
+      } else if (client >= 0 && out.size() <= may_lag) {
+        out.insert(out.end(), record.data(), record.data() + r);
       }
     }
   }
@@ -1372,61 +1148,6 @@ int audio_open(bool cloexec) {
     return -1;
   }
   return pair[1];
-}
-
-int mic_open(bool cloexec) {
-  int fd = -1;
-  int wake_efd = -1;
-  if (connect_audio_shm_fds(&fd, &wake_efd, nullptr) && fd >= 0) {
-    void* m = mmap(nullptr, sizeof(IdroidAudioShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (m != MAP_FAILED) {
-      auto* shm = static_cast<IdroidAudioShm*>(m);
-      if (shm->magic == IDROID_AUDIO_SHM_MAGIC) {
-        shm->mic_active_until_ns.store(static_cast<uint64_t>(audio_mono_ns()) | 1ULL, std::memory_order_release);
-      }
-      munmap(m, sizeof(IdroidAudioShm));
-    }
-    if (wake_efd >= 0) {
-      uint64_t one = 1;
-      (void)write(wake_efd, &one, sizeof(one));
-      close(wake_efd);
-    }
-  }
-  if (fd < 0) {
-    fd = static_cast<int>(syscall(SYS_memfd_create, "idroid_mic_fallback", 1 /*MFD_CLOEXEC*/));
-    if (fd < 0) return -1;
-    if (ftruncate(fd, sizeof(IdroidAudioShm)) != 0) {
-      close(fd);
-      return -1;
-    }
-    void* m = mmap(nullptr, sizeof(IdroidAudioShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (m != MAP_FAILED) {
-      auto* shm = static_cast<IdroidAudioShm*>(m);
-      shm->magic = IDROID_AUDIO_SHM_MAGIC;
-      shm->version = IDROID_AUDIO_SHM_VERSION;
-      shm->mic_rate.store(48000, std::memory_order_relaxed);
-      shm->mic_channels.store(2, std::memory_order_relaxed);
-      munmap(m, sizeof(IdroidAudioShm));
-    }
-  }
-  if (!cloexec) fcntl(fd, F_SETFD, 0);
-  return fd;
-}
-
-void audio_shm_after_fork(bool child) {
-  if (!child) return;
-  g_audio_shm_lock = PTHREAD_MUTEX_INITIALIZER;
-  if (g_audio_wake_efd >= 0) {
-    close(g_audio_wake_efd);
-    g_audio_wake_efd = -1;
-  }
-  if (g_audio_shm_peer_fd >= 0) {
-    close(g_audio_shm_peer_fd);
-    g_audio_shm_peer_fd = -1;
-  }
-  g_audio_shm = nullptr;
-  g_last_shm_try_ns = 0;
-  g_last_wake_ns = 0;
 }
 
 // ---- the speaker's volume ----

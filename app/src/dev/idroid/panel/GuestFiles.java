@@ -49,7 +49,6 @@ final class GuestFiles {
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         int daemonsUpdated = copy(c, "assets/daemons/", new File(root, "usr/libexec"));
-        installDataAssets(c, "assets/metallib/", new File(root, "usr/share/idroid/metallib"));
         if (daemonsUpdated > 0) {
             new File(root, "System/Library/xpc/.launchd.carplay").delete();
         }
@@ -291,35 +290,10 @@ final class GuestFiles {
         }
     }
 
-    private static final String CARPLAY_BT_STAMP = "carplay-bt-v30\n";
-    private static final String[] PRUNED_NOISY_DAEMON_KEYS = {
-            "/System/Library/LaunchDaemons/com.apple.ctkd.plist",
-            "/System/Library/LaunchDaemons/com.apple.deviceaccessd.plist",
-            "/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist",
-            "/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
-            "/System/Library/LaunchDaemons/com.apple.ftp-proxy-embedded.plist",
-            "/System/Library/LaunchDaemons/com.apple.PerfPowerServicesExtended.plist",
-            "/System/Library/LaunchDaemons/com.apple.perfpowermetricd.plist",
-            "/System/Library/LaunchDaemons/com.apple.progressd.plist",
-            "/System/Library/LaunchDaemons/com.apple.routined.plist",
-    };
+    private static final String CARPLAY_BT_STAMP = "carplay-bt-v31\n";
+    private static final String[] PRUNED_NOISY_DAEMON_KEYS = {};
     private static final String[] DISABLED_DAEMON_LABELS = {
-            "com.apple.AccessibilityUIServer",
-            "com.apple.assistant_cdmd",
             "com.apple.bluetoothd",
-            "com.apple.ctkd",
-            "com.apple.deviceaccessd",
-            "com.apple.diagnosticd",
-            "com.apple.fairplayd.A2",
-            "com.apple.fairplayd.H2",
-            "com.apple.ftp-proxy-embedded",
-            "com.apple.intelligencecontextd",
-            "com.apple.metrickitd",
-            "com.apple.PerfPowerServicesExtended",
-            "com.apple.perfpowermetricd",
-            "com.apple.progressd",
-            "com.apple.promotedcontentd",
-            "com.apple.routined",
     };
     // Only layer the CarPlay / iAP2 daemons that upstream fwprep disabled; leave all daemons
     // already managed by fwprep (launchdReenabledLabels, launchdCoreKeepLabels, chronod, linkd,

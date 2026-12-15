@@ -290,4 +290,27 @@
     <string name="running_channel">시스템 실행 중</string>
     <string name="running_title">iOS가 실행 중입니다</string>
     <string name="running_text">알림과 타이머가 계속 작동하도록 백그라운드에서 실행합니다.</string>
+    <string name="settings_privilege">권한 브리지 (Shizuku / Root)</string>
+    <string name="settings_privilege_help">제한 없는 Wi-Fi 스캔, CarPlay 핫스팟 자동 전환, 블루투스 제어 및 USB 장치 패스스루를 위한 선택적 백엔드입니다. 끄면 표준 Android SDK를 사용합니다.</string>
+    <string name="settings_priv_mode_off">끔 (표준 Android SDK)</string>
+    <string name="settings_priv_mode_auto">자동 (Shizuku 또는 직접 Root)</string>
+    <string name="settings_priv_mode_shizuku">Shizuku만 사용</string>
+    <string name="settings_priv_mode_root">직접 Root만 사용</string>
+    <string name="settings_priv_status_off">끔 · 표준 Android SDK</string>
+    <string name="settings_priv_status_root">활성 (직접 Root) · BT %1$s</string>
+    <string name="settings_priv_status_shizuku_root">활성 (Shizuku Root) · BT %1$s</string>
+    <string name="settings_priv_status_shizuku_adb">활성 (Shizuku ADB) · BT %1$s</string>
+    <string name="settings_priv_status_waiting">%1$s · 탭하여 연결 또는 모드 변경</string>
+    <string name="settings_priv_mac_unknown">미확인</string>
+    <string name="settings_bt_mac">블루투스 MAC 주소</string>
+    <string name="settings_bt_mac_help">iOS IOKit, Bonjour 및 무선 CarPlay에 전달되는 기기 블루투스 MAC 주소입니다. Shizuku/Root로 자동 감지하거나 Android 설정 → 휴대전화 정보 → 상태에서 직접 입력할 수 있습니다.</string>
+    <string name="settings_bt_mac_auto">자동 · %1$s</string>
+    <string name="settings_bt_mac_manual">수동 · %1$s</string>
+    <string name="settings_bt_mac_hint">AA:BB:CC:DD:EE:FF (비우면 자동 감지)</string>
+    <string name="settings_bt_mac_reset">자동</string>
+    <string name="settings_bt_mac_invalid">올바른 6바이트 하드웨어 MAC 주소를 입력하세요 (AA:BB:CC:DD:EE:FF)</string>
+    <string name="settings_usb_passthrough">USB 장치 패스스루</string>
+    <string name="settings_usb_passthrough_detail">iOS를 Apple USB 장치로 노출합니다 (3uTools, Finder, 유선 CarPlay). 끄면 기본 Android USB 모드로 복원됩니다</string>
+    <string name="settings_usb_passthrough_need_root">USB 장치 패스스루는 직접 Root 또는 Shizuku (Root)가 필요합니다</string>
+    <string name="settings_usb_passthrough_failed">USB 장치 패스스루를 활성화할 수 없습니다 (%1$s)</string>
 </resources>
