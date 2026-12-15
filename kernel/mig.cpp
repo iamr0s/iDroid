@@ -483,7 +483,6 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
     }
     case 13: {  // TASK_SECURITY_TOKEN (2 words)
       if (cap < 2) return 0;
-      int32_t pid = ipc::pid_of_task(task);
       proc::Cred cr{};
       if (pid < 0 || !proc::cred_of_pid(pid, &cr)) return 0;
       out[0] = static_cast<int32_t>(cr.euid);

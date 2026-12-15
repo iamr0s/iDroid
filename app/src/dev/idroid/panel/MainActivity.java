@@ -156,7 +156,6 @@ public final class MainActivity extends Activity {
         if (!Device.current(this).ios()) {
             WifiLink.stop();
             HostBluetooth.stop();
-            UsbMuxLink.stop();
             LocationLink.stop(this);
             HostVideoEncoder.getInstance().stop();
         }
@@ -171,7 +170,6 @@ public final class MainActivity extends Activity {
         if (Device.current(this).ios()) {
             WifiLink.start(this);
             HostBluetooth.start(this);
-            if (UsbMuxLink.isPreferenceEnabled(this)) UsbMuxLink.start(this);
             HostVideoEncoder.getInstance().start();
         }
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).

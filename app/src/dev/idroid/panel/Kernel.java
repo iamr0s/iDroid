@@ -67,7 +67,6 @@ final class Kernel {
             if (cur.ios()) {
                 WifiLink.start(c);
                 HostBluetooth.start(c);
-                if (UsbMuxLink.isPreferenceEnabled(c)) UsbMuxLink.start(c);
                 HostVideoEncoder.getInstance().start();
             }
             if (cur == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
@@ -106,17 +105,11 @@ final class Kernel {
         if (device.ios()) {
             WifiLink.start(c);
             HostBluetooth.start(c);
-            boolean usbEnabled = UsbMuxLink.isPreferenceEnabled(c);
-            if (usbEnabled) UsbMuxLink.start(c);
             HostVideoEncoder.getInstance().start();
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
             cmd.add("--bt-socket");
             cmd.add(HostBluetooth.socketPath(c).getPath());
-            if (usbEnabled) {
-                cmd.add("--usbmux-socket");
-                cmd.add(UsbMuxLink.socketPath(c).getPath());
-            }
             String btMac = HostPrivilege.peekFastBluetoothMac(c);
             if (HostPrivilege.isValidHardwareMac(btMac) && !extra.contains("--bt-mac")) {
                 cmd.add("--bt-mac");

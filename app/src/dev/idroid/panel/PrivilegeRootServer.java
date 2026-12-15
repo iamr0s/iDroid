@@ -29,8 +29,7 @@ import java.lang.reflect.Method;
  * Shizuku ROOT ({@code Shizuku.bindUserService}).
  *
  * <p>Provides {@code <0.3ms} pure Binder forwarding ({@link #CODE_TRANSACT_REMOTE} using
- * {@link Parcel#appendFrom}) and extensible UID-0 kernel operations (such as ConfigFS /
- * FunctionFS USB Gadget setup in {@link UsbGadgetController}) with automatic teardown when
+ * {@link Parcel#appendFrom}) and extensible UID-0 kernel operations with automatic teardown when
  * the client app process exits.
  */
 @SuppressLint({"PrivateApi", "NewApi", "SoonBlockedPrivateApi", "BlockedPrivateApi", "DiscouragedPrivateApi"})
@@ -60,24 +59,11 @@ public final class PrivilegeRootServer extends Binder {
     /** Public no-arg constructor required by Shizuku UserService. */
     public PrivilegeRootServer() {
         attachInterface(null, DESCRIPTOR);
-        initUsbExtensionIfPresent();
     }
 
     /** Optional Context constructor supported by Shizuku UserService v13+. */
     public PrivilegeRootServer(Context context) {
         this();
-    }
-
-    private static void initUsbExtensionIfPresent() {
-        if (extensionHandler != null) return;
-        try {
-            Class<?> cls = Class.forName("dev.idroid.panel.UsbGadgetController");
-            Object inst = cls.getDeclaredConstructor().newInstance();
-            if (inst instanceof ExtensionHandler) {
-                extensionHandler = (ExtensionHandler) inst;
-            }
-        } catch (Throwable ignored) {
-        }
     }
 
     @Override

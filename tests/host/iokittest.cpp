@@ -161,9 +161,6 @@ namespace wifi {
 bool enabled() { return false; }
 }  // namespace wifi
 
-namespace usbmux {
-bool enabled() { return false; }
-}  // namespace usbmux
 
 static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
 static uint8_t g_fake_desktop_bgra[64 * 64 * 4];

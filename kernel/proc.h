@@ -158,10 +158,6 @@ bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
 // A targeted sandbox container extension takes effect only when the recipient consumes it.
 void issue_container(int32_t pid, const char* path);
 void consume_container(const char* path);
-// dyld_all_image_infos location registered via PROC_INFO_CALL_SET_DYLD_IMAGES (0xf)
-// and queried via task_info(TASK_DYLD_INFO).
-void set_dyld_info(uint64_t addr, uint64_t size);
-bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).

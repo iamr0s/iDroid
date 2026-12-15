@@ -1310,23 +1310,6 @@ uint32_t persona_of_pid(int32_t pid) {
   return p->persona;
 }
 
-void set_dyld_info(uint64_t addr, uint64_t size) {
-  if (!g) return;
-  shm::Hold h(g->lock);
-  self().dyld_info_addr = addr;
-  self().dyld_info_size = size;
-}
-
-bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size) {
-  if (!g) return false;
-  shm::Hold h(g->lock);
-  Proc* p = by_pid(pid ? pid : self().pid);
-  if (!p || !p->dyld_info_addr) return false;
-  if (addr) *addr = p->dyld_info_addr;
-  if (size) *size = p->dyld_info_size;
-  return true;
-}
-
 int32_t asid() {
   int32_t v = self().asid;
   return v ? v : 100000;

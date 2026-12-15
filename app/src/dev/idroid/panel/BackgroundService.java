@@ -33,7 +33,7 @@ public final class BackgroundService extends Service {
     private PanelLink headlessLink;
 
     private static final PanelLink.Listener NOOP_PANEL = new PanelLink.Listener() {
-        @Override public void onFrame(int width, int height, ByteBuffer pixels) {}
+        @Override public boolean onFrame(int width, int height, ByteBuffer pixels) { return false; }
         @Override public void onPower(PanelLink source, boolean on, int refreshHz) {}
         @Override public void onConnection(PanelLink source, boolean connected) {}
     };

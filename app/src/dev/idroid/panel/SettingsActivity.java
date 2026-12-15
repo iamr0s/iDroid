@@ -449,30 +449,6 @@ public final class SettingsActivity extends Activity {
                     R.string.settings_privilege_help, v -> choosePrivilegeMode());
             ui.row(guest, getString(R.string.settings_bt_mac), bluetoothMacStatusText(),
                     R.string.settings_bt_mac_help, v -> editBluetoothMacOverride());
-            ui.switchRow(guest, getString(R.string.settings_usb_passthrough),
-                    getString(R.string.settings_usb_passthrough_detail),
-                    UsbMuxLink.isPreferenceEnabled(this),
-                    (button, checked) -> {
-                        if (checked && HostPrivilege.getMode(this) == HostPrivilege.Mode.OFF) {
-                            button.setChecked(false);
-                            android.widget.Toast.makeText(this, R.string.settings_usb_passthrough_need_root,
-                                    android.widget.Toast.LENGTH_LONG).show();
-                            return;
-                        }
-                        UsbMuxLink.setEnabled(this, checked, (ok, err) -> runOnUiThread(() -> {
-                            if (!ok && checked) {
-                                getSharedPreferences("panel", MODE_PRIVATE).edit()
-                                        .putBoolean(UsbMuxLink.ENABLED, false).apply();
-                                if (!isFinishing() && !isDestroyed()) {
-                                    button.setChecked(false);
-                                    android.widget.Toast.makeText(this,
-                                            getString(R.string.settings_usb_passthrough_failed,
-                                                    err != null ? err : "error"),
-                                            android.widget.Toast.LENGTH_LONG).show();
-                                }
-                            }
-                        }));
-                    });
         }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());

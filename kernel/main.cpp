@@ -24,7 +24,6 @@
 #include "sensors.h"
 #include "torch.h"
 #include "trap.h"
-#include "usbmux.h"
 #include "wifi.h"
 #include "commpage.h"
 #include "loader.h"
@@ -53,7 +52,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
-          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] [--bt-socket PATH] [--usbmux-socket PATH] [--bt-mac MAC] "
+          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] [--bt-socket PATH] [--bt-mac MAC] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -99,7 +98,6 @@ int main(int argc, char** argv) {
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
   const char* bt_socket = nullptr;
-  const char* usbmux_socket = nullptr;
   const char* bt_mac_arg = nullptr;
   int first_pid = -1;
   const char* envs[64];
@@ -162,7 +160,6 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
     else if (!strcmp(argv[i], "--bt-socket") && i + 1 < argc) bt_socket = argv[++i];
-    else if (!strcmp(argv[i], "--usbmux-socket") && i + 1 < argc) usbmux_socket = argv[++i];
     else if (!strcmp(argv[i], "--bt-mac") && i + 1 < argc) bt_mac_arg = argv[++i];
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
@@ -275,7 +272,6 @@ int main(int argc, char** argv) {
   wifi::init();
   if (wifi_socket) wifi::enable();
   if (bt_socket) trap::set_bt_socket(bt_socket);
-  if (usbmux_socket) usbmux::enable();
   if (bt_mac_arg) {
     if (iokit::set_bt_mac(bt_mac_arg)) wifi::set_mac(iokit::bt_mac());
     else logf("ikernel: ignoring invalid --bt-mac");
@@ -287,7 +283,6 @@ int main(int argc, char** argv) {
   }
   if (wifi_socket && hostlink::serve_wifi(wifi_socket) && !wifi::wait_for_report())
     logf("ikernel: wifi link: no initial reading");
-  if (usbmux_socket) usbmux::start(usbmux_socket);
   torch::init();  // before the first fork: shared torch state and requests
   if (torch_socket) hostlink::serve_torch(torch_socket);
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1

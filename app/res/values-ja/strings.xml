@@ -321,8 +321,4 @@
     <string name="settings_bt_mac_hint">AA:BB:CC:DD:EE:FF（空欄で自動取得）</string>
     <string name="settings_bt_mac_reset">自動に戻す</string>
     <string name="settings_bt_mac_invalid">有効な 6 バイトの MAC アドレス（AA:BB:CC:DD:EE:FF）を入力してください</string>
-    <string name="settings_usb_passthrough">USB デバイスパススルー</string>
-    <string name="settings_usb_passthrough_detail">iOS を Apple USB デバイスとして接続（3uTools、Finder、有線 CarPlay 対応）。オフ時に元の USB 構成を復元します</string>
-    <string name="settings_usb_passthrough_need_root">USB パススルーには直接 Root または Shizuku（Root）が必要です</string>
-    <string name="settings_usb_passthrough_failed">USB パススルーを有効にできませんでした（%1$s）</string>
 </resources>
