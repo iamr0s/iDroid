@@ -147,11 +147,108 @@ public final class MotionAxesTest {
               "mixed-axis pitchX90 rotation " + rot + " maps screen basis to expected world axes");
     }
 
+    private static boolean nearDeg(float got, float want) {
+        float d = Math.abs(got - want) % 360f;
+        if (d > 180f) d = 360f - d;
+        return d < 1e-2f;
+    }
+
+    private static void testEnuToNwuAndCompassHeading() {
+        float[] enu = new float[4];
+        float[] nwu = new float[4];
+
+        // 1. Flat face-up pointing Magnetic North (ENU identity [w=1, 0, 0, 0]):
+        //    - Heading must be 0°.
+        //    - In iOS NWU (+X=North, +Y=West, +Z=Up), locationd's Row 0 of R(q_nwu)
+        //      (Magnetic North in device frame) must point along +Y_screen (0, +1, 0),
+        //      and -Row 2 (gravity in device frame) must be (0, 0, -1).
+        MotionAxes.remapQuaternion(MotionAxes.ROTATION_0, new float[]{1, 0, 0, 0}, enu);
+        MotionAxes.enuToNwuQuaternion(enu, nwu);
+        check(nearDeg(MotionAxes.headingFromEnuQuaternion(enu), 0f), "flat North heading is 0°");
+        float qx = nwu[0], qy = nwu[1], qz = nwu[2], qw = nwu[3];
+        float northDevX = 1f - 2f * (qy * qy + qz * qz);
+        float northDevY = 2f * (qx * qy - qw * qz);
+        float northDevZ = 2f * (qx * qz + qw * qy);
+        float gravDevX = -2f * (qx * qz - qw * qy);
+        float gravDevY = -2f * (qy * qz + qw * qx);
+        float gravDevZ = -(1f - 2f * (qx * qx + qy * qy));
+        check(near(northDevX, 0f) && near(northDevY, 1f) && near(northDevZ, 0f),
+              "NWU attitude Row 0 places Magnetic North along +Y_screen");
+        check(near(gravDevX, 0f) && near(gravDevY, 0f) && near(gravDevZ, -1f),
+              "NWU attitude -Row 2 places gravity along -Z_screen when flat face-up");
+
+        // 2. Flat face-up rotated clockwise to East (90°), South (180°), West (270°):
+        //    Turning phone CW by H around +Z corresponds to q_dev = (cos(-H/2), 0, 0, sin(-H/2)).
+        float[] headings = {0f, 45f, 90f, 135f, 180f, 225f, 270f, 315f};
+        for (float h : headings) {
+            double half = Math.toRadians(-h * 0.5);
+            float[] qDev = {(float) Math.cos(half), 0f, 0f, (float) Math.sin(half)};
+            MotionAxes.remapQuaternion(MotionAxes.ROTATION_0, qDev, enu);
+            MotionAxes.enuToNwuQuaternion(enu, nwu);
+            float norm2 = nwu[0] * nwu[0] + nwu[1] * nwu[1] + nwu[2] * nwu[2] + nwu[3] * nwu[3];
+            check(near(norm2, 1f), "NWU quaternion preserves unit norm at " + h + "°");
+            check(nearDeg(MotionAxes.headingFromEnuQuaternion(enu), h),
+                  "flat compass heading matches " + h + "°");
+        }
+
+        // 3. Upright 90° portrait (user holding phone vertically looking at screen):
+        //    q_enu = q_z(-H) * q_x(+90°). Sightline out of back camera (-Z_screen) points along H.
+        for (float h : new float[]{0f, 90f, 180f, 270f}) {
+            double half = Math.toRadians(-h * 0.5);
+            float cz = (float) Math.cos(half), sz = (float) Math.sin(half);
+            // Hamilton product (cz, 0, 0, sz) * (S2, S2, 0, 0) in [w, x, y, z] order:
+            float[] qUpright = {cz * S2, cz * S2, -sz * S2, sz * S2};
+            MotionAxes.remapQuaternion(MotionAxes.ROTATION_0, qUpright, enu);
+            check(nearDeg(MotionAxes.headingFromEnuQuaternion(enu), h),
+                  "upright 90° portrait compass heading avoids gimbal lock at " + h + "°");
+        }
+
+        // 4. Verify R_z(-90 deg) ENU -> NWU conversion preserves device-frame gravity [0, 0, -1]
+        //    identically across arbitrary 3D pitch/roll/yaw attitudes (so switching 6-axis
+        //    DEVICE_MOTION 0xFF0C/0x05 to north-referenced NWU for Amap 2D/3D keeps identical
+        //    pitch/roll/gravity for non-compass 6-axis apps).
+        float[] tilted = {0.8535534f, 0.3535534f, 0.3535534f, 0.1464466f};
+        MotionAxes.remapQuaternion(MotionAxes.ROTATION_0, tilted, enu);
+        MotionAxes.enuToNwuQuaternion(enu, nwu);
+        float ex = enu[0], ey = enu[1], ez = enu[2], ew = enu[3];
+        float nx = nwu[0], ny = nwu[1], nz = nwu[2], nw = nwu[3];
+        float gEnuX = -2f * (ex * ez - ew * ey);
+        float gEnuY = -2f * (ey * ez + ew * ex);
+        float gEnuZ = -(1f - 2f * (ex * ex + ey * ey));
+        float gNwuX = -2f * (nx * nz - nw * ny);
+        float gNwuY = -2f * (ny * nz + nw * nx);
+        float gNwuZ = -(1f - 2f * (nx * nx + ny * ny));
+        check(near(gEnuX, gNwuX) && near(gEnuY, gNwuY) && near(gEnuZ, gNwuZ),
+              "ENU -> NWU preserves device-frame gravity vector identically");
+    }
+
+    private static void testGnssCourseAndSpeedFilter() {
+        check(near(MotionAxes.filterSpeed(false, 5f), -1f), "missing speed reports -1");
+        check(near(MotionAxes.filterSpeed(true, 0.18f), 0f), "stationary speed jitter < 0.3 m/s clamps to 0");
+        check(near(MotionAxes.filterSpeed(true, 3.5f), 3.5f), "moving speed passes through");
+
+        // Stationary or slow walk (< 1.0 m/s): stale Android bearing must NOT override compass heading.
+        check(near(MotionAxes.filterCourse(true, 247f, true, 0f), -1f),
+              "stationary stale Android bearing is suppressed (-1) so Amap uses compass heading");
+        check(near(MotionAxes.filterCourse(true, 132f, true, 0.6f), -1f),
+              "sub-1 m/s noisy bearing is suppressed (-1)");
+        check(near(MotionAxes.filterCourse(true, 90f, false, 0f), -1f),
+              "bearing without speed is suppressed (-1)");
+        check(near(MotionAxes.filterCourse(false, 90f, true, 8f), -1f),
+              "missing bearing reports -1");
+        check(near(MotionAxes.filterCourse(true, 275.5f, true, 1.5f), 275.5f),
+              "moving >= 1.0 m/s emits normalized true course");
+        check(near(MotionAxes.filterCourse(true, -15f, true, 5.0f), 345f),
+              "negative bearing wraps to [0, 360)");
+    }
+
     public static void main(String[] args) {
         testVectorRemap();
         testFoldablePortraitAndLandscapeGravity();
         testFoldingDisplay();
         testQuaternionRemap();
+        testEnuToNwuAndCompassHeading();
+        testGnssCourseAndSpeedFilter();
         if (failures > 0) {
             System.err.println(failures + " failed");
             System.exit(1);

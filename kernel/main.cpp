@@ -276,6 +276,7 @@ int main(int argc, char** argv) {
   shm::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
+  hostlink::init();
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report

@@ -109,6 +109,8 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 		{name: "version 4 without a retained tree", stamp: "4\n", hasBattery: true, motion: []string{"accel", "gyro", "compass"}},
 		{name: "version 7 without a retained tree", stamp: "7\n", hasBattery: true,
 			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
+		{name: "version 8 without a retained tree", stamp: "8\n", hasBattery: true,
+			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
 		{name: "version 6 without a retained tree", stamp: "6\n", hasBattery: true,
 			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
 	} {

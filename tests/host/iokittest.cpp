@@ -164,6 +164,7 @@ void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void brightness(uint32_t) {}
 void sensor_interval(Sensor, uint32_t) {}
+bool sensor_interval_of(Sensor, uint32_t*) { return false; }
 void set_scanout(bool (*)(Picture*), void (*)()) {}
 static void (*g_changed_hook)() = nullptr;
 void changed(bool) {

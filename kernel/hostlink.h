@@ -107,18 +107,36 @@ extern const char* g_audio_socket;  // --audio-socket: the speaker's Unix socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 // The motion sensors, by their number in 'IDSR' and 'IDSN'.
-enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5 };
-inline constexpr int kSensors = 5;
+enum Sensor : int {
+  kAccelerometer = 1,
+  kGyro = 2,
+  kMagnetometer = 3,
+  kDeviceMotion = 4,
+  kOrientation = 5,
+  kCompassMotion = 6,
+};
+inline constexpr int kSensors = 6;
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kTrackpad, kKey, kStylus, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer } kind;
+  enum Kind : uint32_t {
+    kTouch,
+    kTrackpad,
+    kKey,
+    kStylus,
+    kDisconnected,
+    kWheel,
+    kSensor,
+    kDeviceMotion,
+    kPointer,
+    kCompassMotion,
+  } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; stylus: phase, flags; sensor: Sensor; pointer: buttons, flags
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; stylus: phase, flags; sensor: Sensor; pointer: buttons, flags; compass: 0, cal_level
   float x, y, z;  // touch / stylus: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
   float pressure;  // stylus tip pressure (0..1)
   float altitude;  // stylus tilt from vertical in radians (0..pi/2, 0 = perpendicular)
   float azimuth;   // stylus azimuth angle in radians (0..2*pi, 0 = +X right, pi/2 = +Y down)
-  float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
+  float motion[18];  // device motion [0..9]; compass motion adds mag_raw[3], mag_bias[3], heading, accuracy [10..17]
   uint64_t time_ns;  // touch, stylus, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);
@@ -170,6 +188,10 @@ struct TorchSession {
 };
 
 // The panel is switched on or off (it starts on).
+// Allocates shared sensor-rate table before the first fork so child processes (e.g. locationd)
+// immediately wake the panel server (backboardd) when setting ReportInterval.
+void init();
+
 void power(bool on);
 // CoreBrightness's 16.16 slider (DisplayBrightnessSliderPosition). Guest IOKit runs in
 // forked children; the value is published in shm. The panel listener (often also a guest)
@@ -179,6 +201,9 @@ void brightness(uint32_t slider);
 
 // How often iOS wants a motion sensor's samples (microseconds between them, 0: none).
 void sensor_interval(Sensor sensor, uint32_t us);
+// True once the guest has explicitly configured ReportInterval for `sensor`, storing the
+// latest interval (microseconds, 0: off) in *out_us.
+bool sensor_interval_of(Sensor sensor, uint32_t* out_us);
 
 // The picture: what the framebuffer shows now, BGRA8 or RGBA16F rows. The link
 // reads it between lock and unlock (lock: false if there is none), when it is told the

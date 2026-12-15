@@ -29,7 +29,8 @@ final class PanelLink {
     private static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
     private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int SENSOR = 0x4E534449;       // 'IDSN'
-    private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
+    private static final int DEVICE_MOTION = 0x4D444449;   // 'IDDM'
+    private static final int COMPASS_MOTION = 0x4D434449;  // 'IDCM'
     private static final int CURSOR_OPT_IN = 0x55434449;  // 'IDCU'
     private static final int CURSOR_IMAGE = 0x42434449;   // 'IDCB'
     private static final int CURSOR_POS = 0x50434449;     // 'IDCP'
@@ -199,6 +200,13 @@ final class PanelLink {
         else sendSensor(nanos, b);
     }
 
+    /** 9-axis compass device motion: NWU attitude, rate, userAccel, magRaw, magBias, heading, accuracy, calLevel. */
+    void compassMotion(long nanos, float[] m, int calLevel) {
+        ByteBuffer b = ByteBuffer.allocate(80).order(ByteOrder.LITTLE_ENDIAN).putInt(COMPASS_MOTION);
+        for (int i = 0; i < 18; ++i) b.putFloat(m[i]);
+        sendSensor(nanos, b.putInt(calLevel));
+    }
+
     /** Device motion: attitude x, y, z, w, rotation rate, user acceleration (hostlink.h). */
     void deviceMotion(long nanos, float[] m) {
         ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).putInt(DEVICE_MOTION);
@@ -333,6 +341,7 @@ final class PanelLink {
                         if (a != power || b != rate) {
                             power = a;
                             rate = b;
+                            sensors.setScreenActive(a != 0);
                             listener.onPower(this, a != 0, b);
                         }
                         int level = c > 0 && c <= 65537 ? ((c - 1) * 100 + 32768) / 65536 : -1;
