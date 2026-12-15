@@ -119,7 +119,7 @@ jobs:
             app/src/dev/idroid/panel/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java
           java -cp build/host/java-classes dev.idroid.panel.FirmwareChunkLogTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
-            app/src/dev/idroid/panel/IpaSpace.java tests/host/IpaSpaceTest.java
+            app/src/dev/idroid/panel/IpaPayload.java app/src/dev/idroid/panel/IpaSpace.java tests/host/IpaSpaceTest.java
           java -cp build/host/java-classes dev.idroid.panel.IpaSpaceTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/IpaPayload.java tests/host/IpaPayloadTest.java
@@ -139,6 +139,9 @@ jobs:
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java
           java -cp build/host/java-classes dev.idroid.panel.PanelOutboxTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java
+          java -cp build/host/java-classes dev.idroid.panel.OrientationLockSyncTest
           ANDROID_JAR="$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"
           mkdir -p build/host/hidden-classes
           javac --release 8 -Xlint:-options -cp "$ANDROID_JAR" -d build/host/hidden-classes \
@@ -186,10 +189,13 @@ jobs:
             build/host/locktest
             build/host/pathtest
             build/host/waittest
+            build/host/credtest
             build/host/stattest
             build/host/torchtest
             build/host/iokittest
+            build/host/semtest
             build/host/threadinfotest
+            build/host/vulkanadapttest
           if-no-files-found: error
 
   scripts:
@@ -234,7 +240,7 @@ jobs:
           getconf PAGESIZE
           grep -m1 -E '^Features' /proc/cpuinfo
           grep -m1 -E '^CPU part' /proc/cpuinfo
-          file build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/torchtest build/host/iokittest build/host/threadinfotest || true
+          file build/android/ikernel build/host/locktest build/host/pathtest build/host/credtest build/host/waittest build/host/torchtest build/host/iokittest build/host/threadinfotest || true
       - name: Host tests
         run: |
           scripts/test-host.sh 2>&1 | tee locktest.log
@@ -353,7 +359,7 @@ jobs:
           [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
       - name: fwprep
         run: |
-          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/iokittest build/host/threadinfotest build/guest/*
+          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/host/credtest build/host/waittest build/host/iokittest build/host/threadinfotest build/guest/*
           [ ! -e build/android/ikernel-base ] || chmod 755 build/android/ikernel-base
           scripts/build-fwprep.sh host
       - name: IPSW

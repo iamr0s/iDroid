@@ -67,11 +67,16 @@ int g_nwr_maps = 0;
 vm::Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 bool g_cache_ready = false;
-// An exec can cross the --gpu-only boundary in either direction. The inherited
+// An exec can cross a --gpu-only or --gpu-not boundary. The inherited
 // read-only mappings then have the wrong CAMetalContextCreate implementation.
 bool g_cache_metal = false;
 bool needs_metal() {
-  return gpu::present() && (!gpu::restricted() || !gpu::kept_from_here());
+  if (!gpu::present()) return false;
+  // In an apps-only iOS boot, backboardd keeps the software renderer while
+  // applications and wallpaper extensions still need CAMetalContextCreate.
+  if (gpu::restricted() || (identity::ios() && gpu::kept_from("backboardd")))
+    return !gpu::kept_from_here();
+  return true;
 }
 bool g_cache_overflow = false;
 
@@ -234,8 +239,8 @@ void restore_metal_compositor() {
 // before fwprep kept it) stays as it is, drawn on the CPU. Where the window server is kept
 // from the GPU (--gpu-not backboardd: a GPU that draws for the apps alone), the words are
 // those of fwprep's second file, which has all but the window server's (appsRestoreFile).
-// For a phone without Metal, idroid-cpu supplies the PosterBoard fallback
-// instead. Its terminator keeps a short read from installing half the pair.
+// With software compositing, idroid-cpu supplies this cache's fallbacks.
+// Its terminator keeps a short read from installing a partial overlay.
 void apply_cache_words(const char* host_dir, const char* file) {
   char p[path::kMax];
   snprintf(p, sizeof p, "%s/%s", host_dir, file);
@@ -641,7 +646,7 @@ void map_shared_cache(const char* guest_dir) {
       apply_cache_words(host, gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
   }
   // Even GPU-backed extensions send their snapshots to the CPU window server.
-  if (identity::phone() && (!gpu::present() || (gpu::restricted() && gpu::kept_from("backboardd")))) {
+  if (identity::ios() && (!gpu::present() || gpu::kept_from("backboardd"))) {
     apply_cache_words(host, "idroid-cpu");
   }
   if (identity::phone()) set_counter_rate();

@@ -12,11 +12,14 @@
 
 #include <atomic>
 #include <cstring>
+#include <ctime>
 
+#include "commpage.h"
 #include "darwin.h"
 #include "fileport.h"
 #include "identity.h"
 #include "ipc.h"
+#include "kevent.h"
 #include "loader.h"
 #include "log.h"
 #include "path.h"
@@ -138,7 +141,10 @@ PersonaTable* personas() {
     // (every process runs in it here) and the system proxy persona launchd looks up.
     shm::Hold h(g_personas->lock);
     if (g_personas->n == 0) {
-      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501, "mobile");
+      // usermanagerd derives uid 501's personal persona unique string as this UUID and skips
+      // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it.
+      persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501,
+                   "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
       persona_fill(g_personas->info[1], 1001, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
       g_personas->n = 2;
       g_personas->next_id = 2;
@@ -158,6 +164,8 @@ PersonaTable* personas() {
 Sys fileport_makeport(int fd, uint64_t name_out) {
   if (torch::is_writable_fd(fd)) return Sys::fail(d::EPERM_);
   if (!vm::range_in_guest(name_out, sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
+  // XNU rejects kqueues, including duplicates, before creating a fileport.
+  if (kevent::is_kqueue(fd)) return Sys::fail(d::EINVAL_);
   uint64_t key = fileport::keep(fd);
   if (!key) {
     int error = errno;
@@ -402,33 +410,34 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_setaudit_addr: {
-      if (!a[0] || a[1] < 48) { *out = Sys::fail(d::EINVAL_); return true; }
-      const uint8_t* src = gp<uint8_t>(a[0]);
-      int32_t auid = -1, req_asid = 0;
-      uint32_t ms = 0, mf = 0;
-      uint64_t flags = 0;
-      memcpy(&auid, src + 0, 4);
-      memcpy(&ms, src + 4, 4);
-      memcpy(&mf, src + 8, 4);
-      memcpy(&req_asid, src + 36, 4);
-      memcpy(&flags, src + 40, 8);
+      uint8_t addr[48];  // auditinfo_addr_t
+      if (!a[0] || a[1] < sizeof addr) { *out = Sys::fail(d::EINVAL_); return true; }
+      if (!copy_in(addr, a[0], sizeof addr)) { *out = Sys::fail(d::EFAULT_); return true; }
+      int32_t asid;
+      memcpy(&asid, addr + 36, 4);
+      const bool assign = asid == -1 /*AU_ASSIGN_ASID*/ || asid == 0 /*AU_DEFAUDITSID*/;
       auto* t = audit_table();
-      int32_t new_asid = 0;
       {
         shm::Hold h(t->lock);
-        if (req_asid == -1 /*AU_ASSIGN_ASID*/) new_asid = t->next_asid++;
-        else if (req_asid == 0) new_asid = proc::asid();
-        else new_asid = req_asid;
-        auto* s = audit_alloc_locked(t, new_asid);
+        if (assign) {
+          do { asid = t->next_asid++; } while (audit_find_locked(t, asid));
+        }
+        auto* s = audit_alloc_locked(t, asid);
         if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
-        s->auid = auid;
-        s->mask_s = ms;
-        s->mask_f = mf;
-        memcpy(s->termid, src + 12, 24);
-        s->flags = flags;
+        memcpy(&s->auid, addr + 0, 4);
+        memcpy(&s->mask_s, addr + 4, 4);
+        memcpy(&s->mask_f, addr + 8, 4);
+        memcpy(s->termid, addr + 12, 24);
+        memcpy(&s->flags, addr + 40, 8);
       }
-      proc::set_asid(new_asid);
-      *out = Sys::ok(0);
+      proc::set_asid(asid);
+      // XNU returns the allocated session to the caller after adopting it. launchd
+      // uses this ASID to pass the new session to the processes it spawns.
+      if (assign) {
+        memcpy(addr + 36, &asid, 4);
+        if (!copy_out(a[0], addr, sizeof addr)) { *out = Sys::fail(d::EFAULT_); return true; }
+      }
+      *out = Sys::ok();
       return true;
     }
     case B_identitysvc:
@@ -602,9 +611,20 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_grab_pgo_data:
       *out = Sys::fail(d::ENOTSUP_);
       return true;
-    case B_thread_selfusage:
-      *out = Sys::ok(0);
+    case B_thread_selfusage: {
+      // Calling thread's CPU time in Mach timebase ticks. Darwin's
+      // clock_gettime(CLOCK_THREAD_CPUTIME_ID) treats 0 as an error (-1), which
+      // trips WTF::CPUTime::forCurrentThread()'s RELEASE_ASSERT in WebKit.
+      struct timespec ts {};
+      uint64_t ticks = 0;
+      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
+        ticks = static_cast<uint64_t>(ts.tv_sec) * commpage::kFrequency +
+                static_cast<uint64_t>(ts.tv_nsec) * commpage::kTimebaseDenom /
+                    commpage::kTimebaseNumer;
+      }
+      *out = Sys::ok(ticks ? ticks : 1);
       return true;
+    }
     case B_thread_selfcounts:
       if (a[1] && a[2]) memset(gp<uint8_t>(a[1]), 0, a[2]);
       *out = Sys::ok();

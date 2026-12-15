@@ -13,9 +13,8 @@ import android.os.Build;
 import android.util.Log;
 
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -48,8 +47,8 @@ final class AudioLink {
 
     private volatile boolean running = true;
     private boolean started;
-    private int port = PanelLink.PORT + 1;
-    private volatile Socket socket;
+    private File path;
+    private volatile HostSocket socket;
     private Thread thread;
     private volatile int latencyMs;
     private boolean usingNative;
@@ -91,9 +90,14 @@ final class AudioLink {
         return latencyMs;
     }
 
-    synchronized void start(int port) {
-        if (!running || started || port <= 0) return;
-        this.port = port;
+    /** The socket a system serves the speaker on, beside the device's root (--audio-socket). */
+    static File socketPath(android.content.Context c) {
+        return new File(Kernel.home(c), "audio.sock");
+    }
+
+    synchronized void start(File path) {
+        if (!running || started || path == null) return;
+        this.path = path;
         started = true;
         if (DisplayLink.LOADED) {
             try {
@@ -112,7 +116,7 @@ final class AudioLink {
     }
 
     void stop() {
-        Socket s;
+        HostSocket s;
         Thread t;
         boolean nat;
         synchronized (this) {
@@ -140,9 +144,7 @@ final class AudioLink {
         AudioTimestamp ts = new AudioTimestamp();
         while (running) {
             AudioTrack track = null;
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", port), 1000);  // the port after the panel's
-                s.setTcpNoDelay(true);
+            try (HostSocket s = HostSocket.connect(path)) {
                 synchronized (this) {
                     if (!running) break;
                     socket = s;

@@ -747,8 +747,18 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     return 0;
   }
 
-  if (flavor == 10 || flavor == 11 || flavor == 12) {
-    // POLICY_TIMESHARE_INFO (10, 5 words), POLICY_RR_INFO (11, 5 words), POLICY_FIFO_INFO (12, 4 words):
+  if (flavor == 10) {  // THREAD_SCHED_TIMESHARE_INFO (mach/policy.h)
+    if (*count < 5 || (!self && thread_gone(host_tid))) return 4;
+    // Same default priorities as THREAD_EXTENDED_INFO: maximum, base, current.
+    // The thread is not depressed and has no saved priority.
+    const int32_t info[5] = {63, 31, 31, 0, -1};
+    memcpy(out, info, sizeof info);
+    *count = 5;
+    return 0;
+  }
+
+  if (flavor == 11 || flavor == 12) {
+    // POLICY_RR_INFO (11, 5 words), POLICY_FIFO_INFO (12, 4 words):
     // queried by H264SW.videocodec worker pools right after pthread_create.
     const uint32_t pwords = flavor == 12 ? 4u : 5u;
     if (*count < pwords) return 4;
@@ -756,8 +766,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     memset(out, 0, pwords * sizeof(uint32_t));
     out[0] = 63;  // max_priority
     out[1] = 31;  // base_priority
-    if (flavor == 10) out[2] = 31;      // cur_priority
-    else if (flavor == 11) out[2] = 10; // quantum (ms)
+    if (flavor == 11) out[2] = 10; // quantum (ms)
     *count = pwords;
     return 0;
   }

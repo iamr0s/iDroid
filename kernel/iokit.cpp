@@ -18,7 +18,9 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
+#include <set>
 #include <new>
 #include <string>
 #include <utility>
@@ -1068,6 +1070,21 @@ void sync_display_timing() {
       }
       set_prop(n.props, "IOMFBDisplayRefresh", make_num(hz, 32));
     }
+    if (identity::mac()) {
+      Value layers;
+      layers.t = Value::kDict;
+      set_prop(layers, "MaxNumLayers", make_num(2, 32));
+      Value ffr;
+      ffr.t = Value::kBool;
+      ffr.b = false;
+      set_prop(layers, "FullFrameRequired", std::move(ffr));
+      set_prop(n.props, "IOMFBNumLayers", std::move(layers));
+      Value tval;
+      tval.t = Value::kBool;
+      tval.b = true;
+      set_prop(n.props, "IOMFBRGBMultiPlaneSupportKey", tval);
+      set_prop(n.props, "IOMFBRGBSupportsCursorOnSCLregionKey", tval);
+    }
   }
 }
 
@@ -1968,6 +1985,73 @@ void reset_hid_after_fork();
 
 }  // namespace
 
+uint64_t g_cursor_hash = 0;
+uint32_t g_cursor_hash_w = 0;
+uint32_t g_cursor_hash_h = 0;
+
+void update_cursor_layer(const std::string& inband, const uint32_t ids[5]) {
+  const uint32_t panel_w = static_cast<uint32_t>(kPanelWidth);
+  const uint32_t panel_h = static_cast<uint32_t>(kPanelHeight);
+  if (inband.size() < 0x150) return;
+  uint32_t active_mask = 0;
+  memcpy(&active_mask, inband.data() + 0x14c, sizeof active_mask);
+  const uint32_t sid = ids[2];
+  int32_t dst[4] = {};
+  memcpy(dst, inband.data() + 0x11c, sizeof dst);
+  if (!(active_mask & 2u)) return;
+  if (!sid || dst[2] <= 0 || dst[3] <= 0) {
+    hostlink::cursor_pos(0, 0, 0, 0, panel_w, panel_h, false);
+    return;
+  }
+  iosurface::Props lay{};
+  void* base = nullptr;
+  if (!iosurface::hold(sid, &lay, &base)) return;
+  const uint32_t w = static_cast<uint32_t>(lay.width);
+  const uint32_t h = static_cast<uint32_t>(lay.height);
+  const size_t min_bytes =
+      lay.offset + (h ? (static_cast<size_t>(h - 1) * lay.bytes_per_row + static_cast<size_t>(w) * 4) : 0);
+  if (base && w > 0 && h > 0 && w <= 1024 && h <= 1024 &&
+      lay.bytes_per_row >= static_cast<uint64_t>(w) * 4 && lay.alloc_size >= min_bytes) {
+    iosurface::cpu_reads(sid);
+    const uint8_t* pixels = static_cast<const uint8_t*>(base) + lay.offset;
+    uint64_t hash = 14695981039346656037ULL;
+    for (uint32_t y = 0; y < h; ++y) {
+      const uint8_t* row = pixels + static_cast<size_t>(y) * lay.bytes_per_row;
+      for (uint32_t x = 0; x < w; ++x) {
+        uint32_t px;
+        memcpy(&px, row + static_cast<size_t>(x) * 4, sizeof px);
+        hash ^= px;
+        hash *= 1099511628211ULL;
+      }
+    }
+    if (hash != g_cursor_hash || w != g_cursor_hash_w || h != g_cursor_hash_h) {
+      std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4);
+      const bool bgra = lay.pixel_format != 0x52474241u;
+      for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* src = pixels + static_cast<size_t>(y) * lay.bytes_per_row;
+        uint8_t* out = rgba.data() + static_cast<size_t>(y) * w * 4;
+        for (uint32_t x = 0; x < w; ++x) {
+          if (bgra) {
+            out[x * 4 + 0] = src[x * 4 + 2];
+            out[x * 4 + 1] = src[x * 4 + 1];
+            out[x * 4 + 2] = src[x * 4 + 0];
+            out[x * 4 + 3] = src[x * 4 + 3];
+          } else {
+            memcpy(out + x * 4, src + x * 4, 4);
+          }
+        }
+      }
+      hostlink::cursor_image(w, h, rgba.data());
+      g_cursor_hash = hash;
+      g_cursor_hash_w = w;
+      g_cursor_hash_h = h;
+    }
+    hostlink::cursor_pos(dst[0], dst[1], static_cast<uint32_t>(dst[2]), static_cast<uint32_t>(dst[3]),
+                         panel_w, panel_h, true);
+  }
+  iosurface::unhold(sid);
+}
+
 void reset_after_fork() {
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
@@ -1982,6 +2066,9 @@ void reset_after_fork() {
   g_swaps.clear();
   g_swaps_pid = 0;
   reset_hid_after_fork();
+  g_cursor_hash = 0;
+  g_cursor_hash_w = 0;
+  g_cursor_hash_h = 0;
 }
 
 namespace {
@@ -2005,7 +2092,8 @@ constexpr uint32_t kHidQueueBytes = 0x10000;                // the whole mapping
 constexpr uint32_t kHidQueueSize = kHidQueueBytes - 12 - 28;
 constexpr uint32_t kUsagePageGenericDesktop = 0x01, kUsagePageKeyboard = 0x07, kUsagePageConsumer = 0x0C,
                    kUsagePageDigitizer = 0x0D;
-constexpr uint32_t kUsagePointer = 0x02, kUsageKeyboard = 0x06, kUsageConsumerControl = 0x01, kUsageTouchScreen = 0x04;
+constexpr uint32_t kUsagePointer = 0x02, kUsageKeyboard = 0x06, kUsageConsumerControl = 0x01,
+                   kUsageTouchScreen = 0x04, kUsageStylus = 0x20;
 // The motion sensors, as the DeviceTree describes them (device-usage-page and device-usage
 // of accel, gyro and compass under the AOP): Apple's vendor page. Device motion and which
 // way up the phone is held, which the AOP works out itself, as locationd looks them up:
@@ -2030,6 +2118,7 @@ std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+struct { bool in_range, touching; int source; float x, y; } g_stylus;
 struct {
   bool down[2];
   bool moved, two_finger, dragging;
@@ -2278,6 +2367,106 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   q[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
   hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)));
+}
+
+// Apple Pencil stylus digitizer event (transducer_type = 0, orientation_type = 1 Polar).
+// Verified against IOHIDEventCreateDigitizerStylusEventWithPolarOrientation in IOKit and
+// UITouch in UIKitCore (iOS 27.2.1):
+// - tip_pressure (+0x40, 0xb000a): raw force units divided by 120.0 in -[UITouch force]
+//   (120.0 -> force 1.0 nominal; 500.0 -> force 4.1667 Apple Pencil max).
+// - quality (+0x60, 0xb000f): polar tilt from vertical in radians [0, pi/2]; UIKitCore
+//   computes UITouch.altitudeAngle = (pi/2) - quality.
+// - density (+0x68, 0xb0010): polar azimuth in radians [0, 2*pi); UIKitCore stores it
+//   directly as UITouch._azimuthAngleInWindow.
+void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, float y,
+                      float pressure, float altitude, float azimuth, uint64_t time_ns) {
+  const float cx = x < 0.f ? 0.f : x > 1.f ? 1.f : x;
+  const float cy = y < 0.f ? 0.f : y > 1.f ? 1.f : y;
+  const bool in_range = (flags & 1u) != 0 && phase != 2 && phase != 6;
+  const bool touch = in_range && ((flags & 2u) != 0) && phase != 0 && phase != 1 && phase != 5;
+  const bool eraser = (flags & 4u) != 0;
+  const bool barrel = (flags & 8u) != 0;
+
+  enum : uint32_t {
+    kRange = 1u,
+    kTouch = 2u,
+    kPosition = 4u,
+    kAttribute = 1u << 6,
+    kCancel = 1u << 7,
+  };
+  constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptInvert = 1u << 18,
+                     kOptDisplayIntegrated = 1u << 19;
+  constexpr uint32_t kDigitizer = 11, kStylus = 0;
+
+  uint32_t change = 0;
+  if (in_range != g_stylus.in_range) change |= kRange;
+  if (touch != g_stylus.touching) change |= kTouch;
+  if (phase == 1 || phase == 4 || (in_range && (cx != g_stylus.x || cy != g_stylus.y)))
+    change |= kPosition | kAttribute;
+  if (phase == 6) change |= kCancel;
+  if (!change) change = kPosition | kAttribute;
+
+  g_stylus.in_range = in_range;
+  g_stylus.touching = touch;
+  g_stylus.x = cx;
+  g_stylus.y = cy;
+
+  struct Element {
+    HidEventHeader h;
+    HidDigitizerEventData e;
+  } __attribute__((packed));
+  Element q[2] = {};
+
+  HidEventHeader head{};
+  head.timestamp = mach_time_of(d.input_time, time_ns);
+  head.sender = g_nodes[d.node].id;
+  head.options = kHidOptAbsolute | (in_range ? kOptRange : 0) | (touch ? kOptTouch : 0);
+  head.event_count = 2;
+
+  HidDigitizerEventData parent{};
+  parent.size = sizeof parent;
+  parent.type = kDigitizer;
+  parent.options = head.options | kOptDisplayIntegrated;
+  parent.x = cx;
+  parent.y = cy;
+  parent.transducer_type = kStylus;
+  parent.event_mask = change;
+  parent.child_event_mask = change;
+
+  HidDigitizerEventData tip{};
+  tip.size = sizeof tip;
+  tip.type = kDigitizer;
+  tip.options = head.options | (eraser ? kOptInvert : 0);
+  tip.depth = 1;
+  tip.x = cx;
+  tip.y = cy;
+  tip.transducer_index = 1;
+  tip.transducer_type = kStylus;
+  tip.identity = 1;
+  tip.event_mask = change;
+  tip.button_mask = (touch ? 1u : 0u) | (barrel ? 2u : 0u);
+  constexpr double kMaxPencilPressure = 500.0;      // 500 / 120 = 4.1667 UITouch.force
+  constexpr double kNominalPencilPressure = 120.0;  // 120 / 120 = 1.0 UITouch.force
+  constexpr double kHalfPi = 1.5707963267948966;
+  constexpr double kTwoPi = 6.2831853071795865;
+  tip.tip_pressure =
+      touch ? (pressure > 0.f ? (pressure > 1.f ? kMaxPencilPressure
+                                                : static_cast<double>(pressure) * kMaxPencilPressure)
+                              : kNominalPencilPressure)
+            : 0.0;
+  tip.barrel_pressure = barrel ? 1.0 : 0.0;
+  tip.orientation_type = 1;  // kIOHIDDigitizerOrientationTypePolar
+  tip.quality = altitude < 0.f ? 0.0 : altitude > kHalfPi ? kHalfPi : static_cast<double>(altitude);
+  tip.density = azimuth < 0.f ? 0.0 : azimuth >= kTwoPi ? 0.0 : static_cast<double>(azimuth);
+  tip.irregularity = 1.0;  // +0x70: quality
+  tip.major_radius = tip.minor_radius = 0.5;
+
+  q[0].h = head;
+  q[0].e = parent;
+  q[1].h = head;
+  q[1].h.options = tip.options;
+  q[1].e = tip;
+  hid_enqueue(d, q, sizeof q);
 }
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
@@ -2667,9 +2856,49 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
   hid_enqueue(d, &q, sizeof q.h + sizeof q.e + n * sizeof(Child));
 }
 
+// User devices and the event system live in different guest processes. Deliver reports
+// in order to the process that owns the consumer service's IODataQueue and Mach port.
+struct ButtonReport { uint64_t timestamp; bool down; };
+struct ButtonReports {
+  shm::Lock lock;
+  std::atomic<uint32_t> changed;
+  std::atomic<uint32_t> orientation;  // latest UIDeviceOrientation (1..6, 0=unset -> 1)
+  uint32_t head, count;
+  ButtonReport pending[32];
+};
+ButtonReports* g_buttons;
+pid_t g_button_reader;
+
+// Under g_hid_lock. The ringer is a persistent switch, handled separately.
+std::map<uint32_t, std::set<int>> g_key_sources;
+
+void panel_key(uint32_t key, bool down) {
+  const uint32_t page = key >> 16, usage = key & 0xffff;
+  HidService* d = (page == kUsagePageKeyboard)
+                      ? hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard)
+                      : nullptr;
+  if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
+  if (d) enqueue_key(*d, page, usage, down);
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kDisconnected) {
+    for (auto it = g_key_sources.begin(); it != g_key_sources.end();) {
+      it->second.erase(in.source);
+      if (it->second.empty()) {
+        panel_key(it->first, false);
+        it = g_key_sources.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if ((g_stylus.in_range || g_stylus.touching) && g_stylus.source == in.source) {
+      HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
+      if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+      if (s) stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, 0);
+      else g_stylus = {};
+    }
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
       for (uint32_t i = 0; i < 5; ++i) {
         auto& f = g_fingers[i];
@@ -2685,6 +2914,26 @@ void input_from_host(const hostlink::Input& in) {
       if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer))
         pointer_from_host(*p, 0.0, 0.0, 0);
     }
+    return;
+  }
+  if (in.kind == hostlink::Input::kStylus) {
+    HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
+    if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
+    if (!s || !s->queue || !s->notify_port) return;
+    if (in.a == 3) {  // STYLUS_DOWN
+      if (g_stylus.touching || (g_stylus.in_range && g_stylus.source != in.source)) {
+        stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
+      }
+      g_stylus.source = in.source;
+    } else if (in.a == 0) {  // STYLUS_HOVER_ENTER
+      if ((g_stylus.in_range || g_stylus.touching) && g_stylus.source != in.source) {
+        stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
+      }
+      g_stylus.source = in.source;
+    } else if (g_stylus.source != in.source) {
+      return;
+    }
+    stylus_from_host(*s, in.a, in.b, in.x, in.y, in.pressure, in.altitude, in.azimuth, in.time_ns);
     return;
   }
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kTrackpad) {
@@ -2806,11 +3055,19 @@ void input_from_host(const hostlink::Input& in) {
     }
   } else if (in.kind == hostlink::Input::kKey) {
     const uint32_t page = in.a >> 16, usage = in.a & 0xffff;
-    HidService* d = (page == kUsagePageKeyboard)
-                        ? hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard)
-                        : nullptr;
-    if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
-    if (d) enqueue_key(*d, page, usage, in.b != 0);
+    // Track the keyboard and consumer ranges sent by panel clients. Keep repeated
+    // downs, but don't release a key still held on another connection.
+    if ((page == kUsagePageKeyboard && usage <= 0xff) ||
+        (page == kUsagePageConsumer && usage <= 0x3ff)) {
+      if (in.b) {
+        g_key_sources[in.a].insert(in.source);
+      } else if (auto it = g_key_sources.find(in.a); it != g_key_sources.end()) {
+        it->second.erase(in.source);
+        if (!it->second.empty()) return;
+        g_key_sources.erase(it);
+      }
+    }
+    panel_key(in.a, in.b != 0);
   } else if (in.kind == hostlink::Input::kPointer) {
     if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
       set_pointer_buttons(in.source, in.a & kPointerButtonMask);
@@ -2823,15 +3080,23 @@ void input_from_host(const hostlink::Input& in) {
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
+      if (m.sensor == hostlink::kOrientation) {
+        uint32_t orient = static_cast<uint32_t>(in.x);
+        const bool synthetic = in.y != 0.f;
+        const bool seed_only = in.z != 0.f;
+        if (!synthetic && orient >= 1 && orient <= 6 && g_buttons)
+          g_buttons->orientation.store(orient, std::memory_order_release);
+        if (!seed_only) {
+          if (HidService* d = hid_service_for(m.page, m.usage))
+            orientation_from_host(*d, orient, in.time_ns);
+        }
+        return;
+      }
       HidService* d = hid_service_for(m.page, m.usage);
       if (!d) {
         const int n = hid_node_of(m.page, m.usage);
         if (n < 0) return;
         d = hid_service(n);
-      }
-      if (m.sensor == hostlink::kOrientation) {
-        orientation_from_host(*d, static_cast<uint32_t>(in.x), in.time_ns);
-        return;
       }
       const double k = m.sensor == hostlink::kGyro ? 180 / M_PI : 1;
       motion_from_host(*d, m.event_type, in.x * k, in.y * k, in.z * k, in.time_ns);
@@ -2844,18 +3109,6 @@ void input_from_host(const hostlink::Input& in) {
     if (node >= 0) compass_motion_from_host(node, in.motion, in.b, in.time_ns);
   }
 }
-
-// User devices and the event system live in different guest processes. Deliver reports
-// in order to the process that owns the consumer service's IODataQueue and Mach port.
-struct ButtonReport { uint64_t timestamp; bool down; };
-struct ButtonReports {
-  shm::Lock lock;
-  std::atomic<uint32_t> changed;
-  uint32_t head, count;
-  ButtonReport pending[32];
-};
-ButtonReports* g_buttons;
-pid_t g_button_reader;
 
 int32_t submit_button(ButtonReport report) {
   shm::Hold hold(g_buttons->lock);
@@ -4304,7 +4557,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (node >= 0 && node == g_battery && type == "IOGeneralInterest") {
         battery::Report rep{};
         int64_t fc = 0;
-        if (battery::current(&rep, &fc)) {
+        if (battery::enabled() || battery::current(&rep, &fc)) {
           uint64_t notifier = battery::add_interest(rq.ports[0], refs, static_cast<uint64_t>(node));
           if (!notifier) {
             out.ret = kIOReturnBadArgument;
@@ -4971,7 +5224,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const bool on = scalars[0] != 0;
           g_panel_on->store(on, std::memory_order_release);
           hostlink::power(on);
-          if (!on) swaps_blank();
+          if (!on) {
+            swaps_blank();
+            if (identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, kPanelWidth, kPanelHeight, false);
+          }
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
           // The virtual framebuffer drives the sole built-in panel.
           oscal[0] = 1;
@@ -5003,13 +5259,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           swap.id = ids[0];
           for (int l = 1; l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
+            if (identity::mac() && l == 2) continue;
             if (l > 1) {
-              // Skip small overlay/cursor layers (e.g. 128x128 HW cursor on layer 2) on
-              // cursor-only swaps so they do not replace the primary scanout surface.
+              // Skip small overlay/cursor layers so they do not replace the primary scanout surface.
               iosurface::Props lay;
               void* base = nullptr;
               if (!iosurface::hold(ids[l], &lay, &base)) continue;
-              const bool full = lay.width >= g_panel_width / 2 && lay.height >= g_panel_height / 2;
+              const bool full = lay.width >= kPanelWidth / 2 && lay.height >= kPanelHeight / 2;
               if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
                 logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
                      l, ids[l], (unsigned long)lay.width, (unsigned long)lay.height,
@@ -5032,7 +5288,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (uint64_t name = swap_event_name(ports[1])) swap.signals.push_back({name, values[1]});
             }
           }
-          swap_end(std::move(swap));
+          if (identity::mac()) update_cursor_layer(inband, ids);
+          if (!(identity::mac() && !swap.surface && swap.waits.empty() && swap.signals.empty())) {
+            swap_end(std::move(swap));
+          }
         }
       } else if (conforms(g_nodes[cn.node], "AppleSMC")) {
         // AppleSMCClient: 0 open, 1 close, 2 a command in libSMC's parameter block (0xa8
@@ -5103,43 +5362,71 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // the matching event) -> the event. Only the telephony device answers copyEvent,
         // with the ring/silent switch's position; nothing takes element values.
         if (selector == 2) {
-          struct {
-            HidEventHeader h;
-            HidKeyboardEventData e;
-          } __attribute__((packed)) q{};
           const auto& n = g_nodes[cn.node].props;
           const Value* page = n.get("PrimaryUsagePage");
           const Value* usage = n.get("PrimaryUsage");
-          HidKeyboardEventData match{};
-          if (inband.size() >= sizeof q) memcpy(&match, inband.data() + sizeof q.h, sizeof match);
-          if (!page || page->num != kUsagePageTelephony || !usage || usage->num != kUsageTelephonyPhone ||
-              scalars.empty() || scalars[0] != 3 || match.usage_page != kUsagePageTelephony ||
-              match.usage != kUsageRinger) {
-            out.ret = kIOReturnUnsupported;
-            return true;
-          }
-          q.h.timestamp = commpage::absolute_time();
-          q.h.sender = g_nodes[cn.node].id;
-          q.h.options = kHidOptAbsolute;
-          q.h.event_count = 1;
-          q.e.size = sizeof q.e;
-          q.e.type = 3;  // keyboard
-          q.e.options = kHidOptAbsolute;
-          q.e.usage_page = kUsagePageTelephony;
-          q.e.usage = kUsageRinger;
-          {
-            std::lock_guard<std::mutex> hold(g_hid_lock);
-            q.e.down = g_ringer_on;
-          }
-          if (ool_addr && ool_out) {
-            if (ool_out < sizeof q || !vm::range_in_guest(ool_addr, sizeof q)) { out.ret = kIOReturnBadArgument; return true; }
-            memcpy(reinterpret_cast<void*>(ool_addr), &q, sizeof q);
-            ool_written = sizeof q;
-            inband_out = 0;
+          if (page && page->num == kUsagePageSensor && usage && usage->num == kUsageDeviceOrientation &&
+              !scalars.empty() && scalars[0] == 10) {
+            struct {
+              HidEventHeader h;
+              HidOrientationEventData e;
+            } __attribute__((packed)) oq{};
+            oq.h.timestamp = commpage::absolute_time();
+            oq.h.sender = g_nodes[cn.node].id;
+            oq.h.options = kHidOptAbsolute;
+            oq.h.event_count = 1;
+            oq.e.size = sizeof oq.e;
+            oq.e.type = 10;  // kIOHIDEventTypeOrientation
+            oq.e.orientation_type = 1;
+            uint32_t cur_orient = g_buttons ? g_buttons->orientation.load(std::memory_order_acquire) : 1;
+            if (cur_orient < 1 || cur_orient > 6) cur_orient = 1;
+            oq.e.usage = 100 + cur_orient;
+            if (ool_addr && ool_out) {
+              if (ool_out < sizeof oq || !vm::range_in_guest(ool_addr, sizeof oq)) { out.ret = kIOReturnBadArgument; return true; }
+              memcpy(reinterpret_cast<void*>(ool_addr), &oq, sizeof oq);
+              ool_written = sizeof oq;
+              inband_out = 0;
+            } else {
+              if (inband_out < sizeof oq) { out.ret = kIOReturnBadArgument; return true; }
+              inband_out = sizeof oq;
+              memcpy(obytes.data(), &oq, sizeof oq);
+            }
           } else {
-            if (inband_out < sizeof q) { out.ret = kIOReturnBadArgument; return true; }
-            inband_out = sizeof q;
-            memcpy(obytes.data(), &q, sizeof q);
+            struct {
+              HidEventHeader h;
+              HidKeyboardEventData e;
+            } __attribute__((packed)) q{};
+            HidKeyboardEventData match{};
+            if (inband.size() >= sizeof q) memcpy(&match, inband.data() + sizeof q.h, sizeof match);
+            if (!page || page->num != kUsagePageTelephony || !usage || usage->num != kUsageTelephonyPhone ||
+                scalars.empty() || scalars[0] != 3 || match.usage_page != kUsagePageTelephony ||
+                match.usage != kUsageRinger) {
+              out.ret = kIOReturnUnsupported;
+              return true;
+            }
+            q.h.timestamp = commpage::absolute_time();
+            q.h.sender = g_nodes[cn.node].id;
+            q.h.options = kHidOptAbsolute;
+            q.h.event_count = 1;
+            q.e.size = sizeof q.e;
+            q.e.type = 3;  // keyboard
+            q.e.options = kHidOptAbsolute;
+            q.e.usage_page = kUsagePageTelephony;
+            q.e.usage = kUsageRinger;
+            {
+              std::lock_guard<std::mutex> hold(g_hid_lock);
+              q.e.down = g_ringer_on;
+            }
+            if (ool_addr && ool_out) {
+              if (ool_out < sizeof q || !vm::range_in_guest(ool_addr, sizeof q)) { out.ret = kIOReturnBadArgument; return true; }
+              memcpy(reinterpret_cast<void*>(ool_addr), &q, sizeof q);
+              ool_written = sizeof q;
+              inband_out = 0;
+            } else {
+              if (inband_out < sizeof q) { out.ret = kIOReturnBadArgument; return true; }
+              inband_out = sizeof q;
+              memcpy(obytes.data(), &q, sizeof q);
+            }
           }
         } else if (selector > 1) {
           out.ret = kIOReturnUnsupported;

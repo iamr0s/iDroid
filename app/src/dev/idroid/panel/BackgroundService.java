@@ -34,8 +34,7 @@ public final class BackgroundService extends Service {
 
     private static final PanelLink.Listener NOOP_PANEL = new PanelLink.Listener() {
         @Override public void onFrame(int width, int height, ByteBuffer pixels) {}
-        @Override public void onPower(boolean on) {}
-        @Override public void onRefreshRate(int hz) {}
+        @Override public void onPower(PanelLink source, boolean on, int refreshHz) {}
         @Override public void onConnection(PanelLink source, boolean connected) {}
     };
 
@@ -46,12 +45,12 @@ public final class BackgroundService extends Service {
     }
 
     private synchronized void syncHeadless() {
-        boolean want = running == this && !panelVisible && Device.current(this).ios() && Kernel.panelPort > 0;
+        boolean want = running == this && !panelVisible && Device.current(this).ios() && Kernel.panelAnswers(this);
         if (want) {
             if (headlessLink == null) {
                 PanelLink l = new PanelLink(NOOP_PANEL, this);
                 l.setHeadless(true);
-                l.start(Kernel.panelPort);
+                l.start(PanelLink.socketPath(this));
                 headlessLink = l;
             }
         } else if (headlessLink != null) {

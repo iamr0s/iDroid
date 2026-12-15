@@ -8,11 +8,12 @@
 # on (scripts/run.sh); with IDROID_TARGET=local they run on this machine (arm64 Linux), no
 # device and no adb.
 #   scripts/test-guest.sh [test...]
-cd "$(dirname "$0")/.."
-TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst manyports portsets surfacetiles bigdir volattr pwritev setattrlist clone mementry mainpanel panelpower workloops workloop_sync bootfixes fileport killed exitquiet mincore persona settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget semshare surfaceport network kqclear hidmotion timebase itimer aio torch quickactions csreplace once}"
+cd "$(dirname "$0")/.." || exit 1
+TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst manyports portsets surfacetiles bigdir volattr pwritev setattrlist clone mementry mainpanel panelpower workloops workloop_sync bootfixes vmreclaim fileport killed exitquiet mincore persona auditsession settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget decoderthreads semshare surfaceport network kqclear hidmotion timebase itimer aio torch quickactions csreplace once location}"
 # Android SELinux can deny the shell user pathname Unix sockets. The app and
 # local targets run this by default. A shell with permission can request it explicitly.
 if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS loopdgram"; fi
+if [ -z "$*" ]; then TESTS="$TESTS micaccess"; fi
 failed=0
 for t in $TESTS; do
   if scripts/run.sh /usr/local/bin/$t 2>&1 | grep -q '^done$'; then

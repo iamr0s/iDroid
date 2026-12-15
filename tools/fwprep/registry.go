@@ -467,6 +467,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
 	// The motion sensors: the phone's (a watch's are not fed by anything yet).
 	if !watch {
+		services = append(services, stylusService(id))
 		services = append(services, motionServices(id)...)
 		services = append(services, ringerService(id))
 	}
@@ -653,6 +654,17 @@ func hidService(id *ids, name, product string, page, usage uint64, extra vDict) 
 // itself, as locationd looks it up: device motion on Apple's motion page (whose latest sample
 // locationd reads through IOHIDLib's FastPath) and the sensor page's device orientation. All
 // fed by the host's sensors.
+// Apple Pencil stylus digitizer service (HID Digitizers page 0x0D, Stylus 0x20 / Pen 0x02).
+func stylusService(id *ids) *regNode {
+	return hidService(id, "stylus", "Apple Pencil", 0x0D, 0x20, vDict{
+		{"DisplayIntegrated", vBool(true)},
+		{"DeviceUsagePairs", vArray{
+			vDict{{"DeviceUsagePage", vNum(0x0D)}, {"DeviceUsage", vNum(0x20)}},
+			vDict{{"DeviceUsagePage", vNum(0x0D)}, {"DeviceUsage", vNum(0x02)}},
+		}},
+	})
+}
+
 func motionServices(id *ids) []*regNode {
 	fastPath := vDict{
 		{"IOCFPlugInTypes", vDict{{"0B842ADD-C395-4352-95F6-6585EB515623", vStr("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin")}}}}
@@ -779,7 +791,7 @@ const registryVersion = "7\n"
 const watchRegistryVersion = "3.2\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-4\n"
+const macRegistryVersion = "mac-5\n"
 
 // And of an iPad's tree.
 const padRegistryVersion = "2\n"

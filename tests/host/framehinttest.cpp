@@ -30,6 +30,12 @@ struct Fake {
   size_t refuse_above = static_cast<size_t>(-1);      // sessions over more threads are refused
   int creates = 0, sets = 0, closes = 0, scans = 0;
   std::vector<int64_t> targets, reports;
+  struct WorkloadIncrease {
+    bool cpu;
+    bool gpu;
+    std::string name;
+  };
+  std::vector<WorkloadIncrease> workload_increases;
   std::vector<size_t> asked;                        // each session's threads, as asked for
   std::vector<std::vector<int32_t>> made;           // each create attempt
   std::vector<std::vector<int32_t>> set_to;         // each setThreads'
@@ -65,6 +71,10 @@ int seam_set_threads(void*, const pid_t* tids, size_t size) {
   return size > g->refuse_above ? -1 : 0;
 }
 int seam_max_threads(void*) { return g->cap; }
+int seam_notify_workload_increase(void*, bool cpu, bool gpu, const char* name) {
+  g->workload_increases.push_back({cpu, gpu, name ? name : ""});
+  return 0;
+}
 
 void seam_say(const char* fmt, ...) {
   char line[512];
@@ -87,6 +97,7 @@ FrameHint::Seams test_seams() {
   seams.close = seam_close;
   seams.set_threads = seam_set_threads;
   seams.max_threads = seam_max_threads;
+  seams.notify_workload_increase = seam_notify_workload_increase;
   return seams;
 }
 
@@ -273,6 +284,37 @@ void test_frame_threads_prioritized() {
         "the window thread is taken ahead of the other frame threads, host threads and workers");
 }
 
+void test_workload_increase_on_idle_resume() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.report(4000000, 8000000);
+  fake.now += 250000000;
+  hint.report(4000000, 8000000);
+  check(fake.workload_increases.empty(), "no workload increase notification at or under idle gap threshold");
+  fake.now += 250000001;
+  hint.report(3000000, 8000000);
+  check(fake.workload_increases.size() == 1 && fake.workload_increases[0].cpu &&
+            fake.workload_increases[0].gpu,
+        "idle resume notifies CPU and GPU workload increase");
+  fake.now += 10000000;
+  hint.report(3000000, 8000000);
+  check(fake.workload_increases.size() == 1, "active follow-up frames do not repeat workload increase");
+
+  Fake legacy;
+  g = &legacy;
+  legacy.threads = {101, 102};
+  auto seams = test_seams();
+  seams.notify_workload_increase = nullptr;
+  FrameHint legacy_hint(seam_say, seams, &legacy);
+  legacy_hint.report(4000000, 8000000);
+  legacy.now += 250000001;
+  legacy_hint.report(3000000, 8000000);
+  check(legacy.reports == std::vector<int64_t>({4000000, 12000000}),
+        "without API 36 workload increase, idle resume still keeps boosted duration fallback");
+}
+
 }  // namespace
 
 int main() {
@@ -285,6 +327,7 @@ int main() {
   test_growth_after_a_session();
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
+  test_workload_increase_on_idle_resume();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

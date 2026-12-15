@@ -105,16 +105,27 @@ final class LogShare {
     }
 
     /** A file's last bytes, with a line that says what was left out. */
-    private static void tail(ZipOutputStream out, String name, File f, long max) throws IOException {
+    static void tail(ZipOutputStream out, String name, File f, long max) throws IOException {
         if (!f.isFile()) return;
         try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
             long len = r.length(), from = Math.max(0, len - max);
             out.putNextEntry(new ZipEntry(name));
             if (from > 0) out.write(("[the first " + from + " of " + len + " bytes are left out]\n").getBytes("UTF-8"));
-            r.seek(from);
-            if (from > 0) while (r.getFilePointer() < len && r.read() != '\n') { }  // from a line's start
+            // A boot can truncate the file and a running guest can keep appending.
+            // Stop at EOF or the original end. Include the preceding byte in the scan
+            // so a line starting exactly at the limit is kept.
+            boolean skip = from > 0;
+            long start = skip ? from - 1 : from;
+            r.seek(start);
             byte[] buf = new byte[64 << 10];
-            for (int n; (n = r.read(buf)) > 0; ) out.write(buf, 0, n);
+            for (long left = len - start; left > 0; ) {
+                int n = r.read(buf, 0, (int) Math.min(buf.length, left));
+                if (n <= 0) break;
+                left -= n;
+                int i = 0;
+                while (skip && i < n) skip = buf[i++] != '\n';
+                if (i < n) out.write(buf, i, n - i);
+            }
             out.closeEntry();
         } catch (IOException e) {
             out.closeEntry();  // (one unreadable file does not spoil the rest)

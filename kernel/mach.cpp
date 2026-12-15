@@ -209,6 +209,17 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     case M__kernelrpc_mach_vm_purgable_control_trap:
       if (a[3]) put<int32_t>(a[3], 0);
       return KERN_SUCCESS;
+    case M_mach_vm_reclaim_update_kernel_accounting_trap: {
+      // (target_task, uint64_t* bytes_reclaimed_out)
+      uint64_t data = 0;
+      if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) != mig::Kobj::kTask ||
+          static_cast<int>(data) != ipc::current_task())
+        return 16;  // KERN_INVALID_TASK
+      uint64_t bytes = 0;
+      int kr = vm::reclaim_update_accounting(&bytes);
+      if (!kr && a[1] && !copy_out(a[1], &bytes, sizeof bytes)) return 1;  // KERN_INVALID_ADDRESS
+      return static_cast<uint64_t>(kr);
+    }
 
     case M_mach_msg2_trap: return mach_msg2(c, a);
     case M_mach_msg_trap: case M_mach_msg_overwrite_trap: {
@@ -245,16 +256,18 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     case M_semaphore_signal_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), false);
     case M_semaphore_signal_all_trap: return ipc::semaphore_signal(static_cast<uint32_t>(a[0]), true);
     case M_semaphore_wait_trap: return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1);
-    case M_semaphore_timedwait_trap:
-      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]),
-                                     static_cast<int64_t>(static_cast<uint32_t>(a[1])) * 1000000000 + static_cast<uint32_t>(a[2]));
     case M_semaphore_wait_signal_trap:
-      ipc::semaphore_signal(static_cast<uint32_t>(a[1]), false);
-      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1);
-    case M_semaphore_timedwait_signal_trap:
-      ipc::semaphore_signal(static_cast<uint32_t>(a[1]), false);
-      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]),
-                                     static_cast<int64_t>(static_cast<uint32_t>(a[2])) * 1000000000 + static_cast<uint32_t>(a[3]));
+      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), -1, static_cast<uint32_t>(a[1]));
+    case M_semaphore_timedwait_trap:
+    case M_semaphore_timedwait_signal_trap: {
+      const bool signal = n == M_semaphore_timedwait_signal_trap;
+      const uint32_t sec = static_cast<uint32_t>(a[signal ? 2 : 1]);
+      const uint32_t ns = static_cast<uint32_t>(a[signal ? 3 : 2]);
+      if (ns >= 1000000000) return 18;  // KERN_INVALID_VALUE, before either port lookup
+      const int64_t timeout = static_cast<int64_t>(sec) * 1000000000 + ns;
+      if (signal) return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), timeout, static_cast<uint32_t>(a[1]));
+      return ipc::semaphore_wait(static_cast<uint32_t>(a[0]), timeout);
+    }
     case M_swtch_pri: case M_swtch: case M_thread_switch:
       sched_yield();
       return KERN_SUCCESS;

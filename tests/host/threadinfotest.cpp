@@ -54,6 +54,10 @@ int protect(uint64_t, uint64_t, int) { return 0; }
 int deallocate(uint64_t, uint64_t) { return 0; }
 bool write_held(uint64_t) { return false; }
 uint64_t mapped_bytes() { return 0; }
+int reclaim_allocate(uint32_t, uint32_t, uint64_t*, uint64_t*) { return 4; }
+int reclaim_flush(uint32_t, uint64_t*) { return 4; }
+int reclaim_resize(uint32_t, uint64_t*) { return 4; }
+int reclaim_query(uint64_t*, uint64_t*) { return 4; }
 }  // namespace vm
 
 namespace ipc {
@@ -77,8 +81,14 @@ int port_get_context(uint32_t, uint64_t*) { return 4; }
 int port_set_context(uint32_t, uint64_t) { return 0; }
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
+static uint32_t owned_thread;
+uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
+  return name && name == owned_thread && kind == mig::Kobj::kThread ? 1 : 0;
+}
 void processor_set_counts(uint32_t& tasks, uint32_t& threads) { tasks = 1; threads = 1; }
 bool port_space_basic_info(int, uint32_t& table_size, uint32_t& inuse) { table_size = 0; inuse = 0; return false; }
+void set_reclaim_buffer(uint64_t, uint64_t) {}
+bool get_reclaim_buffer(int, uint64_t*, uint64_t*) { return false; }
 }  // namespace ipc
 
 namespace proc {
@@ -318,6 +328,16 @@ int main() {
         "peer basic CPU time range");
   check(pbi[5] == 1 && (pbi[6] == 1 || pbi[6] == 3) && pbi[8] == 0, "peer basic running/waiting");
 
+  ReplyView sched{};
+  check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 5, 8, &sched) &&
+        sched.ret == kKernInvalidArgument, "timeshare requires a live local send right");
+  ipc::owned_thread = PeerState::kPort;
+  check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 32, 8, &sched) &&
+        sched.ret == kKernSuccess && sched.count == 5 && sched.words[0] == 63 && sched.words[1] == 31 &&
+        sched.words[2] == 31 && !sched.words[3] && sched.words[4] == ~0u, "peer timeshare defaults");
+  check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 4, 8, &sched) &&
+        sched.ret == kKernInvalidArgument, "timeshare short count rejected");
+
   ReplyView pidr{};
   check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 4, 6, 8, &pidr), "peer identifier parsed");
   check(pidr.ret == kKernSuccess && pidr.count == 6, "peer identifier KERN_SUCCESS count 6");
@@ -366,6 +386,8 @@ int main() {
   ReplyView pgone{};
   check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 3, 10, 8, &pgone), "retired peer reply parsed");
   check(pgone.ret == kKernInvalidArgument, "retired peer returns KERN_INVALID_ARGUMENT");
+  check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 5, 8, &sched) &&
+        sched.ret == kKernInvalidArgument, "retired peer timeshare rejected");
 
   // 5. Error paths: short buffers, unknown flavor, invalid kobject, unknown port, short request.
   ReplyView err{};

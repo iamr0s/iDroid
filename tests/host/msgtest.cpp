@@ -20,6 +20,7 @@
 #include "../../kernel/commpage.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/memobj.h"
+#include "../../kernel/mig.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
@@ -248,6 +249,15 @@ int main() {
     for (int i = 0; i < 100000; ++i) same &= ipc::io_object_port(7) == d;
     check(same, "100000 lookups without a release: still the one name");
   }
+  // A node past the fixed table the entry ports were once kept in (8192): it is one port too.
+  {
+    uint32_t a = ipc::io_object_port(40000), b = ipc::io_object_port(40000);
+    uint64_t node = 0;
+    check(a && a == b, "a registry entry past 8192: one name too");
+    check(ipc::kobject_of(b, &node) == mig::Kobj::kIoObject && node == 40000, "and it is the entry");
+    ipc::port_deallocate(a);
+    ipc::port_deallocate(b);
+  }
 
   // A watcher wins the race with failed-spawn cleanup. The parent then
   // attempts to tear down the same slot after another child has taken it.
@@ -262,6 +272,93 @@ int main() {
           "late cleanup preserves the new task and its port");
     if (next >= 0) ipc::task_destroy(next, 102);
     check(ipc::pid_of_task(next) == -1, "current owner can retire task");
+  }
+
+  {
+    // bsdthread_terminate ends the thread whose port its name stands for, and nothing else:
+    // a semaphore under that name (the thread's own name let go of and reused) lives on.
+    uint32_t sem = ipc::semaphore_create(0);
+    ipc::kobject_destroy(sem);
+    check(ipc::kobject_of(sem) == mig::Kobj::kSemaphore, "a semaphore outlives kobject_destroy");
+    check(ipc::semaphore_signal(sem, false) == 0, "the semaphore still signals");
+    check(ipc::semaphore_wait(sem, 0) == 0, "and its count is still there to take");
+    check(ipc::semaphore_destroy(sem) == 0, "its owner can still destroy it");
+    uint32_t thread = ipc::kobject_port(mig::Kobj::kThread, 0);
+    ipc::kobject_destroy(thread);
+    check(ipc::kobject_of(thread) == mig::Kobj::kNone, "a thread's port dies with it");
+  }
+
+  // Handle-only kernel objects (kWorkInterval, kAuditSession) must drop their backing
+  // port on last send-right release and on task teardown rather than leaking orphans.
+  {
+    uint32_t tsz = 0, inuse_before = 0, inuse_after = 0;
+    check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_before),
+          "port_space_basic_info baseline");
+    for (mig::Kobj kind : {mig::Kobj::kWorkInterval, mig::Kobj::kAuditSession}) {
+      uint32_t name = ipc::kobject_port(kind, 123);
+      uint64_t data = 0;
+      check(name != 0 && ipc::kobject_of(name, &data) == kind && data == 123,
+            "handle kobject created with expected kind and data");
+      check(ipc::port_deallocate(name) == 0, "handle kobject first deallocate succeeds");
+      check(ipc::kobject_of(name) == mig::Kobj::kNone, "handle kobject invalid after deallocate");
+      check(ipc::port_deallocate(name) != 0, "handle kobject name removed from namespace");
+      check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&
+                inuse_after == inuse_before,
+            "handle kobject deallocate restores namespace inuse");
+
+      name = ipc::kobject_port(kind, 456);
+      check(name != 0 && ipc::port_mod_refs(name, 0 /*MACH_PORT_RIGHT_SEND*/, +1) == 0,
+            "handle kobject retain send right");
+      check(ipc::port_deallocate(name) == 0 && ipc::kobject_of(name, &data) == kind && data == 456,
+            "handle kobject survives while extra send uref remains");
+      check(ipc::port_mod_refs(name, 0 /*MACH_PORT_RIGHT_SEND*/, -1) == 0 &&
+                ipc::kobject_of(name) == mig::Kobj::kNone,
+            "handle kobject released when last send uref drops");
+      check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&
+                inuse_after == inuse_before,
+            "handle kobject mod_refs(-1) restores namespace inuse");
+
+      // Exceed kMaxPorts (65,536) independently for each object type.
+      bool churn_ok = true;
+      for (int i = 0; i < 66000; ++i) {
+        uint32_t p = ipc::kobject_port(kind, static_cast<uint64_t>(i));
+        if (!p || ipc::port_deallocate(p) != 0) {
+          churn_ok = false;
+          break;
+        }
+      }
+      check(churn_ok, "66000 independent alloc+dealloc cycles without exhausting ports");
+      check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&
+                inuse_after == inuse_before,
+            "independent churn leaves zero leaked namespace entries");
+    }
+
+    // Exercise task teardown with 70,000 unreleased handles (> kMaxPorts) across two tasks.
+    const int orig = ipc::current_task();
+    bool teardown_ok = true;
+    int32_t cpid = 201;
+    for (mig::Kobj kind : {mig::Kobj::kWorkInterval, mig::Kobj::kAuditSession}) {
+      int ct = ipc::task_create_for_spawn(cpid, orig);
+      if (ct < 0) {
+        teardown_ok = false;
+        break;
+      }
+      ipc::become_task(ct);
+      for (int i = 0; i < 35000; ++i) {
+        if (!ipc::kobject_port(kind, static_cast<uint64_t>(i))) {
+          teardown_ok = false;
+          break;
+        }
+      }
+      ipc::become_task(orig);
+      ipc::task_destroy(ct, cpid);
+      if (ipc::pid_of_task(ct) != -1) teardown_ok = false;
+      ++cpid;
+    }
+    check(teardown_ok, "task_destroy reclaims 70000 unreleased kWorkInterval/kAuditSession ports");
+    check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&
+              inuse_after == inuse_before,
+          "teardown leaves caller namespace intact");
   }
 
   // A signal has given the wait its answer by the time the semaphore is destroyed, whether or
@@ -362,7 +459,7 @@ int main() {
                             &omore) == 0 &&
               omember == m2 && !omore,
           "receive_into reports final member and drained state");
-    ipc::clear_ready_hook(pset);
+    ipc::clear_ready_hook(pset, 0xfeedfaceULL);
   }
 
   // mk_timer_arm must still kick timer_main after CNTVCT_EL0 advances across suspend

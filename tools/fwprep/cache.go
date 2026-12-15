@@ -46,7 +46,9 @@ const (
 )
 
 type codePatch struct {
+	padCPU      bool   // CPU overlay target verified on the pad as well as the phone
 	cpuSubcache string // when set, validate here and apply privately on the CPU only
+	phone       bool   // the iPhone's cache alone (phoneCacheUUID): not looked up in an iPad's
 	addr        uint64
 	expect      []uint32
 	words       []uint32
@@ -71,6 +73,13 @@ var codePatches = []codePatch{
 	// renderer() returns. (Where the GPU's host runs, ikernel undoes this at load:
 	// kernel/loader.cpp.)
 	{addr: 0x184301BB4, expect: []uint32{0xD503237F}, words: []uint32{branch(0x184301BB4, 0x1846713D8)}},
+	// QuartzCore query_displays starts a five-second retry budget before
+	// the first synchronous CASGetDisplays. At boot that call alone took
+	// 30.6 s on a Pixel 6 and returned 0xfb294002 (server not ready).
+	// chronod aborted before its first retry (#1847). Give the existing
+	// retry loop 40 s: add x21, x19, x0, lsl #3 (start + 8 * five seconds).
+	// The retry interval, success path and permanent errors stay the same.
+	{addr: 0x1843D6800, sum: "8b3b581f56412ca9ec38b6012a149fedef4e60d9e607670a29d4c888a4babdca", words: []uint32{0x8B000E75}},
 	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service: return NULL at once.
 	{addr: 0x1846BA540, words: []uint32{0xD2800000, 0xD65F03C0}},
 	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:] makes a handler
@@ -118,14 +127,23 @@ var codePatches = []codePatch{
 	// str x9, [x20, #8856]; nop.
 	{addr: 0x1843DA054, sum: "8714623e3f17da9f3d6fa1091a8f07e2f3e8afef6ea551aee478ea6ac0fe2ecb",
 		words: []uint32{0xF9415909, 0xB27D0129, 0xF9114E89, 0xD503201F}},
+	// WebCore PlatformCALayer::contentsFormatForLayer: request standard
+	// contents (mov w0, #1) for the software window server. With a P3 display
+	// the web process otherwise paints b3a8 and w30r tiles that the software
+	// compositor leaves blank even though links on the page work. Keep the
+	// display gamut for UIKit assets and the GPU compositor's formats.
+	{addr: 0x1A0687AC4, cpuSubcache: ".09", padCPU: true, sum: "3d086ff82ea1aca123d2ffba7a39a3b1fc80e502cc87552cc678999a2c44e7ec",
+		words: []uint32{0x52800020}},
 	// PosterBoard _imageForView: builds CARenderer options with a Metal command
 	// queue. Without a device that queue is nil and NSDictionary raises (#1343).
 	{addr: posterPC, cpuSubcache: ".36", sum: "b0231dcf2ed0a506533eed70b809c2644cbfa6f3719e1a3270c6dd7bf5f69915",
 		words: posterSnapshot()},
 	// _FBSSnapshot: request standard gamut (mov w2, #0 for
-	// kCASnapshotFormatWideGamut). The software window server fails to
-	// render the wide surface, leaving a transparent but cacheable image.
-	{addr: 0x1A88B49DC, cpuSubcache: ".11", sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
+	// kCASnapshotFormatWideGamut), which it does not where the display has P3 (above). Neither
+	// the software window server nor the GPU's gives a wide picture: the two-plane surface
+	// ('b3a8') is left transparent, and PosterBoard keeps that as a wallpaper's preview. The
+	// framebuffer has 8 bits a colour in any case.
+	{addr: 0x1A88B49DC, phone: true, sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
 		words: []uint32{0x52800002}},
 	// +[PUIImageOnDiskFormat defaultFormat]: use the framework's png
 	// format. The software compositor cannot display ASTC snapshots.
@@ -136,6 +154,13 @@ var codePatches = []codePatch{
 	// adrp/add x8, UTTypePNG (0x1E0BDCCE0), before the existing load.
 	{addr: 0x1C60B3DC0, cpuSubcache: ".17", sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
 		words: []uint32{0xB00D5948, 0x91338108}},
+	// ChronoServices IconStore: HEVC encoding fails with -12782, leaving
+	// chronod with empty temporary files to discard on every boot. Take
+	// the PNG case for both the cache URL and the ImageIO destination.
+	{addr: 0x18BFF7CAC, phone: true, sum: "149d00acb1a8ab810e3dc36ee798d2d806179a6107fb48c3524cada2f352decd",
+		words: []uint32{branch(0x18BFF7CAC, 0x18BFF7D00)}},
+	{addr: 0x18C07A738, phone: true, sum: "081d2d7226185a2c2cae462a82d5197c19ab6977f7db695a0c81d46897c05a09",
+		words: []uint32{branch(0x18C07A738, 0x18C07A774)}},
 }
 
 const posterPC = 0x222D56470
@@ -607,7 +632,12 @@ var restoreForGPUByCache = map[string]bool{
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
 func selectCodePatches(dir string) {
-	activePatches = codePatches
+	activePatches = nil // those for the iPhone's cache alone only once it is known to be that
+	for _, p := range codePatches {
+		if !p.phone {
+			activePatches = append(activePatches, p)
+		}
+	}
 	replaced.Lock()
 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
 	replaced.Unlock()
@@ -621,6 +651,9 @@ func selectCodePatches(dir string) {
 		return
 	}
 	id := fmt.Sprintf("%x", uuid)
+	if id == phoneCacheUUID {
+		activePatches = codePatches
+	}
 	if p, ok := patchesByCache[id]; ok {
 		activePatches = p
 		if restoreForGPUByCache[id] {
@@ -745,10 +778,10 @@ func saveRestoreFiles(dir string) error {
 	return saveAppsRestore(dir)
 }
 
-// The phone and pad have different UIKit addresses. Only the verified phone
-// cache gets these words. As with the watch restore list, ikernel applies
-// them to private mappings, here only when there is no GPU.
+// The phone and pad have different UIKit addresses. Only include explicitly
+// verified targets on the pad. The overlay modifies private mappings only.
 const phoneCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
+const padCacheUUID = "a9b5c49dec3a39079f126fb734da05a1"
 const cpuFile = "idroid-cpu"
 
 // Also runs on an existing install from fwprep job. Only read the
@@ -765,15 +798,16 @@ func saveCPUOverlay(dir string) error {
 	var uuid [16]byte
 	_, err = f.ReadAt(uuid[:], 0x58)
 	f.Close()
-	if err != nil || hex.EncodeToString(uuid[:]) != phoneCacheUUID {
+	id := hex.EncodeToString(uuid[:])
+	if err != nil || (id != phoneCacheUUID && id != padCacheUUID) {
 		return nil
 	}
 
 	path := filepath.Join(dir, cpuFile)
 	var out strings.Builder
-	fmt.Fprintf(&out, "uuid %s\n", phoneCacheUUID)
+	fmt.Fprintf(&out, "uuid %s\n", id)
 	for _, p := range codePatches {
-		if p.cpuSubcache == "" {
+		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) {
 			continue
 		}
 		if err := checkCPUCode(filepath.Join(dir, main+p.cpuSubcache), p); err != nil {
@@ -1106,7 +1140,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-1\n" // 1: the display's gamut (an iPad's too)
+	phoneCachePatchVersion = "phone-4\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut
 )
 
 func refreshCachePatches(root string) error {
@@ -1254,7 +1288,7 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 	return at, err
 }
 
-const macCachePatchVersion = "mac-2\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune
+const macCachePatchVersion = "mac-3\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false)
 
 func refreshMacCachePatches(root string) error {
 	if !isMac(root) {

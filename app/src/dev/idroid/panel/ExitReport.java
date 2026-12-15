@@ -41,7 +41,7 @@ final class ExitReport {
         watched = null;
         if (child == null || child.isAlive()) return;
         int code = child.exitValue();
-        if (code != 0) save(c, code, (SystemClock.elapsedRealtime() - started) / 1000,
+        if (!Kernel.expectedExit(code)) save(c, code, (SystemClock.elapsedRealtime() - started) / 1000,
                 ExitSummary.category(Kernel.why(c)));
     }
 

@@ -2,17 +2,16 @@
 
 package dev.idroid.panel;
 
-import android.content.ContentResolver;
 import android.content.Context;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
-import android.provider.Settings;
 import android.view.Display;
 import android.view.Surface;
 import android.view.WindowManager;
@@ -40,12 +39,15 @@ final class MotionSensors implements SensorEventListener {
 
     private final Context context;
     private final SensorManager manager;
-    private final ContentResolver resolver;
+    private final DisplayManager displayManager;
     private final PanelLink link;
     private final Sensor[] sensors = new Sensor[4];
     private final int[] micros = new int[7];  // what each is on at; 0: off
     private final HandlerThread thread = new HandlerThread("motion-sensors");
     private final Handler handler;
+    private final DisplayManager.DisplayListener displayListener;
+    // Read and written on `handler` only.
+    private int cachedPortraitRotation = Surface.ROTATION_0;
 
     private final Sensor fusedRotation;
     private final boolean fusedIsNorthReferenced;
@@ -66,8 +68,8 @@ final class MotionSensors implements SensorEventListener {
     MotionSensors(Context context, PanelLink link) {
         this.context = context;
         this.link = link;
-        resolver = context.getContentResolver();
         manager = (SensorManager) context.getSystemService(Context.SENSOR_SERVICE);
+        displayManager = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
         sensors[ACCELEROMETER] = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         sensors[GYRO] = first(Sensor.TYPE_GYROSCOPE_UNCALIBRATED, Sensor.TYPE_GYROSCOPE);
         // Prefer calibrated TYPE_MAGNETIC_FIELD so iOS locationd / CLHeading receives hard-iron
@@ -86,6 +88,13 @@ final class MotionSensors implements SensorEventListener {
         gravity = sensors[ACCELEROMETER];
         thread.start();
         handler = new Handler(thread.getLooper());
+        displayListener = new DisplayManager.DisplayListener() {
+            @Override public void onDisplayAdded(int id) { cachedPortraitRotation = readPortraitSensorRotation(); }
+            @Override public void onDisplayRemoved(int id) { cachedPortraitRotation = readPortraitSensorRotation(); }
+            @Override public void onDisplayChanged(int id) { cachedPortraitRotation = readPortraitSensorRotation(); }
+        };
+        if (displayManager != null) displayManager.registerDisplayListener(displayListener, handler);
+        handler.post(() -> cachedPortraitRotation = readPortraitSensorRotation());
     }
 
     private Sensor first(int type, int otherwise) {
@@ -103,6 +112,7 @@ final class MotionSensors implements SensorEventListener {
     /** iOS wants a sample of `sensor` every `us` microseconds; 0: none. */
     synchronized void rate(int sensor, int us) {
         if (sensor < 1 || sensor >= micros.length || micros[sensor] == us) return;
+        if (us != 0) refreshDisplayRotation();
         micros[sensor] = us;
         if (sensor == DEVICE_MOTION || sensor == COMPASS_MOTION) {
             dmTargetUs = micros[DEVICE_MOTION];
@@ -111,7 +121,18 @@ final class MotionSensors implements SensorEventListener {
             if (cmTargetUs == 0) lastCmTimestamp = 0;
             syncFusedLocked();
         } else if (sensor == ORIENTATION) {
+            flatOrientation = 0;
             syncOrientationLocked();
+            if (us != 0) {
+                if (pendingResync && displayOrientation != 1) {
+                    pendingResync = false;
+                    pulseOrientation();
+                } else {
+                    int cur = effectiveOrientation();
+                    held = cur;
+                    link.sensor(System.nanoTime(), ORIENTATION, held, 0, 0);
+                }
+            }
         } else {
             if (sensors[sensor] != null) {
                 manager.unregisterListener(this, sensors[sensor]);
@@ -178,6 +199,11 @@ final class MotionSensors implements SensorEventListener {
         }
     }
 
+    /** Refresh cached portrait sensor rotation (e.g. when the activity moves between displays). */
+    void refreshDisplayRotation() {
+        handler.post(() -> cachedPortraitRotation = readPortraitSensorRotation());
+    }
+
     /** All off: the link is gone (a new one says again what it wants). */
     synchronized void off() {
         manager.unregisterListener(this);
@@ -191,16 +217,21 @@ final class MotionSensors implements SensorEventListener {
             manager.unregisterListener(orientation);
             orientationRegistered = false;
         }
+        handler.removeCallbacks(pulseFollowup);
         java.util.Arrays.fill(micros, 0);
         dmTargetUs = 0;
         cmTargetUs = 0;
         lastDmTimestamp = 0;
         lastCmTimestamp = 0;
+        flatOrientation = 0;
+        pendingResync = false;
+        reportOrientation = false;
         syncLocationDemandLocked();
     }
 
     void quit() {
         off();
+        if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         thread.quitSafely();
     }
 
@@ -220,12 +251,13 @@ final class MotionSensors implements SensorEventListener {
         return d;
     }
 
-    private int displayRotation() {
-        Display d = currentDisplay();
-        return d != null ? d.getRotation() : Surface.ROTATION_0;
-    }
-
-    private int portraitSensorRotation() {
+    /**
+     * Fixed rotation from Android's hardware sensor axes to the guest's portrait device frame.
+     * Independent of the current UI display rotation so CoreMotion stays device-relative when
+     * the activity rotates freely (portrait-natural phones: ROTATION_0; landscape-natural
+     * tablets/foldables where natural landscape is guest LandscapeLeft: ROTATION_270).
+     */
+    private int readPortraitSensorRotation() {
         Display d = currentDisplay();
         if (d != null) {
             Display.Mode mode = d.getMode();
@@ -236,13 +268,17 @@ final class MotionSensors implements SensorEventListener {
         return Surface.ROTATION_0;
     }
 
+    private int portraitSensorRotation() {
+        return cachedPortraitRotation;
+    }
+
     @Override
     public void onSensorChanged(SensorEvent e) {
         float[] v = e.values;
         // Sensor events are stamped on elapsedRealtimeNanos' clock, the link's is the
         // monotonic one (System.nanoTime), which stops while the phone sleeps.
         long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
-        int rot = portraitSensorRotation();
+        int rot = cachedPortraitRotation;
         Sensor s = e.sensor;
         float vx = v[0];
         float vy = v[1];
@@ -450,20 +486,117 @@ final class MotionSensors implements SensorEventListener {
     };
 
     void refreshOrientation() {
-        handler.post(() -> reportOrientation = true);
+        handler.post(() -> {
+            synchronized (MotionSensors.this) {
+                if (gravity == null) {
+                    if (micros[ORIENTATION] != 0) {
+                        int cur = effectiveOrientation();
+                        held = cur;
+                        link.sensor(System.nanoTime(), ORIENTATION, cur, 0, 0);
+                    }
+                } else {
+                    reportOrientation = true;
+                }
+            }
+        });
     }
 
+    // Which way up, sent on change or refresh. UIDeviceOrientation's numbers: 1 portrait,
+    // 2 upside down, 3 landscape with the top to the left, 4 to the right, 5 face up, 6 face
+    // down.
+    private int displayOrientation = 1;  // UIDeviceOrientation synced to Android's display rotation (1..4)
+    private int flatOrientation;         // 0=upright, 5=face up, 6=face down (from gravity Z)
     private int held;  // what was sent last; 0: none since it was turned on
     private boolean reportOrientation;
+    private boolean pendingResync;  // resync requested before iOS enabled ORIENTATION
+    private final Runnable pulseFollowup = this::completeOrientationPulse;
+
+    private synchronized void completeOrientationPulse() {
+        if (micros[ORIENTATION] == 0) return;
+        // Always complete the synthetic portrait transition with the upright display
+        // orientation (1..4), not face-up/face-down (5..6), so a landscape tablet lying flat
+        // still delivers a real landscape transition to SpringBoard.
+        int target = displayOrientation;
+        held = target;
+        link.sensor(System.nanoTime(), ORIENTATION, target, 0, 0);
+    }
+
+    private int effectiveOrientation() {
+        return flatOrientation != 0 ? flatOrientation : displayOrientation;
+    }
+
+    /** Seeds the kernel's cached host orientation (for copyEvent) without emitting a HID event. */
+    synchronized void seedHostOrientation() {
+        link.sensor(0, ORIENTATION, effectiveOrientation(), 0, 1);
+    }
+
+    /** Syncs iOS's UIDeviceOrientation directly with Android's display quarter-turns (0..3). */
+    synchronized void setDisplayQuarterTurns(int q) {
+        int orient;
+        switch (q & 3) {
+            case 1:  orient = 3; break;  // LandscapeLeft (90 deg CCW)
+            case 2:  orient = 2; break;  // PortraitUpsideDown (180 deg)
+            case 3:  orient = 4; break;  // LandscapeRight (90 deg CW)
+            default: orient = 1; break;  // Portrait
+        }
+        boolean changed = orient != displayOrientation;
+        displayOrientation = orient;
+        int cur = changed ? orient : effectiveOrientation();
+        if (micros[ORIENTATION] != 0 && held != cur) {
+            held = cur;
+            link.sensor(System.nanoTime(), ORIENTATION, cur, 0, 0);
+        } else {
+            link.sensor(0, ORIENTATION, cur, 0, 1);
+        }
+    }
+
+    /**
+     * Re-emits a non-portrait orientation once SpringBoard actually shows the Home Screen.
+     * Early boot sends the initial orientation as soon as locationd sets ReportInterval,
+     * before SpringBoard is listening; pulsing portrait -> current orientation lets
+     * SpringBoard pick up landscape on first boot without requiring a physical rotation.
+     */
+    synchronized void resyncOrientation() {
+        if (displayOrientation == 1) return;
+        if (micros[ORIENTATION] == 0) {
+            pendingResync = true;
+            return;
+        }
+        pendingResync = false;
+        pulseOrientation();
+    }
+
+    private void pulseOrientation() {
+        // Mark the temporary portrait transition pulse synthetic (y=1) so the kernel keeps
+        // the real host orientation in copyEvent() throughout the 200 ms interval.
+        handler.removeCallbacks(pulseFollowup);
+        link.sensor(0, ORIENTATION, displayOrientation, 0, 1);
+        held = 1;
+        link.sensor(System.nanoTime(), ORIENTATION, 1, 1, 0);
+        handler.postDelayed(pulseFollowup, 200);
+    }
     private final SensorEventListener orientation = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent e) {
-            int now = Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 0
-                    ? 1 : MotionAxes.fromGravity(e.values, G, displayRotation(), held);
-            if (now == 0 || (now == held && !reportOrientation)) return;
-            reportOrientation = false;
-            held = now;
-            link.sensor(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), ORIENTATION, now, 0, 0);
+            // Preserve UIDeviceOrientationFaceUp (5) and FaceDown (6) from gravity Z while
+            // returning to Android's display-derived orientation (1..4) whenever upright.
+            int fromG = MotionAxes.fromGravity(e.values, G, cachedPortraitRotation,
+                    flatOrientation != 0 ? flatOrientation : displayOrientation);
+            int nextFlat = (fromG == 5 || fromG == 6) ? fromG : 0;
+            synchronized (MotionSensors.this) {
+                if (nextFlat == flatOrientation && !reportOrientation) return;
+                boolean forced = reportOrientation;
+                reportOrientation = false;
+                flatOrientation = nextFlat;
+                int cur = effectiveOrientation();
+                if (micros[ORIENTATION] != 0 && (cur != held || forced)) {
+                    held = cur;
+                    long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
+                    link.sensor(nanos, ORIENTATION, cur, 0, 0);
+                } else {
+                    link.sensor(0, ORIENTATION, cur, 0, 1);
+                }
+            }
         }
 
         @Override

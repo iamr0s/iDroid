@@ -22,6 +22,7 @@ import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -38,6 +39,9 @@ import java.util.Locale;
  */
 public final class SetupActivity extends Activity {
     private enum Step { WELCOME, DEVICE, GPU, BACKGROUND, FIRMWARE, NOTICE, FIRST_BOOT }
+
+    /** An extra: the guide starts at the firmware step (a device whose system Settings deleted). */
+    static final String FIRMWARE_STEP = "dev.idroid.panel.setup.FIRMWARE";
 
     private Ui ui;
     private int WHITE, GREY, GREEN, BLUE, AMBER, RED, CARD;  // the palette (Ui), under the names the code reads
@@ -77,6 +81,15 @@ public final class SetupActivity extends Activity {
         root.setBackgroundColor(ui.bg);
         int pad = dp(24);
         root.setPadding(pad, dp(32), pad, dp(16));
+        // On Android 15+ the guide extends under the status bar and display cutout.
+        if (Build.VERSION.SDK_INT >= 35) {
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets safe = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                v.setPadding(pad + safe.left, dp(32) + safe.top, pad + safe.right, dp(16) + safe.bottom);
+                return insets;
+            });
+        }
 
         stepLabel = text(root, "", 13, GREY);
         title = text(root, "", 28, WHITE);
@@ -110,7 +123,7 @@ public final class SetupActivity extends Activity {
         setContentView(root);
 
         if (saved != null) step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
-        else if (DownloadService.running()) step = Step.FIRMWARE;
+        else if (DownloadService.running() || getIntent().getBooleanExtra(FIRMWARE_STEP, false)) step = Step.FIRMWARE;
         else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) step = Step.BACKGROUND;
         else if (Setup.needsMacGuide(this)) step = Step.FIRST_BOOT;
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
@@ -433,10 +446,12 @@ public final class SetupActivity extends Activity {
             next.setEnabled(false);
             return;
         }
+        int appsMsg = Device.current(this) == Device.WATCH ? R.string.gpu_apps : R.string.gpu_apps_device;
+        int servicesMsg = Device.current(this) == Device.PAD ? R.string.gpu_pad_services : R.string.gpu_services;
         int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok
                 : gpu == Gpu.Probe.EXPERIMENTAL ? R.string.gpu_experimental
-                : gpu == Gpu.Probe.APPS ? R.string.gpu_apps
-                : gpu == Gpu.Probe.SERVICES ? R.string.gpu_services
+                : gpu == Gpu.Probe.APPS ? appsMsg
+                : gpu == Gpu.Probe.SERVICES ? servicesMsg
                 : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
         int color = gpu == Gpu.Probe.YES || gpu == Gpu.Probe.APPS ? GREEN
                 : gpu == Gpu.Probe.EXPERIMENTAL ? BLUE : AMBER;

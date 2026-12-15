@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The host's end of the device's panel. The phone has a display and a touch sensor wired
-// to the SoC; here both end at a TCP socket on the loopback interface, where host programs
-// (the Android app showing the screen, a tool beside it) take the frames the framebuffer
-// presents and send the touches the digitizer reports.
+// to the SoC; here both end at a socket, where host programs take the frames the framebuffer
+// presents and send the touches the digitizer reports. The Android app's is a Unix socket
+// in its private directory (--panel-socket), which only the app's own processes can reach:
+// any program on the phone can connect to a TCP port on the loopback interface and so read
+// the screen and touch it (#1521). A tool beside a shell's boot (tools/panel.py) uses TCP on
+// 127.0.0.1 (--panel-port, 27042 by default; the app's boots pass 0, none).
 //
 // Server to client, 16-byte headers:
 //   a frame: u32 'IDFB', u32 width, u32 height, u32 sequence, then width * height * 4
@@ -15,6 +18,11 @@
 //     4 device motion, 5 orientation, 6 compass device motion), u32 microseconds between the
 //     samples iOS wants of it, 0: none (sensor off), u32 0. Sent when it changes and, for the
 //     sensors that are on, to a client that connects.
+//   a hardware cursor image: u32 'IDCB', u32 width, u32 height, u32 sequence, then
+//     width * height * 4 bytes of RGBA8888 (sent when the cursor pixels change);
+//   a hardware cursor position: u32 'IDCP', u32 (x_i16 | y_i16 << 16),
+//     u32 (w_u16 | h_u16 << 16), u32 ((visible ? 0x80000000 : 0) | panel_w | (panel_h << 16))
+//     in framebuffer pixels (sent immediately without the CPU scanout frame rate cap).
 // Client to server, 20 bytes each but 'IDDM' and 'IDCM':
 //   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //     f32 y (0..1 across the panel, origin top left);
@@ -25,6 +33,11 @@
 //     without their times iOS sees them bunched, and a finger's speed is taken from the
 //     times. 0, and a client that never says: each happened when it arrived;
 //   a button change: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
+//   Apple Pencil stylus pose for the next stylus report: u32 'IDPA', f32 pressure (0..1),
+//     f32 tilt_rad (0..pi/2 from vertical), f32 azimuth_rad (0..2*pi), u32 flags;
+//   Apple Pencil stylus report: u32 'IDPN', u32 phase (0 hover_enter, 1 hover_move,
+//     2 hover_exit, 3 down, 4 move, 5 up, 6 cancel), u32 flags (bit 0 in_range, bit 1 touch,
+//     bit 2 eraser, bit 3 barrel), f32 x, f32 y (0..1 across the panel);
 //   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle), u32 flags (bit 0:
 //     absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
 //   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx, then
@@ -46,17 +59,20 @@
 //     f32 heading accuracy (degrees), u32 calibration level (0..5);
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
-//     no use for. With u32 0, every picture again.
+//     no use for. With u32 0, every picture again;
+//   hardware cursor layer opt-in: u32 'IDCU', u32 enable (1: send 'IDCB'/'IDCP' cursor
+//     packets to this client, 0: omit them), then zeros. Clients that never send 'IDCU'
+//     do not receive cursor packets.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //
-// The speaker ends at a second socket, on the port after the panel's. The audio driver in
-// the guest (guest/audio) writes what the audio server mixes for the built-in speaker to
-// /dev/idroid-audio: 16 bytes that say what the samples are (u32 'IDAU', u32 sample rate,
-// u32 channels, u32 bits per sample), then interleaved PCM, one write per IO cycle while
-// there is sound. The process that opens the device (audiomxd) serves the socket: a client
-// gets the 16 bytes, then the samples as they are played. One that does not keep up loses
-// whole cycles, never part of one.
+// The speaker ends at a second socket: --audio-socket, and on TCP the port after the
+// panel's. The audio driver in the guest (guest/audio) writes what the audio server mixes
+// for the built-in speaker to /dev/idroid-audio: 16 bytes that say what the samples are
+// (u32 'IDAU', u32 sample rate, u32 channels, u32 bits per sample), then interleaved PCM,
+// one write per IO cycle while there is sound. The process that opens the device
+// (audiomxd) serves the socket: a client gets the 16 bytes, then the samples as they are
+// played. One that does not keep up loses whole cycles, never part of one.
 //
 // The battery's fuel gauge uses a Unix socket in the Android app's private directory.
 // The host's battery (Android's BatteryManager) is the phone's. The client writes one 40-byte
@@ -90,6 +106,8 @@ namespace idroid::hostlink {
 
 inline constexpr int kDefaultPort = 27042;
 extern int g_port;        // --panel-port; 0: no socket
+extern const char* g_panel_socket;  // --panel-socket: the panel's Unix socket, or nullptr
+extern const char* g_audio_socket;  // --audio-socket: the speaker's Unix socket, or nullptr
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 // The motion sensors, by their number in 'IDSR' and 'IDSN'.
@@ -108,6 +126,7 @@ struct Input {
     kTouch,
     kTrackpad,
     kKey,
+    kStylus,
     kDisconnected,
     kWheel,
     kSensor,
@@ -116,10 +135,13 @@ struct Input {
     kCompassMotion,
   } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; pointer: buttons, flags; compass: 0, cal_level
-  float x, y, z;  // touch: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; stylus: phase, flags; sensor: Sensor; pointer: buttons, flags; compass: 0, cal_level
+  float x, y, z;  // touch / stylus: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
+  float pressure;  // stylus tip pressure (0..1)
+  float altitude;  // stylus tilt from vertical in radians (0..pi/2, 0 = perpendicular)
+  float azimuth;   // stylus azimuth angle in radians (0..2*pi, 0 = +X right, pi/2 = +Y down)
   float motion[18];  // device motion [0..9]; compass motion adds mag_raw[3], mag_bias[3], heading, accuracy [10..17]
-  uint64_t time_ns;  // touch, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
+  uint64_t time_ns;  // touch, stylus, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);
 
@@ -197,6 +219,9 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.
 void changed(bool shown_by_host = false);
+void cursor_image(uint32_t width, uint32_t height, const uint8_t* rgba);
+void cursor_pos(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t panel_w, uint32_t panel_h,
+                bool visible);
 
 // Opens the speaker (kAudioDevice in devfs): the descriptor the guest writes to, with
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.

@@ -33,7 +33,7 @@ def fat(*slices):
 
 
 class Preflight(unittest.TestCase):
-    def check(self, executable, code, fmt=plistlib.FMT_BINARY, name="Demo", paths=("Demo",)):
+    def check(self, executable, code, fmt=plistlib.FMT_BINARY, name="Demo", paths=("Demo",), prefix=""):
         with tempfile.TemporaryDirectory() as tmp:
             adb = Path(tmp) / "adb"
             adb.write_text('#!/bin/sh\necho called >&2\nexit 77\n')
@@ -44,7 +44,7 @@ class Preflight(unittest.TestCase):
                 info["CFBundleExecutable"] = name
             with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED) as z:
                 if fmt is not None:
-                    z.writestr("Payload/Demo.app/Info.plist", plistlib.dumps(info, fmt=fmt))
+                    z.writestr(prefix + "Payload/Demo.app/Info.plist", plistlib.dumps(info, fmt=fmt))
                 if executable is not None:
                     for path in paths:
                         z.writestr("Payload/Demo.app/" + path, executable)
@@ -68,6 +68,8 @@ class Preflight(unittest.TestCase):
         self.check(fat((ARM64, thin()), (ARM64, thin(1))), 2)
 
     def test_member_paths(self):
+        self.check(thin(), 77, prefix="././")
+        self.check(thin(), 1, prefix="../")
         self.check(thin(), 77, paths=("./Demo",))
         self.check(thin(), 1, paths=("Demo", "./Demo"))
         self.check(thin(), 1, paths=("../Demo",))

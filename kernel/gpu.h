@@ -48,6 +48,9 @@ int32_t open(uint32_t type);
 void close(uint32_t type);
 // Forgets this process's context (exec: the address space is gone).
 void reset();
+// Keep clientless socket ownership stable across the host fork, including calls in flight.
+void before_fork();
+void after_fork(bool child);
 // In a fork's child: the parent's client and context are not its own.
 void reset_after_fork();
 

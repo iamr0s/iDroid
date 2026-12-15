@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="panel_brightness">iDroid 밝기</string>
+    <string name="panel_brightness_follow">시스템 밝기 따르기</string>
+</resources>

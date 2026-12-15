@@ -14,8 +14,9 @@
 // So this process keeps one hint session of its threads, the way a game's renderer does, and
 // reports for each present the window drew how long the frame took from the compositor's swap
 // (ikernel's SwapEnd) to the window's picture of it. The target is three quarters of the
-// refresh period. After an idle gap the first report requests extra headroom, while the log
-// keeps the measured time. A Pixel 11 Pro (PowerVR CXTP-48-1536) dragging its Home Screen
+// refresh period. After an idle gap the first report requests extra headroom (and notifies API
+// 36+ PowerHAL of both CPU and GPU workload increases via APerformanceHint_notifyWorkloadIncrease),
+// while the log keeps the measured time. A Pixel 11 Pro (PowerVR CXTP-48-1536) dragging its Home Screen
 // at 120 Hz showed 83 to 93 frames a second
 // with no session (--no-frame-hint) and 100 to 109 with one over this process's threads
 // (**measured** 2026-12-11, docs/gpu/powervr.md); one over a single stage's threads did little,
@@ -63,6 +64,7 @@ class FrameHint {
   using CloseSession = void (*)(void* session);
   using SetThreads = int (*)(void* session, const pid_t* tids, size_t size);
   using MaxThreads = int (*)(void* manager);
+  using NotifyWorkloadIncrease = int (*)(void* session, bool cpu, bool gpu, const char* debug_name);
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a thread
@@ -83,6 +85,7 @@ class FrameHint {
     CloseSession close = nullptr;
     SetThreads set_threads = nullptr;
     MaxThreads max_threads = nullptr;
+    NotifyWorkloadIncrease notify_workload_increase = nullptr;
   };
 
   // `say` writes a line of the host's log.
@@ -109,8 +112,11 @@ class FrameHint {
     if (effective_target != target_ns_ && seams_.update_target(session_, effective_target) == 0)
       target_ns_ = effective_target;
     int64_t reported_ns = actual_ns;
-    if (last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs)
+    if (last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs) {
       reported_ns = std::max(actual_ns, effective_target * 2);
+      if (seams_.notify_workload_increase)
+        seams_.notify_workload_increase(session_, true, true, "idroid-resume");
+    }
     last_report_at_ = now;
     seams_.report(session_, reported_ns);
     note(now, actual_ns);
@@ -180,6 +186,8 @@ class FrameHint {
     // Introduced in API 36.
     seams_.max_threads =
         reinterpret_cast<MaxThreads>(dlsym(lib, "APerformanceHint_getMaxGraphicsPipelineThreadsCount"));
+    seams_.notify_workload_increase = reinterpret_cast<NotifyWorkloadIncrease>(
+        dlsym(lib, "APerformanceHint_notifyWorkloadIncrease"));
     if (!get_manager || !seams_.create || !seams_.update_target || !seams_.report || !seams_.close) {
       say_("the frame hint: this Android has no performance hints");
       return false;

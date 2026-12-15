@@ -3,10 +3,9 @@
 package dev.idroid.panel;
 
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -16,8 +15,6 @@ import java.nio.ByteOrder;
  * samples (MotionSensors) go out. Reconnects for as long as it runs.
  */
 final class PanelLink {
-    /** The port a system serves the link on unless another program has it (Kernel.panelPort). */
-    static final int PORT = 27042;
     private static final int FRAME = 0x42464449;  // 'IDFB'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
     private static final int TOUCH = 0x43544449;  // 'IDTC'
@@ -31,8 +28,17 @@ final class PanelLink {
     private static final int SENSOR = 0x4E534449;       // 'IDSN'
     private static final int DEVICE_MOTION = 0x4D444449;   // 'IDDM'
     private static final int COMPASS_MOTION = 0x4D434449;  // 'IDCM'
+    private static final int CURSOR_OPT_IN = 0x55434449;   // 'IDCU'
+    private static final int CURSOR_IMAGE = 0x42434449;    // 'IDCB'
+    private static final int CURSOR_POS = 0x50434449;      // 'IDCP'
+    private static final int STYLUS_ATTR = 0x41504449;     // 'IDPA'
+    private static final int STYLUS = 0x4E504449;          // 'IDPN'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
+    static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
+            STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
+    static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,
+            STYLUS_FLAG_ERASER = 4, STYLUS_FLAG_BARREL = 8;
     static final int POINTER_ABSOLUTE = 1;
     /** HID usage pages. */
     static final int PAGE_KEYBOARD = 0x07, PAGE_CONSUMER = 0x0C;
@@ -48,23 +54,25 @@ final class PanelLink {
     interface Listener {
         /** A frame: width * height RGBA pixels in `pixels` (valid until the call returns). */
         void onFrame(int width, int height, ByteBuffer pixels);
-        void onPower(boolean on);
-        /** How often iOS draws at most, a second: what this screen should refresh at. */
-        void onRefreshRate(int hz);
+        /** Power and maximum refresh rate from the same display notification. */
+        void onPower(PanelLink source, boolean on, int hz);
         void onConnection(PanelLink source, boolean connected);
+        default void onCursorImage(int width, int height, ByteBuffer pixels) {}
+        default void onCursorPos(int x, int y, int w, int h, int panelW, int panelH, boolean visible) {}
     }
 
     private final Listener listener;
     private final android.content.Context context;
     private MotionSensors sensors;
+    private volatile int displayQuarterTurns;
     private final Object queueLock = new Object();
     private final PanelOutbox outbox = new PanelOutbox();
     private volatile boolean running = true;
     private volatile boolean headless;
     private volatile boolean powerOn = true;
     private boolean started;
-    private int port = PORT;
-    private volatile Socket socket;
+    private File path;
+    private volatile HostSocket socket;
     private boolean firstTouch;
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
     private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
@@ -75,16 +83,22 @@ final class PanelLink {
         this.context = context;
     }
 
+    /** The socket a system serves the link on, beside the device's root (--panel-socket). */
+    static File socketPath(android.content.Context c) {
+        return new File(Kernel.home(c), "panel.sock");
+    }
+
     synchronized void setHeadless(boolean headless) {
         this.headless = headless;
         if (sensors != null) sensors.setScreenActive(!headless && powerOn);
     }
 
-    synchronized void start(int port) {
-        if (!running || started || port <= 0) return;
-        this.port = port;
+    synchronized void start(File path) {
+        if (!running || started || path == null) return;
+        this.path = path;
         started = true;
         sensors = new MotionSensors(context, this);
+        sensors.setDisplayQuarterTurns(displayQuarterTurns);
         sensors.setScreenActive(!headless && powerOn);
         reader = new Thread(this::readLoop, "panel-link-in");
         writer = new Thread(this::writeLoop, "panel-link-out");
@@ -92,8 +106,14 @@ final class PanelLink {
         writer.start();
     }
 
+    void refreshDisplayRotation() {
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.refreshDisplayRotation();
+    }
+
     void stop() {
-        Socket s;
+        HostSocket s;
         Thread r, w;
         MotionSensors ms;
         synchronized (this) {
@@ -140,6 +160,31 @@ final class PanelLink {
         sendInput(true, nanos, packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
     }
 
+    /** An Apple Pencil stylus pose and sample (hostlink.h), taken at `nanos` of the monotonic clock. */
+    void stylus(long nanos, int phase, int flags, float x, float y,
+                float pressure, float tiltRad, float azimuthRad) {
+        // Pack STYLUS_ATTR + STYLUS into one input payload so PanelOutbox emits TIME, pose,
+        // and report contiguously in wire order without splitting across batches or threads.
+        ByteBuffer b = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(STYLUS_ATTR).putFloat(pressure).putFloat(tiltRad).putFloat(azimuthRad).putInt(flags)
+                .putInt(STYLUS).putInt(phase).putInt(flags).putFloat(x).putFloat(y);
+        sendInput(true, nanos, b);
+    }
+
+    /** Syncs iOS's device orientation sensor with Android's display rotation (0..3). */
+    void setDisplayQuarterTurns(int quarterTurns) {
+        displayQuarterTurns = quarterTurns & 3;
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.setDisplayQuarterTurns(displayQuarterTurns);
+    }
+
+    /** Re-emits the current display orientation once iOS's Home Screen is up. */
+    void resyncOrientation() {
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.resyncOrientation();
+    }
     /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
     void pointer(long nanos, int buttons, int flags, float x, float y) {
         sendInput(true, nanos, packet(POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y));
@@ -175,6 +220,14 @@ final class PanelLink {
     /** Sends a HID key press/release on any usage page (0x07 keyboard, 0x0C consumer). */
     void hidKey(int page, int usage, boolean down) {
         send(packet(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0));
+    }
+
+    // One outbox entry: a reconnect or batch boundary must not split the two key records.
+    void tapReturn() {
+        ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
+        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(1).putInt(0);
+        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(0).putInt(0);
+        send(pair);
     }
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
@@ -225,12 +278,11 @@ final class PanelLink {
 
     private void readLoop() {
         ByteBuffer pixels = null;
+        ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
         while (running) {
             boolean notified = false;
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", port), 1000);
-                s.setTcpNoDelay(true);
+            try (HostSocket s = HostSocket.connect(path)) {
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
                     synchronized (queueLock) {
@@ -241,19 +293,20 @@ final class PanelLink {
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED || headless) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
+                send(packet(CURSOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
+                sensors.seedHostOrientation();
                 listener.onConnection(this, true);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (running) {
                     in.readFully(header);
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
-                    int magic = h.getInt(), a = h.getInt(), b = h.getInt();
+                    int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
                         powerOn = a != 0;
                         sensors.setScreenActive(!headless && powerOn);
-                        if (b > 0) listener.onRefreshRate(b);
-                        listener.onPower(powerOn);
+                        listener.onPower(this, powerOn, b);
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
@@ -262,6 +315,23 @@ final class PanelLink {
                         in.readFully(pixels.array(), 0, size);
                         pixels.rewind();
                         listener.onFrame(a, b, pixels);
+                    } else if (magic == CURSOR_IMAGE && a > 0 && b > 0 && a <= 1024 && b <= 1024) {
+                        int size = a * b * 4;
+                        if (cursorPixels == null || cursorPixels.capacity() != size) {
+                            cursorPixels = ByteBuffer.allocate(size);
+                        }
+                        in.readFully(cursorPixels.array(), 0, size);
+                        cursorPixels.rewind();
+                        listener.onCursorImage(a, b, cursorPixels);
+                    } else if (magic == CURSOR_POS) {
+                        int x = (short) (a & 0xFFFF);
+                        int y = (short) ((a >>> 16) & 0xFFFF);
+                        int w = b & 0xFFFF;
+                        int hPx = (b >>> 16) & 0xFFFF;
+                        int panelW = c & 0xFFFF;
+                        int panelH = (c >>> 16) & 0x7FFF;
+                        boolean visible = (c & 0x80000000) != 0;
+                        listener.onCursorPos(x, y, w, hPx, panelW, panelH, visible);
                     } else {
                         throw new IOException("unexpected message " + Integer.toHexString(magic));
                     }
@@ -290,7 +360,7 @@ final class PanelLink {
         byte[] batch = new byte[1024];
         while (true) {
             int len;
-            Socket s;
+            HostSocket s;
             synchronized (queueLock) {
                 while (running && (socket == null || outbox.isEmpty())) {
                     try {

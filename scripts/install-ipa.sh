@@ -48,6 +48,12 @@ done
 [ -n "$IPA" ] || { usage >&2; exit 2; }
 [ -f "$IPA" ] || { echo "error: file not found: $IPA" >&2; exit 1; }
 
+command -v adb >/dev/null 2>&1 || {
+  echo "error: adb is not on PATH: install Android platform-tools" >&2
+  echo "       (or, with the .ipa already on the phone, share it to iDroid instead)" >&2
+  exit 1
+}
+
 python3 "$(dirname "$0")/ipa-preflight.py" "$IPA"
 
 if [ -z "$SERIAL" ]; then
@@ -63,7 +69,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 APP_NAME="$(python3 - "$IPA" "$TMP" <<'PY'
-import os, sys, zipfile
+import os, re, sys, zipfile
 
 ipa_path, out_dir = sys.argv[1], sys.argv[2]
 if not zipfile.is_zipfile(ipa_path):
@@ -76,7 +82,7 @@ out_real = os.path.realpath(out_dir)
 
 with zipfile.ZipFile(ipa_path) as zf:
     for info in zf.infolist():
-        name = info.filename
+        name = re.sub(r"^(?:\./)+", "", info.filename)
         if not name.startswith("Payload/"):
             continue
         found_payload = True
