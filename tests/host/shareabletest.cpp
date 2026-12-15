@@ -295,6 +295,17 @@ int main() {
     } else {
       check(false, "reserve test guest page for zero-size protect/deallocate");
     }
+
+    // Verify XNU heap-tag classification (tags 1 and 11 stay in the default range)
+    // and default-range wrap into [kGuestLo, kAllocHint) before spilling above kDefaultRangeEnd.
+    check(!vm::is_heap_tag(1) && !vm::is_heap_tag(11) && vm::is_heap_tag(2),
+          "VM_MEMORY_MALLOC (1) and VM_MEMORY_MALLOC_NANO (11) stay out of heap range");
+    vm::mark(vm::kAllocHint, vm::kDefaultRangeEnd - vm::kAllocHint, true);
+    uint64_t wrapped = vm::allocate(vm::kPage, vm::kAllocHint, vm::kPage);
+    check(wrapped >= vm::kGuestLo && wrapped < vm::kAllocHint,
+          "default-range allocate wraps into [kGuestLo, kAllocHint) before kDefaultRangeEnd+");
+    if (wrapped) vm::mark(wrapped, vm::kPage, false);
+    vm::mark(vm::kAllocHint, vm::kDefaultRangeEnd - vm::kAllocHint, false);
   }
 
   printf("shareabletest: %s\n", g_fails ? "FAILED" : "all ok");

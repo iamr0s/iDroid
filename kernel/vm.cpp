@@ -335,6 +335,15 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
   } else {
     r = search(h, pref_hi);
   }
+  // For default-range requests (hint == kAllocHint), search [kGuestLo, kAllocHint) before
+  // spilling above kDefaultRangeEnd: [kGuestLo, kAllocHint) lies inside [kGuestLo, kDefaultRangeEnd)
+  // and keeps map_anon() from failing with KERN_NO_SPACE (or do_mmap() from invading
+  // vm.malloc_ranges / memobj remote slots at 0x400000000..0x500000000) once [kAllocHint,
+  // kDefaultRangeEnd) fragments in large apps.
+  if (r == UINT64_MAX && hint == kAllocHint && h) {
+    uint64_t lo_hi = h + n < pref_hi ? h + n : pref_hi;
+    r = search(0, lo_hi);
+  }
   if (r == UINT64_MAX && pref_hi < top) r = search(pref_hi, top);
   if (r == UINT64_MAX && h) r = search(0, h + n < top ? h + n : top);
   if (r == UINT64_MAX) return 0;

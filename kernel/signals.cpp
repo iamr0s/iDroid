@@ -574,24 +574,35 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   ThreadHost* th = live_find(port);
   if (!th) return 4;
   constexpr uint32_t kWords = 68;   // ARM_THREAD_STATE64_COUNT
+  constexpr uint32_t kExcWords = 4; // ARM_EXCEPTION_STATE64_COUNT (far: u64, esr: u32, exception: u32)
   constexpr uint32_t kNeonWords = 132;  // ARM_NEON_STATE64_COUNT
   uint32_t head = flavor == 1 ? 2 : 0;
   if (flavor == 17 ? *count < kNeonWords
-                   : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
+      : flavor == 7 ? *count < kExcWords
+                    : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
     logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
   }
+  if (flavor == 7) {
+    memset(out, 0, kExcWords * sizeof(uint32_t));
+    *count = kExcWords;
+    return 0;
+  }
   ucontext_t* uc = nullptr;
+  bool temp_suspended = false;
   if (th == g_tls_th) {
     uc = th->in_call;
   } else {
     if (load(&th->suspend_count) <= 0) {
-      logf("ikernel: thread_get_state of thread %d, which is not suspended", th->host_tid);
-      return 5;
+      if (thread_suspend_port(port) != 0) return 5;
+      temp_suspended = true;
     }
     uc = load(&th->stopped) ? th->stopped_uc : __atomic_load_n(&th->in_call, __ATOMIC_ACQUIRE);
   }
-  if (!uc) return 5;
+  if (!uc) {
+    if (temp_suspended) thread_resume_port(port);
+    return 5;
+  }
   auto& m = uc->uc_mcontext;
   if (flavor == 17) {  // ARM_NEON_STATE64: v0..v31, fpsr, fpcr, two zero pad words
     fpsimd_context* fp = find_fpsimd(m);
@@ -602,12 +613,14 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
       out[128] = th->fast_fpsr;
       out[129] = th->fast_fpcr;
     } else if (!fp) {
+      if (temp_suspended) thread_resume_port(port);
       return 5;
     } else {
       memcpy(out, fp->vregs, sizeof fp->vregs);
       out[128] = fp->fpsr;
       out[129] = fp->fpcr;
     }
+    if (temp_suspended) thread_resume_port(port);
     out[130] = out[131] = 0;
     *count = 132;
     return 0;
@@ -621,6 +634,7 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   st[32] = m.pc;
   uint32_t tail[2] = {static_cast<uint32_t>(m.pstate), 1};
   memcpy(&st[33], tail, 8);
+  if (temp_suspended) thread_resume_port(port);
   if (head) {
     out[0] = 6;  // ARM_THREAD_STATE64
     out[1] = kWords;
@@ -701,7 +715,13 @@ void read_proc_thread_comm(int32_t host_tid, char out[64]) {
   while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = 0;
 }
 
+uint64_t g_dispatchqueue_offset = 0;
+
 }  // namespace
+
+void set_dispatchqueue_offset(uint64_t off) {
+  __atomic_store_n(&g_dispatchqueue_offset, off, __ATOMIC_RELAXED);
+}
 
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count) {
   if (!out || !count) return 4;
@@ -720,7 +740,9 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     constexpr uint32_t kWords = 6;
     if (*count < kWords) return 4;
     if (!self && thread_gone(host_tid)) return 4;
-    uint64_t v[3] = {static_cast<uint64_t>(host_tid), tsd, 0};
+    const uint64_t dq_off = __atomic_load_n(&g_dispatchqueue_offset, __ATOMIC_RELAXED);
+    const uint64_t dq = (tsd && dq_off && tsd <= UINT64_MAX - dq_off) ? (tsd + dq_off) : 0;
+    uint64_t v[3] = {static_cast<uint64_t>(host_tid), tsd, dq};
     memcpy(out, v, sizeof v);
     // XNU's THREAD_IDENTIFIER_INFO does not overwrite *thread_info_outCnt on return.
     return 0;
@@ -734,6 +756,15 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     memcpy(out, info, sizeof info);
     *count = 5;
     return 0;
+  }
+
+  if (flavor == 11 || flavor == 12) {
+    // POLICY_RR_INFO (11, 5 words), POLICY_FIFO_INFO (12, 4 words):
+    // XNU osfmk/kern/thread.c validates the output count and rejects RR/FIFO queries
+    // on timeshare threads with KERN_INVALID_POLICY (28).
+    const uint32_t pwords = flavor == 12 ? 4u : 5u;
+    if (*count < pwords || (!self && thread_gone(host_tid))) return 4;
+    return 28;  // KERN_INVALID_POLICY
   }
 
   if (flavor != 3 && flavor != 5) {
@@ -1190,6 +1221,59 @@ extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
   call_leave(th, uc);
 }
 
+bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd) {
+  if (!uc || !tsd || uc->uc_mcontext.regs[18] != 0 || faddr >= 0x1000) return false;
+  const uint64_t pc = uc->uc_mcontext.pc;
+  if ((pc & 3) || !vm::range_in_guest(pc, 4)) return false;
+  uint32_t insn = 0;
+  memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+  const bool is_mem = (insn & 0x0a000000u) == 0x08000000u ||
+                      (insn & 0x3b000000u) == 0x39000000u ||
+                      (insn & 0x3a000000u) == 0x28000000u;
+  if (!is_mem) return false;
+  const uint32_t rn = (insn >> 5) & 31;
+  if (rn >= 31) return false;
+  if (rn == 18) {
+    uc->uc_mcontext.regs[18] = tsd;
+    return true;
+  }
+  uint32_t cur_reg = rn;
+  uint64_t expected_val = 0;
+  bool masked_low3 = false;
+  for (uint32_t k = 1; k <= 6; ++k) {
+    if (pc < vm::kGuestLo + 4ull * k || !vm::range_in_guest(pc - 4ull * k, 4)) break;
+    uint32_t prev = 0;
+    memcpy(&prev, reinterpret_cast<void*>(pc - 4ull * k), 4);
+    if ((prev & 0x7c000000u) == 0x14000000u || (prev & 0xfe000000u) == 0x54000000u ||
+        (prev & 0x7e000000u) == 0x34000000u || (prev & 0x7e000000u) == 0x36000000u ||
+        (prev & 0xfe1ffc1fu) == 0xd61f0000u) {
+      break;
+    }
+    if (prev == (0xAA1203E0u | cur_reg)) {  // mov x<cur_reg>, x18 (rewritten mrs tpidrro_el0)
+      if (uc->uc_mcontext.regs[rn] != expected_val) return false;
+      uc->uc_mcontext.regs[18] = tsd;
+      uc->uc_mcontext.regs[rn] = (masked_low3 ? (tsd & ~7ull) : tsd) + expected_val;
+      return true;
+    }
+    if ((prev & 0xFFFFFC00u) == 0x927DF000u && (prev & 31) == cur_reg) {  // and xD, xS, #-8
+      if (expected_val != 0) break;
+      masked_low3 = true;
+      cur_reg = (prev >> 5) & 31;
+      if (cur_reg >= 31) break;
+      continue;
+    }
+    if ((prev & 0xFF800000u) == 0x91000000u && (prev & 31) == cur_reg) {  // add xD, xS, #imm12
+      uint32_t sh = ((prev >> 22) & 1) ? 12u : 0u;
+      expected_val += static_cast<uint64_t>((prev >> 10) & 0xfffu) << sh;
+      cur_reg = (prev >> 5) & 31;
+      if (cur_reg >= 31) break;
+      continue;
+    }
+    if ((prev & 31) == cur_reg) break;
+  }
+  return false;
+}
+
 extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   auto* uc = static_cast<ucontext_t*>(ctx);
   uint64_t pc = uc->uc_mcontext.pc;
@@ -1311,6 +1395,19 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       if (probe_hit(uc)) return;
       crash_report(sig, si, uc, "breakpoint (brk)");
       break;
+    case SIGSEGV: {
+      // Guest coroutines / fibers (e.g. boost::context / libco) may zero x18 on context switch
+      // since Apple ARM64 uses hardware TPIDRRO_EL0 instead of x18. Heal x18 and the base
+      // register only when the faulting load/store provably derives from a rewritten
+      // TPIDRRO_EL0 read (`mov xN, x18`).
+      ThreadHost* th = current_thread();
+      if (si->si_code == SEGV_MAPERR && th &&
+          try_heal_zero_x18_tsd_fault(uc, reinterpret_cast<uint64_t>(si->si_addr), th->tsd)) {
+        return;
+      }
+      crash_report(sig, si, uc, "fault");
+      break;
+    }
     default:
       crash_report(sig, si, uc, "fault");
       break;
@@ -1687,6 +1784,7 @@ void guest_signals_on_fork(ThreadHost* th) {
 }
 
 void guest_signals_on_exec(ThreadHost* th) {
+  __atomic_store_n(&g_dispatchqueue_offset, 0, __ATOMIC_RELAXED);
   {
     SigActHold h;
     for (int dsig = 1; dsig <= 31; ++dsig) {
