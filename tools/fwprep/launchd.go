@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v21\n"
+const launchdPruneVersion = "p1-2-v22\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -118,7 +118,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ap.adprivacyd",
 
 	// Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
-	"com.apple.biomed",
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
 	"com.apple.suggestd",
@@ -211,7 +210,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
 	"com.apple.corespotlightservice",
-	"com.apple.spotlight.IndexAgent",
 	"com.apple.siriappintentsd",
 	"com.apple.remoteappintentsd",
 	"com.apple.contacts.postersyncd",
@@ -311,7 +309,12 @@ var accountServiceLabels = []string{
 //	and reconnects without a pause when that connection is invalidated: with dmd missing,
 //	ScreenTimeAgent and launchd together kept one processor busy for as long as iOS ran.
 //	com.apple.homed: Home needs the HomeKit service to finish loading its first screen.
+//	com.apple.biomed, com.apple.spotlight.IndexAgent: assetsd reconnects to both services
+//	in a tight loop when they are disabled, keeping assetsd and launchd spinning on CPU.
+//	Both start on demand only.
 var launchdReenabledLabels = append([]string{
+	"com.apple.biomed",
+	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -507,6 +510,8 @@ var watchOwnLabels = map[string]bool{
 // and here the guest reads the host's counter, whose rate is the host's. locationd: a watch's
 // registry has no motion sensors to serve (registry.go), and it was never run there.
 var watchDisabledLabels = []string{
+	"com.apple.biomed",
+	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
 	"com.apple.healthlited",
 	"com.apple.locationd",
