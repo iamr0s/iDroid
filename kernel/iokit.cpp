@@ -2684,7 +2684,7 @@ void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
     if (h.node == node) hid_enqueue(h, &e, sizeof e);
 }
 
-void compass_motion_from_host(int node, const float* m, uint32_t cal_level, uint64_t time_ns) {
+void compass_motion_from_host(int node, const float* m, uint32_t cal_flags, uint64_t time_ns) {
   static uint64_t floor;
   HidCompassMotionEvent e{};
   e.h = {mach_time_of(floor, time_ns), g_nodes[node].id, 1, 0, 1};
@@ -2695,11 +2695,16 @@ void compass_motion_from_host(int node, const float* m, uint32_t cal_level, uint
   e.usage = kUsageCompassMotion;
   e.length = sizeof e.report;
   e.report.version = 2;
-  const uint8_t level = static_cast<uint8_t>(cal_level > 5 ? 5 : cal_level);
+  const uint32_t raw_level = cal_flags & 0xFFu;
+  const bool has_gyro = (cal_flags & 0x100u) != 0;
+  const uint8_t level = static_cast<uint8_t>(raw_level > 5 ? 5 : raw_level);
   e.report.calibration_level = static_cast<int8_t>(level);
   // Bit 8: initialized (required by CLCompass7), bit 9: gyroCalibration, bit 10: compassCalibration,
   // bit 13: north valid, bits 2..4: gravity/yaw/bias estimation active, bit 11 (course) = 0.
-  e.report.status = level > 0 ? 0x271Cu : 0x031Cu;
+  uint32_t status = 0x011Cu;
+  if (has_gyro) status |= 0x0200u;
+  if (level > 0) status |= 0x2400u;
+  e.report.status = status;
   e.report.cal_score = level > 0 ? static_cast<float>(level) / 5.0f : 0.0f;
   memcpy(e.report.attitude, m, 16);
   memcpy(e.report.rotation_rate, m + 4, 12);
@@ -3107,11 +3112,15 @@ void input_from_host(const hostlink::Input& in) {
       motion_from_host(*d, m.event_type, in.x * k, in.y * k, in.z * k, in.time_ns);
     }
   } else if (in.kind == hostlink::Input::kDeviceMotion) {
-    const int node = hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceMotion);
-    if (node >= 0) device_motion_from_host(node, in.motion, in.time_ns);
+    static int motion_node = -1;
+    if (motion_node < 0 || static_cast<size_t>(motion_node) >= g_nodes.size())
+      motion_node = hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceMotion);
+    if (motion_node >= 0) device_motion_from_host(motion_node, in.motion, in.time_ns);
   } else if (in.kind == hostlink::Input::kCompassMotion) {
-    const int node = hid_node_of(kUsagePageAppleVendorMotion, kUsageCompassMotion);
-    if (node >= 0) compass_motion_from_host(node, in.motion, in.b, in.time_ns);
+    static int compass_node = -1;
+    if (compass_node < 0 || static_cast<size_t>(compass_node) >= g_nodes.size())
+      compass_node = hid_node_of(kUsagePageAppleVendorMotion, kUsageCompassMotion);
+    if (compass_node >= 0) compass_motion_from_host(compass_node, in.motion, in.b, in.time_ns);
   }
 }
 
@@ -3866,30 +3875,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (selector > 2) { out.ret = kIOReturnUnsupported; return true; }
         if (selector == 2 && cn.fast_path) {
           const MotionSensor* m = motion_sensor_of(cn.node);
-          const uint64_t now = now_ns();
+          auto copy_latest = [&](auto* slot) {
+            if (!slot) {
+              __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
+              return;
+            }
+            shm::Hold hold(slot->lock);
+            const uint64_t now = now_ns();
+            if (slot->time_ns && now >= slot->time_ns && now - slot->time_ns < 250000000ull) {
+              memcpy(cn.fast_path + 1, &slot->event, sizeof slot->event);
+              __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof slot->event),
+                               __ATOMIC_RELEASE);
+            } else {
+              __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
+            }
+          };
           if (m && m->sensor == hostlink::kCompassMotion) {
-            if (g_latest_compass_motion) {
-              shm::Hold hold(g_latest_compass_motion->lock);
-              if (g_latest_compass_motion->time_ns && now - g_latest_compass_motion->time_ns < 250000000ull) {
-                memcpy(cn.fast_path + 1, &g_latest_compass_motion->event, sizeof g_latest_compass_motion->event);
-                __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_compass_motion->event),
-                                 __ATOMIC_RELEASE);
-              } else {
-                __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
-              }
-            } else {
-              __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
-            }
-          } else if (g_latest_motion) {
-            shm::Hold hold(g_latest_motion->lock);
-            if (g_latest_motion->time_ns && now - g_latest_motion->time_ns < 250000000ull) {
-              memcpy(cn.fast_path + 1, &g_latest_motion->event, sizeof g_latest_motion->event);
-              __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_motion->event), __ATOMIC_RELEASE);
-            } else {
-              __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
-            }
+            copy_latest(g_latest_compass_motion);
           } else {
-            __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
+            copy_latest(g_latest_motion);
           }
         }
       } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {

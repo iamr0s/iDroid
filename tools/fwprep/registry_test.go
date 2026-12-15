@@ -197,7 +197,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			if found != 1 {
 				t.Fatalf("found %d battery services", found)
 			}
-			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "orientation"} {
+			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "compassmotion", "orientation"} {
 				if motion[vStr(name)] != 1 {
 					t.Fatalf("found %d %s services", motion[vStr(name)], name)
 				}
@@ -639,5 +639,66 @@ func TestMigrateBacklightControl(t *testing.T) {
 	driver, _, _ := registryNodes(children[0])
 	if id, _ := driver.get("id"); id != vNum(42) {
 		t.Errorf("driver ID %v", id)
+	}
+}
+
+func padTree() []byte {
+	prop := func(k, v string) []byte {
+		name := make([]byte, 32)
+		copy(name, k)
+		val := append([]byte(v), 0)
+		pad := (4 - len(val)%4) % 4
+		b := append(name, u32(uint32(len(val)))...)
+		b = append(b, val...)
+		return append(b, make([]byte, pad)...)
+	}
+	b := u32(2)
+	b = append(b, u32(0)...)
+	b = append(b, prop("name", "device-tree")...)
+	b = append(b, prop("model", "iPad14,1")...)
+	return b
+}
+
+func TestRefreshPadRegistryAddsCompassMotion(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, registryDir)
+	tree := filepath.Join(t.TempDir(), "DeviceTree.j517ap.im4p")
+	if err := os.WriteFile(tree, padTree(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, tree); err != nil || !made {
+		t.Fatalf("initial pad refresh: made %v, err %v", made, err)
+	}
+	// Simulate an existing iPad installation stamped at version 2 with a retained device tree.
+	if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte("2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("pad upgrade refresh: made %v, err %v", made, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != padRegistryVersion {
+		t.Fatalf("pad stamp = %q, err = %v", b, err)
+	}
+	reg, err := readRegistry(filepath.Join(dir, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	var walk func(v value)
+	walk = func(v value) {
+		props, children, ok := registryNodes(v)
+		if !ok {
+			return
+		}
+		if name, _ := props.get("name"); name == vStr("compassmotion") {
+			count++
+		}
+		for _, c := range children {
+			walk(c)
+		}
+	}
+	walk(reg)
+	if count != 1 {
+		t.Fatalf("compassmotion count in refreshed iPad registry = %d, want 1", count)
 	}
 }

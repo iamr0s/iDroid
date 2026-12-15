@@ -341,7 +341,6 @@ final class PanelLink {
                         if (a != power || b != rate) {
                             power = a;
                             rate = b;
-                            sensors.setScreenActive(a != 0);
                             listener.onPower(this, a != 0, b);
                         }
                         int level = c > 0 && c <= 65537 ? ((c - 1) * 100 + 32768) / 65536 : -1;

@@ -119,6 +119,10 @@ uint32_t desired_sensor_us(int s) {
 void* sensor_watch_main(void*) {
   if (!g_shared_sensors) return nullptr;
   uint32_t seen = g_shared_sensors->gen.load(std::memory_order_acquire);
+  // Wake any panel client that already went to sleep before this watcher started.
+  pthread_mutex_lock(&g_lock);
+  pthread_cond_broadcast(&g_cond);
+  pthread_mutex_unlock(&g_lock);
   for (;;) {
     shm::wait(&g_shared_sensors->gen, seen, -1);
     seen = g_shared_sensors->gen.load(std::memory_order_acquire);

@@ -157,11 +157,12 @@ final class MotionAxes {
     }
 
     /**
-     * Clamps stationary GNSS speed jitter (< 0.3 m/s) to 0 m/s; -1 when speed is unknown.
+     * Preserves valid non-negative Android speed measurements (m/s); returns -1 when speed is
+     * absent or invalid.
      */
     static float filterSpeed(boolean hasSpeed, float speedMetersPerSec) {
         if (!hasSpeed || !(speedMetersPerSec >= 0f) || !Float.isFinite(speedMetersPerSec)) return -1f;
-        return speedMetersPerSec < 0.3f ? 0f : speedMetersPerSec;
+        return speedMetersPerSec;
     }
 
     /**
@@ -176,5 +177,29 @@ final class MotionAxes {
         }
         float c = bearingDeg % 360f;
         return c < 0f ? c + 360f : (c >= 360f ? 0f : c);
+    }
+
+    /**
+     * Computes iOS compass calibration level (0 = suppress, 2 = low, 4 = medium, 5 = high) and
+     * heading accuracy in degrees. Uses calibrated TYPE_MAGNETIC_FIELD accuracy when available;
+     * never promotes an uncalibrated magnetometer's default HIGH status to calibrated when the
+     * rotation vector lacks a heading accuracy estimate (headingAccuracyRad <= 0).
+     */
+    static int compassCalibration(int magAccuracy, boolean fromCalibratedMag,
+                                  int rotationAccuracy, float headingAccuracyRad,
+                                  float[] outAccDeg) {
+        if (rotationAccuracy <= 0) return 0;
+        if (Float.isFinite(headingAccuracyRad) && headingAccuracyRad > 0f) {
+            float estDeg = (float) Math.toDegrees(headingAccuracyRad);
+            if (estDeg > 90f) return 0;
+            if (fromCalibratedMag && magAccuracy <= 0) return 0;
+            float accDeg = Math.max(10f, estDeg);
+            outAccDeg[0] = accDeg;
+            return accDeg <= 15f ? 5 : (accDeg <= 25f ? 4 : 2);
+        }
+        if (!fromCalibratedMag || magAccuracy <= 0) return 0;
+        int calLevel = magAccuracy >= 3 ? 5 : (magAccuracy == 2 ? 4 : 2);
+        outAccDeg[0] = calLevel == 5 ? 10f : (calLevel == 4 ? 15f : 25f);
+        return calLevel;
     }
 }
