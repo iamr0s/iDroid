@@ -314,7 +314,8 @@ struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
-constexpr int kLocationOid = 0x1ffd;  // net.idroid.location (bypassing g_dyn)
+constexpr int kLocationWaitOid = 0x1ff9;  // net.idroid.location.wait (futex wait, bypassing g_dyn)
+constexpr int kLocationOid = 0x1ffd;      // net.idroid.location (bypassing g_dyn)
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followed by a guest PID
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
@@ -360,6 +361,7 @@ Sys motion_value(const uint64_t* a) {
 }
 
 constexpr char kLocationName[] = "net.idroid.location";
+constexpr char kLocationWaitName[] = "net.idroid.location.wait";
 
 // Whether this process's program may read net.idroid.location: its signature carries
 // sensors::kReaderEntitlement. Asked again only after an exec has put another program here.
@@ -378,17 +380,36 @@ bool location_reader() {
 // read only, and only by a program entitled to it (EPERM for any other: an app gets where
 // it is from locationd, as the user lets it). The value: u32 count of fixes, u32 0, i64 age
 // in ms (since Android made the fix), then sensors::Fix. ENOENT before the first fix.
-Sys location_value(const uint64_t* a) {
+Sys location_value(const uint64_t* a, bool blocking_wait = false) {
   struct __attribute__((packed)) Value {
     uint32_t generation, zero;
     int64_t age_ms;
     sensors::Fix fix;
   } v{};
   static_assert(sizeof v == 52);
-  if (a[4] || !location_reader()) return Sys::fail(d::EPERM_);
-  uint32_t generation;
-  int64_t age_ms;
-  if (!sensors::location(&v.fix, &generation, &age_ms)) return Sys::fail(d::ENOENT_);
+  if (!location_reader()) return Sys::fail(d::EPERM_);
+  if (!blocking_wait && a[4]) return Sys::fail(d::EPERM_);
+  uint32_t seen_gen = 0;
+  int32_t timeout_ms = -1;
+  if (blocking_wait && a[4]) {
+    if (a[5] == 4) {
+      if (!copy_in(&seen_gen, a[4], 4)) return Sys::fail(d::EFAULT_);
+    } else if (a[5] == 8) {
+      uint32_t req[2] = {};
+      if (!copy_in(req, a[4], 8)) return Sys::fail(d::EFAULT_);
+      seen_gen = req[0];
+      timeout_ms = static_cast<int32_t>(req[1]);
+      if (timeout_ms < -1) return Sys::fail(d::EINVAL_);
+    } else {
+      return Sys::fail(d::EINVAL_);
+    }
+  }
+  uint32_t generation = 0;
+  int64_t age_ms = 0;
+  bool ok = blocking_wait
+                ? sensors::wait_location(seen_gen, timeout_ms, &v.fix, &generation, &age_ms)
+                : sensors::location(&v.fix, &generation, &age_ms);
+  if (!ok) return Sys::fail(blocking_wait ? d::EAGAIN_ : d::ENOENT_);
   v.generation = generation;
   v.age_ms = age_ms;
   if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
@@ -552,6 +573,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       int oid = kLocationOid;
       return reply_oid(&oid, sizeof oid);
     }
+    if (nl == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, nl)) {
+      int oid = kLocationWaitOid;
+      return reply_oid(&oid, sizeof oid);
+    }
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
     if (!e && nl < sizeof g_dyn[0].name) {
@@ -582,7 +607,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
   if (n == 1 && name[0] == kMotionOid) return motion_value(a);
-  if (n == 1 && name[0] == kLocationOid) return location_value(a);
+  if (n == 1 && name[0] == kLocationOid) return location_value(a, false);
+  if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, true);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -624,7 +650,10 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);
-  if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1])) return location_value(a);
+  if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1]))
+    return location_value(a, false);
+  if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1]))
+    return location_value(a, true);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);
