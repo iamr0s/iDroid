@@ -48,8 +48,9 @@ uint64_t mach(Ctx& c, int num, const uint64_t* a);
 // In a forked child: forget the parent's psynch mutex handoffs.
 void reset_sync_after_fork();
 
-// NECP result readiness and lifetime (bsd_net.cpp) and effective en0 IPv4 (bsd_if.cpp).
+// NECP result readiness and lifetime (bsd_net.cpp) and effective en0/en1 IPv4 (bsd_if.cpp).
 uint32_t net_ipv4_source();
+uint32_t net_wan_ifindex();
 bool net_en0_ipv4(uint32_t* addr, uint32_t* mask);
 void necp_route_event();
 bool necp_has_route_watch();

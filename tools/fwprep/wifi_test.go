@@ -135,7 +135,7 @@ func TestSyncWifiServiceAddIdempotentAndRemove(t *testing.T) {
 		t.Fatalf("unexpected link: %#v", link)
 	}
 	order := netMap["Global"].(map[string]any)["IPv4"].(map[string]any)["ServiceOrder"].([]any)
-	wantOrder := []any{wifiServiceID, existingID}
+	wantOrder := []any{wanServiceID, wifiServiceID, existingID}
 	if !reflect.DeepEqual(order, wantOrder) {
 		t.Fatalf("ServiceOrder = %#v, want %#v", order, wantOrder)
 	}

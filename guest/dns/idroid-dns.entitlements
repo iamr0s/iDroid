@@ -2,7 +2,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- configd lets a process that is not root write the store keys its entitlement names
      (com.apple.SystemConfiguration.SCDynamicStore-write-access, a dictionary of "keys" or
-     "patterns"): here en0's service, which idroid-dns publishes (guest/dns/idroid-dns.c). -->
+     "patterns"): here en1's built-in Ethernet WAN service in dual-NIC mode (and en0's
+     fallback service in single-NIC mode), which idroid-dns publishes (guest/dns/idroid-dns.c). -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -10,6 +11,14 @@
 	<dict>
 		<key>keys</key>
 		<array>
+			<string>Setup:/Network/Service/dev.idroid.en1</string>
+			<string>Setup:/Network/Service/dev.idroid.en1/Interface</string>
+			<string>Setup:/Network/Service/dev.idroid.en1/IPv4</string>
+			<string>State:/Network/Interface/en1/Link</string>
+			<string>State:/Network/Interface/en1/IPv4</string>
+			<string>State:/Network/Interface/en0/IPv4</string>
+			<string>State:/Network/Service/dev.idroid.en1/IPv4</string>
+			<string>State:/Network/Service/dev.idroid.en1/DNS</string>
 			<string>State:/Network/Service/dev.idroid.en0/IPv4</string>
 			<string>State:/Network/Service/dev.idroid.en0/DNS</string>
 		</array>

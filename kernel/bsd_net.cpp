@@ -61,7 +61,8 @@ template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
-constexpr uint32_t kInterfaceIndex = 4;
+constexpr uint32_t kInterfaceIndex = 4;     // en0 (802.11 Wi-Fi when wifi::enabled(), else single NIC)
+constexpr uint32_t kWanInterfaceIndex = 5;  // en1 (built-in virtual Ethernet WAN when wifi::enabled())
 constexpr int kIpOutIf = 0x25e0;
 
 // Darwin ancillary / socket-option flags tracked per open socket description (shared across dup).
@@ -117,6 +118,8 @@ struct SocketMeta {
   std::atomic<bool> is_icmp_v4{false};
   std::atomic<bool> is_icmp_v6{false};
   std::atomic<bool> hdrincl{false};
+  std::atomic<uint32_t> bound_if{0};
+  std::atomic<uint8_t> net_bound{0};  // 0=unbound, 1=wifi(en0), 2=wan(en1)
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
@@ -2083,6 +2086,8 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
   return at;
 }
 
+void maybe_bind_network(int fd, const sockaddr* dst);
+
 // Darwin's msghdr has 32-bit vector and control lengths. The iovec array
 // itself has the native arm64 layout.
 Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
@@ -2119,6 +2124,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     } else {
       bool done;
       if (int e2 = lo_route(fd, peer, false, &done)) return Sys::fail(e2);
+      if (!receive && !lo_routed(peer)) maybe_bind_network(fd, peer.ptr());
     }
     msg.msg_name = peer.ptr();
     msg.msg_namelen = peer.len;
@@ -2403,7 +2409,109 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   return Sys::ok(static_cast<uint64_t>(conn));
 }
 
+uint32_t wan_ifindex() { return wifi::enabled() ? net_wan_ifindex() : kInterfaceIndex; }
+
+bool valid_guest_ifindex(uint32_t idx) {
+  return idx == 1 || idx == kInterfaceIndex || (wifi::enabled() && idx == kWanInterfaceIndex);
+}
+
+bool peer_on_wifi_lan(const sockaddr_storage& ss) {
+  if (!wifi::enabled()) return false;
+  if (ss.ss_family == AF_INET) {
+    uint32_t dst_be = reinterpret_cast<const sockaddr_in&>(ss).sin_addr.s_addr;
+    uint32_t dst_h = ntohl(dst_be);
+    if ((dst_h >> 24) == 127) return false;
+    if ((dst_h >> 16) == 0xa9fe) return true;            // 169.254.0.0/16 link-local
+    if ((dst_h & 0xf0000000u) == 0xe0000000u) return true;  // 224.0.0.0/4 multicast (mDNS etc.)
+    if (dst_h == 0xffffffffu) return true;               // 255.255.255.255 broadcast
+    uint32_t en0_ip = 0, en0_mask = 0;
+    if (net_en0_ipv4(&en0_ip, &en0_mask) && en0_ip != 0 && en0_mask != 0 && en0_mask != UINT32_MAX) {
+      if ((dst_be & en0_mask) == (en0_ip & en0_mask)) return true;
+    }
+    return false;
+  }
+  if (ss.ss_family == AF_INET6) {
+    const in6_addr& a6 = reinterpret_cast<const sockaddr_in6&>(ss).sin6_addr;
+    if (IN6_IS_ADDR_LINKLOCAL(&a6) || IN6_IS_ADDR_MULTICAST(&a6)) return true;
+    if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+      sockaddr_storage v4{};
+      v4.ss_family = AF_INET;
+      memcpy(&reinterpret_cast<sockaddr_in&>(v4).sin_addr, &a6.s6_addr[12], 4);
+      return peer_on_wifi_lan(v4);
+    }
+  }
+  return false;
+}
+
+bool bind_socket_via_host(int fd, bool wan_if) {
+  int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (sock < 0) return false;
+  timeval tv{0, 200000};  // 200ms bound so CLI/test runs without panel never stall
+  (void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  (void)setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  int n = snprintf(addr.sun_path, sizeof addr.sun_path, "%s/../net-bind.sock", path::root());
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof addr.sun_path ||
+      connect(sock, reinterpret_cast<sockaddr*>(&addr),
+              static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + n + 1)) < 0) {
+    close(sock);
+    return false;
+  }
+  uint8_t sel = wan_if ? 1 : 0;
+  iovec iov{&sel, 1};
+  alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))]{};
+  msghdr msg{};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = cbuf;
+  msg.msg_controllen = sizeof cbuf;
+  cmsghdr* c = CMSG_FIRSTHDR(&msg);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(c), &fd, sizeof(int));
+  bool ok = sendmsg(sock, &msg, MSG_NOSIGNAL) == 1;
+  if (ok) {
+    uint8_t ack = 1;
+    ok = recv(sock, &ack, 1, 0) == 1 && ack == 0;
+  }
+  close(sock);
+  return ok;
+}
+
+void maybe_bind_network(int fd, const sockaddr* dst) {
+  if (!wifi::enabled() || !dst) return;
+  if (dst->sa_family != AF_INET && dst->sa_family != AF_INET6) return;
+  sockaddr_storage ss{};
+  if (dst->sa_family == AF_INET) memcpy(&ss, dst, sizeof(sockaddr_in));
+  else memcpy(&ss, dst, sizeof(sockaddr_in6));
+  if (loopback(ss)) return;
+
+  auto meta = socket_meta(fd, true);
+  uint32_t explicit_if = meta ? meta->bound_if.load(std::memory_order_acquire) : 0;
+  uint8_t want = 0;  // 0=none, 1=wifi(en0), 2=wan(en1)
+  if (explicit_if == 1) return;
+  if (explicit_if == kInterfaceIndex) {
+    want = 1;
+  } else if (explicit_if == kWanInterfaceIndex) {
+    want = 2;
+  } else if (peer_on_wifi_lan(ss)) {
+    want = 1;
+  } else if (wan_ifindex() == kWanInterfaceIndex) {
+    want = 2;
+  } else {
+    return;
+  }
+
+  if (meta && meta->net_bound.load(std::memory_order_acquire) == want) return;
+  if (bind_socket_via_host(fd, want == 2) && meta) {
+    meta->net_bound.store(want, std::memory_order_release);
+  }
+}
+
 Sys connect_socket(int fd, Address& dst) {
+  maybe_bind_network(fd, dst.ptr());
   Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
@@ -2536,7 +2644,7 @@ Sys tcp_info_option(int fd, const uint64_t* a, bool public_info) {
   sockaddr_storage peer{};
   len = sizeof peer;
   if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len))
-    info.last_interface = loopback(peer) ? 1 : kInterfaceIndex;
+    info.last_interface = loopback(peer) ? 1 : (peer_on_wifi_lan(peer) ? kInterfaceIndex : wan_ifindex());
   return option_result(a, info);
 }
 
@@ -2871,12 +2979,29 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
                                 kRecvIpPktInfo | kRecvIpDstAddr | kRecvIpIf);
       }
       case 23:  // Darwin IP_STRIPHDR
-      case 25:  // Darwin IP_BOUND_IF (one interface)
       case 28:  // Darwin IP_DONTFRAG
       case 69:  // Darwin IP_NO_IFT_CELLULAR
         if (!get) return Sys::ok();
         policy = true;
         break;
+      case 25: {  // Darwin IP_BOUND_IF
+        if (get) { policy = true; break; }
+        uint32_t idx = 0;
+        if (a[4] < sizeof idx) return Sys::fail(d::EINVAL_);
+        if (!copy_in(&idx, a[3], sizeof idx)) return Sys::fail(d::EFAULT_);
+        if (idx != 0 && !valid_guest_ifindex(idx)) return Sys::fail(d::ENXIO_);
+        if (auto m = socket_meta(fd, true)) {
+          m->bound_if.store(idx, std::memory_order_release);
+          if (idx == 0) m->net_bound.store(0, std::memory_order_release);
+        }
+        if (wifi::enabled() && (idx == kInterfaceIndex || idx == kWanInterfaceIndex)) {
+          if (bind_socket_via_host(fd, idx == kWanInterfaceIndex)) {
+            if (auto m = socket_meta(fd, true))
+              m->net_bound.store(idx == kWanInterfaceIndex ? 2 : 1, std::memory_order_release);
+          }
+        }
+        return Sys::ok();
+      }
       case 80:  // Darwin MCAST_JOIN_GROUP
       case 81:  // Darwin MCAST_LEAVE_GROUP
         return mcast_group_option(fd, get, opt == 80, a[3], a[4]);
@@ -2977,10 +3102,27 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 42:  // Darwin IPV6_USE_MIN_MTU (XNU bsd/netinet6/in6.h)
       case 62:  // Darwin IPV6_DONTFRAG
       case 63:  // Darwin IPV6_PREFER_TEMPADDR
-      case 125: // Darwin IPV6_BOUND_IF
         if (!get) return Sys::ok();
         policy = true;
         break;
+      case 125: { // Darwin IPV6_BOUND_IF
+        if (get) { policy = true; break; }
+        uint32_t idx = 0;
+        if (a[4] < sizeof idx) return Sys::fail(d::EINVAL_);
+        if (!copy_in(&idx, a[3], sizeof idx)) return Sys::fail(d::EFAULT_);
+        if (idx != 0 && !valid_guest_ifindex(idx)) return Sys::fail(d::ENXIO_);
+        if (auto m = socket_meta(fd, true)) {
+          m->bound_if.store(idx, std::memory_order_release);
+          if (idx == 0) m->net_bound.store(0, std::memory_order_release);
+        }
+        if (wifi::enabled() && (idx == kInterfaceIndex || idx == kWanInterfaceIndex)) {
+          if (bind_socket_via_host(fd, idx == kWanInterfaceIndex)) {
+            if (auto m = socket_meta(fd, true))
+              m->net_bound.store(idx == kWanInterfaceIndex ? 2 : 1, std::memory_order_release);
+          }
+        }
+        return Sys::ok();
+      }
       case kDarwinIpv62292PktInfo:
       case kDarwinIpv6RecvPktInfo:
         return recv_cmsg_option(fd, a, get, IPPROTO_IPV6, kLinuxIpv6RecvPktInfo,
@@ -3114,10 +3256,17 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       value = 0;
     } else if (out_if) {
       // Network.framework associates a connected socket with its NECP path.
-      sockaddr_storage peer{};
-      socklen_t size = sizeof peer;
-      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
-      else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
+      auto m = socket_meta(fd, false);
+      uint32_t bif = m ? m->bound_if.load(std::memory_order_acquire) : 0;
+      if (bif != 0) {
+        value = static_cast<int>(bif);
+      } else {
+        sockaddr_storage peer{};
+        socklen_t size = sizeof peer;
+        if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size))
+          value = static_cast<int>(loopback(peer) ? 1 : (peer_on_wifi_lan(peer) ? kInterfaceIndex : wan_ifindex()));
+        else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
+      }
     } else {
       if (getsockopt(fd, level, opt, &value, len) < 0) return Sys::fail(d::err(errno));
       if (value) value = d::err(value);
@@ -3311,9 +3460,10 @@ size_t necp_result(const uint8_t* id, bool up, uint8_t* out) {
   put(1, id, 16);             // CLIENT_ID
   put32(2, 1);                // POLICY_RESULT: pass
   if (up) {
-    put32(5, kInterfaceIndex);  // INTERFACE_INDEX
-    put32(10, 1500);            // EFFECTIVE_MTU
-    const uint32_t iface[2] = {1, kInterfaceIndex};  // INTERFACE: generation, index
+    const uint32_t wan_idx = wan_ifindex();
+    put32(5, wan_idx);  // INTERFACE_INDEX
+    put32(10, 1500);    // EFFECTIVE_MTU
+    const uint32_t iface[2] = {1, wan_idx};  // INTERFACE: generation, index
     put(8, iface, sizeof iface);
   }
   return n;
@@ -3342,7 +3492,8 @@ Sys necp_action(const uint64_t* a) {
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
     Interface iface{};
-    if (req_index == kInterfaceIndex) iface = {"en0", kInterfaceIndex, 1, 3, 0, 0x1400, 1500};
+    if (req_index == kInterfaceIndex) iface = {"en0", kInterfaceIndex, 1, wifi::enabled() ? 3u : 2u, 0, 0x1400, 1500};
+    else if (wifi::enabled() && req_index == kWanInterfaceIndex) iface = {"en1", kWanInterfaceIndex, 1, 2, 0, 0x1400, 1500};
     else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
     else return Sys::fail(d::ENOENT_);
     memset(buf, 0, size);
@@ -3610,6 +3761,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 }  // namespace
 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
+bool net_peer_on_wifi_lan(const sockaddr_storage& addr) { return peer_on_wifi_lan(addr); }
 
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;
@@ -3920,7 +4072,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if ((ep.srcif && !valid_guest_ifindex(ep.srcif)) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (ep.srcif == kInterfaceIndex || ep.srcif == kWanInterfaceIndex) {
+        if (auto m = socket_meta(fd, true)) m->bound_if.store(ep.srcif, std::memory_order_release);
+      }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
       // WebKit retries QUIC path migration indefinitely without NECP flow
@@ -4034,7 +4189,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       Address addr;
       int e = a[4] ? addr.read(a[4], a[5]) : 0;
       bool done;
-      if (!e && a[4]) e = lo_route(fd, addr, false, &done);
+      if (!e && a[4]) {
+        e = lo_route(fd, addr, false, &done);
+        if (!e && !lo_routed(addr)) maybe_bind_network(fd, addr.ptr());
+      }
       if (!e && is_icmp_v4_fd(fd)) {
         if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
         if (a[2] && !vm::range_in_guest(a[1], a[2])) { *out = Sys::fail(d::EFAULT_); return true; }
