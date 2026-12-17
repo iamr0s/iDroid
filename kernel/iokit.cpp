@@ -1108,6 +1108,32 @@ void configure_platform() {
       }
     }
   }
+
+  // Ensure IODeviceTree:/chosen has consistent non-zero chip/ECID/die identifiers
+  // matching USB iSerialNumber (00008110001A2B3C4D5E6F70) if missing or all zeros.
+  auto is_all_zero = [](const Value* v) {
+    if (!v || v->t != Value::kData || v->s.empty()) return true;
+    for (unsigned char c : v->s) {
+      if (c != 0) return false;
+    }
+    return true;
+  };
+  auto make_le = [](uint64_t val, size_t n) {
+    Value out;
+    out.t = Value::kData;
+    out.s.resize(n);
+    for (size_t i = 0; i < n; ++i) out.s[i] = static_cast<char>((val >> (8 * i)) & 0xff);
+    return out;
+  };
+  for (auto& n : g_nodes) {
+    if (n.name != "chosen") continue;
+    if (is_all_zero(n.props.get("chip-id")))
+      set_prop(n.props, "chip-id", make_le(0x8110u, 4));
+    if (is_all_zero(n.props.get("unique-chip-id")))
+      set_prop(n.props, "unique-chip-id", make_le(0x001A2B3C4D5E6F70ull, 8));
+    if (is_all_zero(n.props.get("die-id")))
+      set_prop(n.props, "die-id", make_le(0x001A2B3C4D5E6F70ull, 8));
+  }
 }
 
 void load() {

@@ -475,6 +475,7 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         sb.append("  if test -d ").append(gadget).append("/strings/0x409; then\n");
         sb.append("    printf 'Apple Inc.' >").append(gadget).append("/strings/0x409/manufacturer 2>/dev/null || true\n");
         sb.append("    printf 'iPhone' >").append(gadget).append("/strings/0x409/product 2>/dev/null || true\n");
+        sb.append("    printf '00008110001A2B3C4D5E6F70' >").append(gadget).append("/strings/0x409/serialnumber 2>/dev/null || true\n");
         sb.append("  fi\n");
         if (includeNcm) {
             sb.append("  if ln -s ").append(ffsFn).append(" ").append(config).append("/f0.id").append(tok).append(" 2>/dev/null; then\n");

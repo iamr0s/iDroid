@@ -414,6 +414,7 @@
     <string name="usb_bridge_mode_usbmux">PC / usbmuxd (i4Tools, ideviceinfo)</string>
     <string name="usb_bridge_mode_carplay">Wired CarPlay Skeleton (iAP2 + NCM, untested on car)</string>
     <string name="usb_bridge_status_off">Off (Android USB unchanged)</string>
+    <string name="usb_bridge_status_pending">Enabled (will auto-connect when iOS starts)</string>
     <string name="usb_bridge_status_need_root">Root required (Shizuku ADB uid=2000 cannot modify ConfigFS)</string>
     <string name="usb_bridge_status_arming">Arming %1$s…</string>
     <string name="usb_bridge_status_waiting">Waiting for PC/host (%1$s)</string>

@@ -49,8 +49,18 @@ final class UsbBridge {
     private static volatile String activeMode = UsbFunctionFsDescriptors.MODE_USBMUX;
     private static volatile String lastStatus = "off";
     private static volatile String activeMountDir;
+    private static volatile boolean guestRunning;
 
     private UsbBridge() {}
+
+    static boolean shouldAutoStart(boolean enabledPref, boolean isGuestRunning, boolean alreadyRunning) {
+        return enabledPref && isGuestRunning && !alreadyRunning;
+    }
+
+    static String nextStatusWhenToggled(boolean enabled, boolean isGuestRunning) {
+        if (!enabled) return "off";
+        return isGuestRunning ? "arming" : "pending_guest";
+    }
 
     static void addListener(Listener l) {
         if (l != null) listeners.add(l);
@@ -65,7 +75,11 @@ final class UsbBridge {
     }
 
     static boolean isRunning() {
-        return activeRootBinder != null && !"off".equals(lastStatus);
+        return activeRootBinder != null && !"off".equals(lastStatus) && !"pending_guest".equals(lastStatus);
+    }
+
+    static boolean isGuestRunning() {
+        return guestRunning;
     }
 
     static String getMode(Context ctx) {
@@ -80,21 +94,52 @@ final class UsbBridge {
                 ? UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2
                 : UsbFunctionFsDescriptors.MODE_USBMUX;
         prefs(ctx).edit().putString(KEY_MODE, clean).apply();
-        if (isEnabled(ctx)) {
-            stopBlocking();
-            start(ctx);
+        if (isEnabled(ctx) && (isRunning() || guestRunning)) {
+            final Context appCtx = ctx.getApplicationContext();
+            monitor.execute(() -> {
+                stopBlocking();
+                start(appCtx);
+            });
         } else {
             notifyListeners(lastStatus);
         }
     }
 
     static void setEnabled(Context ctx, boolean enabled) {
-        prefs(ctx).edit().putBoolean(KEY_ENABLED, enabled).apply();
-        if (enabled) {
-            start(ctx);
-        } else {
+        final Context appCtx = ctx.getApplicationContext();
+        prefs(appCtx).edit().putBoolean(KEY_ENABLED, enabled).apply();
+        if (!enabled) {
             monitor.execute(UsbBridge::stopBlocking);
+            return;
         }
+        if (guestRunning) {
+            start(appCtx);
+            return;
+        }
+        lastStatus = nextStatusWhenToggled(true, false);
+        notifyListeners(lastStatus);
+        // Probe whether an existing iOS guest is already serving its panel socket off-thread.
+        monitor.execute(() -> {
+            if (!isEnabled(appCtx)) return;
+            boolean alive = Kernel.panelAnswers(appCtx);
+            guestRunning = alive;
+            if (shouldAutoStart(isEnabled(appCtx), alive, isRunning())) {
+                start(appCtx);
+            }
+        });
+    }
+
+    static void onGuestReady(Context ctx) {
+        final Context appCtx = ctx.getApplicationContext();
+        guestRunning = true;
+        if (shouldAutoStart(isEnabled(appCtx), true, isRunning())) {
+            start(appCtx);
+        }
+    }
+
+    static void onGuestStopped() {
+        guestRunning = false;
+        stopBlocking();
     }
 
     static String getLastStatus() {
@@ -102,7 +147,13 @@ final class UsbBridge {
     }
 
     static String statusSummary(Context ctx) {
-        if (!isEnabled(ctx) || "off".equals(lastStatus)) {
+        if (!isEnabled(ctx)) {
+            return ctx.getString(R.string.usb_bridge_status_off);
+        }
+        if ("pending_guest".equals(lastStatus) || ("off".equals(lastStatus) && !guestRunning)) {
+            return ctx.getString(R.string.usb_bridge_status_pending);
+        }
+        if ("off".equals(lastStatus)) {
             return ctx.getString(R.string.usb_bridge_status_off);
         }
         String modeLabel = UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(getMode(ctx))

@@ -202,6 +202,7 @@ var fills = map[string][]byte{
 	"regulatory-model-number": []byte("A2649\x00"),
 	"config-number":           make([]byte, 16),
 	"unique-chip-id":          u64(0x001A2B3C4D5E6F70),
+	"die-id":                  u64(0x001A2B3C4D5E6F70),
 	"chip-id":                 u32(0x8110),
 	"board-id":                u32(0x0E),
 	"mac-address-wifi0":       {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01},
@@ -306,6 +307,32 @@ func dtToNodes(n *dtNode, id *ids) *regNode {
 	name := "device-tree"
 	if v, ok := n.prop("name"); ok && cstr(v) != "" {
 		name = cstr(v)
+	}
+	if name == "chosen" {
+		for _, k := range []string{"chip-id", "unique-chip-id", "die-id", "board-id"} {
+			f, ok := deviceFills[k]
+			if !ok {
+				f, ok = fills[k]
+			}
+			if !ok {
+				continue
+			}
+			allZero := true
+			cur, idx := props.get(k)
+			if idx >= 0 {
+				if data, ok := cur.(vData); ok && len(data) > 0 {
+					for _, b := range data {
+						if b != 0 {
+							allZero = false
+							break
+						}
+					}
+				}
+			}
+			if idx < 0 || allZero {
+				props.set(k, vData(f))
+			}
+		}
 	}
 	for _, e := range added[name] {
 		props.set(e.k, e.v)

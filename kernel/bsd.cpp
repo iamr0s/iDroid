@@ -1131,7 +1131,12 @@ template <typename Write, typename ShortWrite>
 ssize_t pipe_write(int fd, Write op, ShortWrite short_write) {
   int flags = fcntl(fd, F_GETFL);
   const bool may_block = flags >= 0 && !(flags & O_NONBLOCK);
-  if (flags < 0 || !(flags & O_NOATIME) || !anonymous_pipe(fd)) {
+  bool guard_pipe = flags >= 0 && (flags & O_NOATIME) && anonymous_pipe(fd);
+  if (!guard_pipe && flags >= 0) {
+    struct stat st;
+    guard_pipe = fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode);
+  }
+  if (!guard_pipe) {
     threads::BlockingGuard bg(may_block);
     return op();
   }

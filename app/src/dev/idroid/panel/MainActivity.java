@@ -957,6 +957,9 @@ public final class MainActivity extends Activity {
                 }
                 BackgroundService.start(app);
             }
+            if (Device.current(app).ios()) {
+                UsbBridge.onGuestReady(app);
+            }
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
             if (MicLink.available(app)) {
                 runOnUiThread(() -> {

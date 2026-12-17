@@ -411,6 +411,7 @@
     <string name="usb_bridge_mode_usbmux">PC / usbmuxd（爱思助手、ideviceinfo）</string>
     <string name="usb_bridge_mode_carplay">有线 CarPlay 骨架（iAP2 + NCM，待实车验证）</string>
     <string name="usb_bridge_status_off">已关闭（保持安卓默认 USB）</string>
+    <string name="usb_bridge_status_pending">已开启（将在 iOS 启动就绪后自动对接）</string>
     <string name="usb_bridge_status_need_root">需要 Root 权限（当前 uid=2000 Shizuku ADB 无法修改 ConfigFS）</string>
     <string name="usb_bridge_status_arming">正在接管 USB：%1$s…</string>
     <string name="usb_bridge_status_waiting">等待 PC / 主机枚举（%1$s）</string>
