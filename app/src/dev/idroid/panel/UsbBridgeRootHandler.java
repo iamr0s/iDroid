@@ -76,15 +76,6 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
                 }
                 return true;
             }
-            case PrivilegeRootServer.CODE_USB_ROLE_NCM: {
-                data.enforceInterface(PrivilegeRootServer.DESCRIPTOR);
-                String res = switchRoleToHost();
-                if (reply != null) {
-                    reply.writeNoException();
-                    reply.writeString(res);
-                }
-                return true;
-            }
             case PrivilegeRootServer.CODE_USB_STATUS: {
                 data.enforceInterface(PrivilegeRootServer.DESCRIPTOR);
                 String res = status();
@@ -108,9 +99,7 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         if (Os.getuid() != 0) {
             return "ERR:requires_root:uid=" + Os.getuid();
         }
-        String cleanMode = UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(mode)
-                ? UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2
-                : UsbFunctionFsDescriptors.MODE_USBMUX;
+        String cleanMode = UsbFunctionFsDescriptors.MODE_USBMUX;
         if (apkPath == null || apkPath.isEmpty() || !new File(apkPath).isFile()) {
             return "ERR:invalid_apk_path";
         }
@@ -134,7 +123,7 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
 
                 String tok = UUID.randomUUID().toString().replace("-", "").substring(0, 8);
                 String dir = "/data/local/tmp/idroid-usb-" + tok;
-                boolean includeNcm = UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(cleanMode);
+                boolean includeNcm = false;
                 String name = includeNcm ? ("idroid" + tok) : ("id3" + tok);
                 String mount = "/dev/usb-ffs/" + name;
                 String ffsFn = gadget + "/functions/ffs." + name;
@@ -183,41 +172,6 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         }
     }
 
-    private String switchRoleToHost() {
-        if (Os.getuid() != 0) return "ERR:requires_root";
-        ActiveSession s = session;
-        if (s == null) return "ERR:not_active";
-        // Per CarVeX / 24A446 flip sequence: drop UDC first, wait ~450ms for bus detach,
-        // then switch usb_role / typec data_role / otg_mode to host.
-        String script = "if test -f '" + s.dir + "/worker.pid'; then kill -TERM \"$(cat '" + s.dir + "/worker.pid')\" 2>/dev/null || true; fi\n"
-                + "printf '\\n' >'" + s.gadget + "/UDC' 2>/dev/null || true\n"
-                + "rm -f '" + s.config + "/f0.id'* '" + s.config + "/f9.id'* 2>/dev/null || true\n"
-                + "umount '" + s.mount + "' 2>/dev/null || true\n"
-                + "rmdir '" + s.mount + "' 2>/dev/null || true\n"
-                + "rmdir '" + s.ffsFn + "' 2>/dev/null || true\n"
-                + "rmdir '" + s.ncmFn + "' 2>/dev/null || true\n"
-                + "sleep 0.45\n"
-                + "switched=0\n"
-                + "for rs in /sys/class/usb_role/*/role; do\n"
-                + "  test -w \"$rs\" || continue\n"
-                + "  (printf 'host\\n' >\"$rs\" 2>/dev/null || printf 'host' >\"$rs\" 2>/dev/null) && printf 'USB_ROLE:%s\\n' \"$rs\" && switched=1\n"
-                + "done\n"
-                + "for port in /sys/class/typec/port*; do\n"
-                + "  test -w \"$port/data_role\" || continue\n"
-                + "  (printf 'host\\n' >\"$port/data_role\" 2>/dev/null || printf 'host' >\"$port/data_role\" 2>/dev/null) && printf 'TYPEC_ROLE:%s\\n' \"$port\" && switched=1\n"
-                + "done\n"
-                + "for otg in /sys/devices/platform/*/otg_mode /sys/devices/platform/*/*/otg_mode /sys/class/dual_role_usb/*/mode; do\n"
-                + "  test -w \"$otg\" || continue\n"
-                + "  (printf 'host\\n' >\"$otg\" 2>/dev/null || printf 'host' >\"$otg\" 2>/dev/null) && printf 'OTG_ROLE:%s\\n' \"$otg\" && switched=1\n"
-                + "done\n"
-                + "test \"$switched\" = 1 && printf 'SWITCH_OK\\n' || printf 'SWITCH_UNAVAILABLE\\n'\n";
-        try {
-            return runSh(script).trim();
-        } catch (Throwable t) {
-            return "ERR:role_switch:" + t.getMessage();
-        }
-    }
-
     private String status() {
         ActiveSession s = session;
         if (s == null) {
@@ -225,18 +179,10 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         }
         boolean enabled = new File(s.dir, "ffs.enabled").exists();
         boolean workerReady = new File(s.dir, "worker.ready").exists();
-        String roleReq = readTrimmed(new File(s.dir, "role.request"));
         String relayState = readTrimmed(new File(s.dir, "relay.state"));
-        String ncmIf = "";
-        if (UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(s.mode)) {
-            ncmIf = readTrimmed(new File(s.ncmFn, "ifname"));
-            if (ncmIf.startsWith("(") || ncmIf.contains("unnamed")) ncmIf = "";
-        }
         return "ACTIVE:" + s.mode + ":ready=" + workerReady + ":enabled=" + enabled
                 + ":dir=" + s.dir + ":mount=" + s.mount
-                + (relayState.isEmpty() ? "" : ":relay=" + relayState)
-                + (ncmIf.isEmpty() ? "" : ":ncm=" + ncmIf)
-                + (roleReq.isEmpty() ? "" : ":role=" + roleReq);
+                + (relayState.isEmpty() ? "" : ":relay=" + relayState);
     }
 
     private static String readTrimmed(File f) {

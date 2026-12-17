@@ -18,11 +18,9 @@ import java.nio.file.StandardOpenOption;
 /**
  * Privileged FunctionFS EP0 holder executed via root {@code app_process}.
  *
- * <p>Writes mode-specific descriptors ({@code usbmux} {@code 0xFF/0xFE/0x02} or CarPlay
- * {@code iAP2} {@code 0xFF/0xF0/0x00}), hands {@code ep1}/{@code ep2} to the app UID
- * ({@code chown}/{@code chmod 0660}), tracks {@code FUNCTIONFS_ENABLE} via {@code ffs.enabled},
- * and (in {@code carplay_iap2} mode) handles EP0 {@code 0x53}/{@code 0x45}/{@code 0x51}
- * role-switch control transfers through {@link UsbEp0RolePolicy}.
+ * <p>Writes mode-specific descriptors ({@code usbmux} {@code 0xFF/0xFE/0x02} or placeholder),
+ * hands {@code ep1}/{@code ep2} to the app UID ({@code chown}/{@code chmod 0660}), and tracks
+ * {@code FUNCTIONFS_ENABLE} via {@code ffs.enabled}.
  */
 public final class UsbBridgeFunctionFsMain {
     private UsbBridgeFunctionFsMain() {}
@@ -30,7 +28,7 @@ public final class UsbBridgeFunctionFsMain {
     public static void main(String[] args) throws Exception {
         if (args.length < 5) {
             throw new IllegalArgumentException(
-                    "Usage: <mode: usbmux|carplay_iap2> <mountDir> <stateDir> <ownerPid> <ownerStart>");
+                    "Usage: <mode: usbmux|placeholder> <mountDir> <stateDir> <ownerPid> <ownerStart>");
         }
         String mode = args[0];
         File mountDir = new File(args[1]);
@@ -38,7 +36,6 @@ public final class UsbBridgeFunctionFsMain {
         int ownerPid = Integer.parseInt(args[3]);
         String ownerStart = args[4];
         int ownerUid = resolveOwnerUid(ownerPid);
-        boolean isCarPlay = UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(mode);
         boolean isPlaceholder = UsbFunctionFsDescriptors.MODE_PLACEHOLDER.equals(mode);
         File ep0Log = new File(stateDir, "ep0.log");
         stateDir.mkdirs();
@@ -71,11 +68,8 @@ public final class UsbBridgeFunctionFsMain {
             appendLog(ep0Log, "READY mode=" + mode + " mount=" + mountDir.getAbsolutePath());
             writeAtomic(new File(stateDir, "worker.ready"), String.valueOf(Os.getpid()));
 
-            UsbEp0RolePolicy policy = isCarPlay ? new UsbEp0RolePolicy(1L, 128) : null;
             final UsbMuxRelay[] muxRelayRef = new UsbMuxRelay[1];
-            UsbIap2SocketRelay iap2Relay = null;
             long generation = 1L;
-            long tokenSeq = 1L;
             StructPollfd poll = new StructPollfd();
             poll.fd = ep0;
             poll.events = (short) OsConstants.POLLIN;
@@ -98,9 +92,7 @@ public final class UsbBridgeFunctionFsMain {
                     if (eventType == 1 || eventType == 3) {
                         appendLog(ep0Log, "EVENT " + (eventType == 1 ? "UNBIND" : "DISABLE") + " gen=" + generation);
                         generation++;
-                        if (policy != null) policy.advanceGeneration(generation);
                         if (muxRelayRef[0] != null) { muxRelayRef[0].close(); muxRelayRef[0] = null; }
-                        if (iap2Relay != null) { iap2Relay.close(); iap2Relay = null; }
                         Files.deleteIfExists(new File(stateDir, "ffs.enabled").toPath());
                         Files.deleteIfExists(new File(stateDir, "relay.state").toPath());
                         continue;
@@ -113,7 +105,7 @@ public final class UsbBridgeFunctionFsMain {
                         }
                         grantBulkEndpointAccess(mountDir, ownerUid);
                         writeAtomic(new File(stateDir, "ffs.enabled"), String.valueOf(generation));
-                        if (policy == null && muxRelayRef[0] == null) {
+                        if (muxRelayRef[0] == null) {
                             try {
                                 UsbMuxRelay r = new UsbMuxRelay(mountDir.getAbsolutePath(),
                                         (st, active, rx, tx) -> {
@@ -128,20 +120,6 @@ public final class UsbBridgeFunctionFsMain {
                                         });
                                 r.start();
                                 muxRelayRef[0] = r;
-                            } catch (Throwable t) {
-                                writeAtomic(new File(stateDir, "relay.state"), "error:" + t.getMessage());
-                            }
-                        } else if (policy != null && iap2Relay == null) {
-                            try {
-                                UsbIap2SocketRelay r = new UsbIap2SocketRelay(mountDir.getAbsolutePath(),
-                                        (st, rx, tx) -> {
-                                            try {
-                                                writeAtomic(new File(stateDir, "relay.state"),
-                                                        st + ":" + rx + ":" + tx);
-                                            } catch (Exception ignored) {}
-                                        });
-                                r.start();
-                                iap2Relay = r;
                             } catch (Throwable t) {
                                 writeAtomic(new File(stateDir, "relay.state"), "error:" + t.getMessage());
                             }
@@ -163,66 +141,32 @@ public final class UsbBridgeFunctionFsMain {
                             "SETUP gen=%d raw=%s bmReqType=0x%02X bReq=0x%02X wVal=0x%04X wIdx=0x%04X wLen=%d",
                             generation, toHex(setup), reqType, bReq, wValue, wIndex, wLength);
 
-                    if (policy == null) {
-                        if (!isPlaceholder && reqType == 0xC0 && bReq == 0x45 && wLength >= 1) {
-                            // Apple GetPreferredConfig: answer config 3 (MI_00 PTP + MI_01 usbmux, no RESTORE_MODE).
-                            int replyLen = Math.min(wLength, 3);
-                            byte[] pref = new byte[replyLen];
-                            for (int i = 0; i < replyLen; i++) pref[i] = 0x03;
-                            appendLog(ep0Log, setupDesc + " -> reply=" + toHex(pref));
-                            try {
-                                Os.write(ep0, pref, 0, pref.length);
-                            } catch (Exception e) {
-                                appendLog(ep0Log, "SETUP 0x45 reply error: " + e.getMessage());
-                            }
-                            continue;
+                    if (!isPlaceholder && reqType == 0xC0 && bReq == 0x45 && wLength >= 1) {
+                        // Apple GetPreferredConfig: answer config 3 (MI_00 PTP + MI_01 usbmux, no RESTORE_MODE).
+                        int replyLen = Math.min(wLength, 3);
+                        byte[] pref = new byte[replyLen];
+                        for (int i = 0; i < replyLen; i++) pref[i] = 0x03;
+                        appendLog(ep0Log, setupDesc + " -> reply=" + toHex(pref));
+                        try {
+                            Os.write(ep0, pref, 0, pref.length);
+                        } catch (Exception e) {
+                            appendLog(ep0Log, "SETUP 0x45 reply error: " + e.getMessage());
                         }
-                        if (!isPlaceholder && reqType == 0x40 && bReq == 0x40 && wLength == 0) {
-                            // Apple power negotiation (0x40/0x40): ACK cleanly so host stops retrying.
-                            appendLog(ep0Log, setupDesc + " -> ack");
-                            try {
-                                Os.read(ep0, new byte[0], 0, 0);
-                            } catch (Exception e) {
-                                appendLog(ep0Log, "SETUP 0x40 ack error: " + e.getMessage());
-                            }
-                            continue;
-                        }
-                        appendLog(ep0Log, setupDesc + " -> stall");
-                        // In usbmux/placeholder mode, stall unsupported vendor setup requests cleanly.
-                        stallSetup(ep0, dirIn);
                         continue;
                     }
-
-                    long token = tokenSeq++;
-                    UsbEp0RolePolicy.Context ctx = new UsbEp0RolePolicy.Context(
-                            generation,
-                            UsbEp0RolePolicy.Role.DEVICE,
-                            dirIn ? UsbEp0RolePolicy.Phase.IN_DATA : UsbEp0RolePolicy.Phase.OUT_NO_DATA,
-                            true,
-                            Math.max(wLength, 64));
-                    UsbEp0RolePolicy.Decision decision = policy.prepare(setup, token, ctx);
-                    if (decision instanceof UsbEp0RolePolicy.Decision.Reply) {
-                        byte[] payload = ((UsbEp0RolePolicy.Decision.Reply) decision).responseBytes();
-                        appendLog(ep0Log, setupDesc + " -> reply=" + toHex(payload));
-                        boolean ok = false;
+                    if (!isPlaceholder && reqType == 0x40 && bReq == 0x40 && wLength == 0) {
+                        // Apple power negotiation (0x40/0x40): ACK cleanly so host stops retrying.
+                        appendLog(ep0Log, setupDesc + " -> ack");
                         try {
-                            if (dirIn) {
-                                Os.write(ep0, payload, 0, payload.length);
-                            } else {
-                                Os.read(ep0, new byte[0], 0, 0);
-                            }
-                            ok = true;
-                        } catch (Exception ignored) {
+                            Os.read(ep0, new byte[0], 0, 0);
+                        } catch (Exception e) {
+                            appendLog(ep0Log, "SETUP 0x40 ack error: " + e.getMessage());
                         }
-                        UsbEp0RolePolicy.Completion comp = policy.completeStatus(
-                                token, generation, UsbEp0RolePolicy.Phase.STATUS, ok);
-                        if (comp instanceof UsbEp0RolePolicy.Completion.RoleRequestQueued) {
-                            int selector = ((UsbEp0RolePolicy.Completion.RoleRequestQueued) comp).selector;
-                            writeAtomic(new File(stateDir, "role.request"), generation + ":" + selector);
-                        }
-                    } else {
-                        stallSetup(ep0, dirIn);
+                        continue;
                     }
+                    appendLog(ep0Log, setupDesc + " -> stall");
+                    // In usbmux/placeholder mode, stall unsupported vendor setup requests cleanly.
+                    stallSetup(ep0, dirIn);
                 }
             }
         } finally {

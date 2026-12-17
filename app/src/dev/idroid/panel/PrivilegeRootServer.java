@@ -45,7 +45,6 @@ public final class PrivilegeRootServer extends Binder {
     static final int CODE_SHUTDOWN = IBinder.FIRST_CALL_TRANSACTION + 4; // 5
     static final int CODE_USB_ENABLE = IBinder.FIRST_CALL_TRANSACTION + 10;     // 11
     static final int CODE_USB_DISABLE = IBinder.FIRST_CALL_TRANSACTION + 11;    // 12
-    static final int CODE_USB_ROLE_NCM = IBinder.FIRST_CALL_TRANSACTION + 12;   // 13
     static final int CODE_USB_STATUS = IBinder.FIRST_CALL_TRANSACTION + 13;     // 14
 
     interface ExtensionHandler {

@@ -409,17 +409,13 @@
     <string name="settings_priv_status_shizuku_adb">Active (Shizuku ADB)</string>
     <string name="settings_priv_status_waiting">%1$s · Tap to connect or change mode</string>
     <string name="usb_bridge_title">Wired USB Bridge (Root)</string>
-    <string name="usb_bridge_mode">USB Bridge Mode</string>
-    <string name="usb_bridge_help">Takes over the Android USB gadget via ConfigFS/FunctionFS (0x05ac:0x12a8) and requires uid=0 Root. Enable wireless ADB first because taking over UDC disconnects wired ADB. Restores Android USB automatically on exit or crash. Port 62078 stays loopback-only (never Wi-Fi/LAN).</string>
+    <string name="usb_bridge_help">Takes over the Android USB gadget via ConfigFS/FunctionFS (0x05ac:0x12a8) for PC usbmuxd tools (i4Tools, ideviceinfo) and requires uid=0 Root. Enable wireless ADB first because taking over UDC disconnects wired ADB. Restores Android USB automatically on exit or crash. Port 62078 stays loopback-only (never Wi-Fi/LAN).</string>
     <string name="usb_bridge_mode_usbmux">PC / usbmuxd (i4Tools, ideviceinfo)</string>
-    <string name="usb_bridge_mode_carplay">Wired CarPlay Skeleton (iAP2 + NCM, untested on car)</string>
     <string name="usb_bridge_status_off">Off (Android USB unchanged)</string>
     <string name="usb_bridge_status_pending">Enabled (will auto-connect when iOS starts)</string>
     <string name="usb_bridge_status_need_root">Root required (Shizuku ADB uid=2000 cannot modify ConfigFS)</string>
     <string name="usb_bridge_status_arming">Arming %1$s…</string>
     <string name="usb_bridge_status_waiting">Waiting for PC/host (%1$s)</string>
     <string name="usb_bridge_status_connected">Connected (%1$s · loopback 127.0.0.1 only)</string>
-    <string name="usb_bridge_status_carplay_armed">Armed 0x05ac:0x12a8 iAP2+NCM (awaiting 0x51 role-switch)</string>
-    <string name="usb_bridge_status_carplay_switched">Role flipped to HOST (pending real-car MFi/iAP2)</string>
     <string name="usb_bridge_status_error">Error: %1$s</string>
 </resources>

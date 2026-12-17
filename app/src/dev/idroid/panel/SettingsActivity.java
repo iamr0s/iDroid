@@ -1601,8 +1601,6 @@ public final class SettingsActivity extends Activity {
                         UsbBridge.setEnabled(this, checked);
                         button.post(this::render);
                     });
-            ui.row(priv, getString(R.string.usb_bridge_mode), usbBridgeModeLabel(),
-                    R.string.usb_bridge_help, v -> chooseUsbBridgeMode());
         }
         g = group(null);
         if (current.ios())
@@ -1655,28 +1653,6 @@ public final class SettingsActivity extends Activity {
         String[] labels = AppLanguage.guestLabels(this);
         ui.choose(getString(R.string.settings_language_guest), labels, AppLanguage.guestSelected(this), which -> {
             AppLanguage.saveGuest(this, AppLanguage.TAGS[which]);
-            render();
-        });
-    }
-
-    private String usbBridgeModeLabel() {
-        return UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(UsbBridge.getMode(this))
-                ? getString(R.string.usb_bridge_mode_carplay)
-                : getString(R.string.usb_bridge_mode_usbmux);
-    }
-
-    private void chooseUsbBridgeMode() {
-        String[] modes = {
-                UsbFunctionFsDescriptors.MODE_USBMUX,
-                UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2
-        };
-        String[] labels = {
-                getString(R.string.usb_bridge_mode_usbmux),
-                getString(R.string.usb_bridge_mode_carplay)
-        };
-        int selected = UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(UsbBridge.getMode(this)) ? 1 : 0;
-        ui.choose(getString(R.string.usb_bridge_mode), labels, selected, which -> {
-            UsbBridge.setMode(this, modes[which]);
             render();
         });
     }

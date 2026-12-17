@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import dev.idroid.panel.UsbEp0RolePolicy;
 import dev.idroid.panel.UsbFunctionFsDescriptors;
 import dev.idroid.panel.UsbMuxProtocol;
 
@@ -8,7 +7,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 
-/** Host JVM unit test verifying FunctionFS descriptors, EP0 role-switch policy, and usbmux framing. */
+/** Host JVM unit test verifying FunctionFS descriptors and usbmux framing. */
 public final class UsbBridgeHostTest {
     private static void check(boolean cond, String msg) {
         if (!cond) throw new AssertionError("FAIL: " + msg);
@@ -16,9 +15,8 @@ public final class UsbBridgeHostTest {
 
     public static void main(String[] args) {
         testDescriptors();
-        testEp0RolePolicy();
         testUsbMuxProtocol();
-        System.out.println("PASS: UsbBridgeHostTest (descriptors + ep0 role policy + usbmux v2)");
+        System.out.println("PASS: UsbBridgeHostTest (descriptors + usbmux v2)");
     }
 
     private static void testDescriptors() {
@@ -37,10 +35,6 @@ public final class UsbBridgeHostTest {
                 && (mux[38] & 0xFF) == 0xFF && (mux[39] & 0xFF) == 0xFE && (mux[40] & 0xFF) == 0x02,
                 "usbmux MI_01 class/subclass/protocol");
 
-        byte[] cp = UsbFunctionFsDescriptors.descriptors(UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2);
-        check((cp[29] & 0xFF) == 0xFF && (cp[30] & 0xFF) == 0xF0 && (cp[31] & 0xFF) == 0x00,
-                "carplay iAP2 interface class/subclass/protocol");
-
         byte[] muxStr = UsbFunctionFsDescriptors.strings(UsbFunctionFsDescriptors.MODE_USBMUX);
         ByteBuffer msbb = ByteBuffer.wrap(muxStr).order(ByteOrder.LITTLE_ENDIAN);
         check(msbb.getInt(0) == 2 && msbb.getInt(8) == 2, "usbmux strings magic and count=2");
@@ -57,52 +51,6 @@ public final class UsbBridgeHostTest {
         byte[] phStr = UsbFunctionFsDescriptors.strings(UsbFunctionFsDescriptors.MODE_PLACEHOLDER);
         ByteBuffer phsbb = ByteBuffer.wrap(phStr).order(ByteOrder.LITTLE_ENDIAN);
         check(phsbb.getInt(0) == 2 && phsbb.getInt(8) == 1, "placeholder strings magic and count=1");
-    }
-
-    private static void testEp0RolePolicy() {
-        UsbEp0RolePolicy p = new UsbEp0RolePolicy(1L, 16);
-
-        // 0xC0 / 0x53 -> 01 00 00 00
-        byte[] q53 = new byte[]{(byte) 0xC0, 0x53, 0, 0, 0, 0, 4, 0};
-        UsbEp0RolePolicy.Decision d53 = p.prepare(q53, 1L,
-                new UsbEp0RolePolicy.Context(1L, UsbEp0RolePolicy.Role.DEVICE, UsbEp0RolePolicy.Phase.IN_DATA, true, 64));
-        check(d53 instanceof UsbEp0RolePolicy.Decision.Reply, "0x53 reply");
-        check(Arrays.equals(((UsbEp0RolePolicy.Decision.Reply) d53).responseBytes(), new byte[]{1, 0, 0, 0}),
-                "0x53 bytes");
-        check(p.completeStatus(1L, 1L, UsbEp0RolePolicy.Phase.STATUS, true)
-                == UsbEp0RolePolicy.Completion.NoRoleRequest.INSTANCE, "0x53 no role request");
-
-        // 0xC0 / 0x45 -> 03 03 03
-        byte[] q45 = new byte[]{(byte) 0xC0, 0x45, 0, 0, 0, 0, 3, 0};
-        UsbEp0RolePolicy.Decision d45 = p.prepare(q45, 2L,
-                new UsbEp0RolePolicy.Context(1L, UsbEp0RolePolicy.Role.DEVICE, UsbEp0RolePolicy.Phase.IN_DATA, true, 64));
-        check(d45 instanceof UsbEp0RolePolicy.Decision.Reply, "0x45 reply");
-        check(Arrays.equals(((UsbEp0RolePolicy.Decision.Reply) d45).responseBytes(), new byte[]{3, 3, 3}),
-                "0x45 bytes");
-        check(p.completeStatus(2L, 1L, UsbEp0RolePolicy.Phase.STATUS, true)
-                == UsbEp0RolePolicy.Completion.NoRoleRequest.INSTANCE, "0x45 no role request");
-
-        // 0x40 / 0x51 wValue=1 -> RoleRequestQueued(gen=1, selector=1)
-        byte[] q51 = new byte[]{0x40, 0x51, 1, 0, 0, 0, 0, 0};
-        UsbEp0RolePolicy.Decision d51 = p.prepare(q51, 3L,
-                new UsbEp0RolePolicy.Context(1L, UsbEp0RolePolicy.Role.DEVICE, UsbEp0RolePolicy.Phase.OUT_NO_DATA, true, 64));
-        check(d51 instanceof UsbEp0RolePolicy.Decision.Reply, "0x51 reply");
-        UsbEp0RolePolicy.Completion c51 = p.completeStatus(3L, 1L, UsbEp0RolePolicy.Phase.STATUS, true);
-        check(c51 instanceof UsbEp0RolePolicy.Completion.RoleRequestQueued, "0x51 queues role switch");
-        check(((UsbEp0RolePolicy.Completion.RoleRequestQueued) c51).selector == 1, "0x51 selector=1");
-
-        // Duplicate 0x51 in same generation is suppressed
-        UsbEp0RolePolicy.Decision d51Dup = p.prepare(q51, 4L,
-                new UsbEp0RolePolicy.Context(1L, UsbEp0RolePolicy.Role.DEVICE, UsbEp0RolePolicy.Phase.OUT_NO_DATA, true, 64));
-        check(d51Dup instanceof UsbEp0RolePolicy.Decision.Reply, "0x51 dup ack");
-        check(p.completeStatus(4L, 1L, UsbEp0RolePolicy.Phase.STATUS, true)
-                == UsbEp0RolePolicy.Completion.NoRoleRequest.INSTANCE, "0x51 dup suppressed");
-
-        // Stale generation rejected
-        p.advanceGeneration(2L);
-        UsbEp0RolePolicy.Decision stale = p.prepare(q53, 10L,
-                new UsbEp0RolePolicy.Context(1L, UsbEp0RolePolicy.Role.DEVICE, UsbEp0RolePolicy.Phase.IN_DATA, true, 64));
-        check(stale instanceof UsbEp0RolePolicy.Decision.Stall, "stale gen stalled");
     }
 
     private static void testUsbMuxProtocol() {

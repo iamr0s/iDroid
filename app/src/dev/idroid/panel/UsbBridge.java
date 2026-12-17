@@ -40,11 +40,9 @@ final class UsbBridge {
         return t;
     });
     private static final AtomicBoolean shutdownHookRegistered = new AtomicBoolean(false);
-    private static final AtomicBoolean roleSwitchIssued = new AtomicBoolean(false);
 
     private static volatile IBinder activeRootBinder;
     private static volatile UsbMuxRelay activeRelay;
-    private static volatile UsbIap2SocketRelay activeIap2Relay;
     private static volatile ScheduledFuture<?> monitorFuture;
     private static volatile String activeMode = UsbFunctionFsDescriptors.MODE_USBMUX;
     private static volatile String lastStatus = "off";
@@ -83,26 +81,12 @@ final class UsbBridge {
     }
 
     static String getMode(Context ctx) {
-        String m = prefs(ctx).getString(KEY_MODE, UsbFunctionFsDescriptors.MODE_USBMUX);
-        return UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(m)
-                ? UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2
-                : UsbFunctionFsDescriptors.MODE_USBMUX;
+        return UsbFunctionFsDescriptors.MODE_USBMUX;
     }
 
     static void setMode(Context ctx, String mode) {
-        String clean = UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(mode)
-                ? UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2
-                : UsbFunctionFsDescriptors.MODE_USBMUX;
-        prefs(ctx).edit().putString(KEY_MODE, clean).apply();
-        if (isEnabled(ctx) && (isRunning() || guestRunning)) {
-            final Context appCtx = ctx.getApplicationContext();
-            monitor.execute(() -> {
-                stopBlocking();
-                start(appCtx);
-            });
-        } else {
-            notifyListeners(lastStatus);
-        }
+        prefs(ctx).edit().putString(KEY_MODE, UsbFunctionFsDescriptors.MODE_USBMUX).apply();
+        notifyListeners(lastStatus);
     }
 
     static void setEnabled(Context ctx, boolean enabled) {
@@ -156,9 +140,7 @@ final class UsbBridge {
         if ("off".equals(lastStatus)) {
             return ctx.getString(R.string.usb_bridge_status_off);
         }
-        String modeLabel = UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(getMode(ctx))
-                ? ctx.getString(R.string.usb_bridge_mode_carplay)
-                : ctx.getString(R.string.usb_bridge_mode_usbmux);
+        String modeLabel = ctx.getString(R.string.usb_bridge_mode_usbmux);
         switch (lastStatus) {
             case "requires_root":
                 return ctx.getString(R.string.usb_bridge_status_need_root);
@@ -168,10 +150,6 @@ final class UsbBridge {
                 return ctx.getString(R.string.usb_bridge_status_waiting, modeLabel);
             case "connected":
                 return ctx.getString(R.string.usb_bridge_status_connected, modeLabel);
-            case "carplay_armed":
-                return ctx.getString(R.string.usb_bridge_status_carplay_armed);
-            case "carplay_switched":
-                return ctx.getString(R.string.usb_bridge_status_carplay_switched);
             default:
                 if (lastStatus.startsWith("error:")) {
                     return ctx.getString(R.string.usb_bridge_status_error, lastStatus.substring(6));
@@ -184,7 +162,6 @@ final class UsbBridge {
         final Context appCtx = ctx.getApplicationContext();
         final String mode = getMode(appCtx);
         activeMode = mode;
-        roleSwitchIssued.set(false);
         registerShutdownHook();
 
         // Only fail fast in explicit Shizuku ADB mode; in AUTO mode let
@@ -222,8 +199,7 @@ final class UsbBridge {
                     // OK:<mode>:<dir>:<mount>
                     String[] parts = res.split(":", 4);
                     activeMountDir = (parts.length == 4) ? parts[3] : null;
-                    lastStatus = UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(mode)
-                            ? "carplay_armed" : "waiting_host";
+                    lastStatus = "waiting_host";
                     notifyListeners(lastStatus);
                     scheduleMonitor(rootServerBinder);
                 });
@@ -274,13 +250,6 @@ final class UsbBridge {
                         lastStatus = next;
                         notifyListeners(lastStatus);
                     }
-                } else {
-                    if (st.contains(":role=") && roleSwitchIssued.compareAndSet(false, true)) {
-                        String sw = transactUsb(rootBinder, PrivilegeRootServer.CODE_USB_ROLE_NCM, null, null, 0);
-                        Log.i(TAG, "Wired CarPlay 0x40/0x51 role-switch result: " + sw);
-                        lastStatus = "carplay_switched";
-                        notifyListeners(lastStatus);
-                    }
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "USB bridge monitor error: " + t.getMessage());
@@ -306,30 +275,6 @@ final class UsbBridge {
         }
     }
 
-    private static void startIap2Relay(String mountDir) {
-        try {
-            UsbIap2SocketRelay relay = new UsbIap2SocketRelay(mountDir, (state, rx, tx) -> {
-                if ("client_connected".equals(state)) {
-                    lastStatus = "carplay_armed";
-                    notifyListeners(lastStatus);
-                }
-            });
-            relay.start();
-            activeIap2Relay = relay;
-            Log.i(TAG, "iAP2 local socket relay started on " + mountDir + " -> @" + UsbIap2SocketRelay.SOCKET_NAME);
-        } catch (Throwable t) {
-            Log.w(TAG, "Failed to start iAP2 local socket relay: " + t.getMessage());
-        }
-    }
-
-    private static void closeIap2Relay() {
-        UsbIap2SocketRelay r = activeIap2Relay;
-        activeIap2Relay = null;
-        if (r != null) {
-            try { r.close(); } catch (Throwable ignored) {}
-        }
-    }
-
     private static void closeRelay() {
         UsbMuxRelay r = activeRelay;
         activeRelay = null;
@@ -344,9 +289,7 @@ final class UsbBridge {
             monitorFuture = null;
         }
         closeRelay();
-        closeIap2Relay();
         activeMountDir = null;
-        roleSwitchIssued.set(false);
         IBinder b = activeRootBinder;
         activeRootBinder = null;
         if (b != null && b.isBinderAlive()) {

@@ -118,14 +118,6 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   int32_t iosize = 1 << 20;
   uint64_t blocks = hs.f_blocks * hs.f_bsize / bsize, bfree = hs.f_bfree * hs.f_bsize / bsize,
            bavail = hs.f_bavail * hs.f_bsize / bsize, files = hs.f_files, ffree = hs.f_ffree;
-  // On iOS, "/" is a read-only APFS System snapshot distinct from "/private/var" (Data).
-  // Both back onto the same host partition here, so reporting host used space on "/" makes
-  // lockdownd's com.apple.disk_usage double-count it as TotalSystemCapacity and underflow
-  // TotalDataAvailable negative (TotalDataCapacity - TotalSystemCapacity < 0).
-  if (!d::g_macos_ssv && strcmp(m.on, "/") == 0) {
-    bfree = blocks;
-    bavail = blocks;
-  }
   memcpy(out + 0, &bsize, 4);
   memcpy(out + 4, &iosize, 4);
   memcpy(out + 8, &blocks, 8);
@@ -584,10 +576,6 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     struct statfs hs{};
     statfs(host_path, &hs);
     uint64_t total = hs.f_blocks * hs.f_bsize, freeb = hs.f_bfree * hs.f_bsize, avail = hs.f_bavail * hs.f_bsize;
-    if (!d::g_macos_ssv && strcmp(mnt.on, "/") == 0) {
-      freeb = total;
-      avail = total;
-    }
     // Not in the order of their bits: SPACEUSED follows SPACEAVAIL, the three of the top
     // come before FSTYPENAME, and OWNER before FSSUBTYPE (tests/abi/volattr.c finds XNU's
     // order from pairs of them).

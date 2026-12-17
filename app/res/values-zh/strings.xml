@@ -406,17 +406,13 @@
     <string name="settings_priv_status_shizuku_adb">已就绪（Shizuku ADB）</string>
     <string name="settings_priv_status_waiting">%1$s · 点击连接或切换模式</string>
     <string name="usb_bridge_title">有线 USB 透传桥接（Root）</string>
-    <string name="usb_bridge_mode">USB 透传模式</string>
-    <string name="usb_bridge_help">通过 ConfigFS/FunctionFS 接管安卓 USB（0x05ac:0x12a8），仅支持 uid=0 Root。接管 UDC 会断开有线 ADB，请务必提前开启无线 ADB。退出或崩溃时自动恢复安卓原 USB；62078 仅对本地 usbmux 桥（127.0.0.1）放行，不对 Wi-Fi/LAN 裸露。</string>
+    <string name="usb_bridge_help">通过 ConfigFS/FunctionFS 接管安卓 USB（0x05ac:0x12a8）以供 PC usbmuxd 工具（爱思助手、ideviceinfo）连接，仅支持 uid=0 Root。接管 UDC 会断开有线 ADB，请务必提前开启无线 ADB。退出或崩溃时自动恢复安卓原 USB；62078 仅对本地 usbmux 桥（127.0.0.1）放行，不对 Wi-Fi/LAN 裸露。</string>
     <string name="usb_bridge_mode_usbmux">PC / usbmuxd（爱思助手、ideviceinfo）</string>
-    <string name="usb_bridge_mode_carplay">有线 CarPlay 骨架（iAP2 + NCM，待实车验证）</string>
     <string name="usb_bridge_status_off">已关闭（保持安卓默认 USB）</string>
     <string name="usb_bridge_status_pending">已开启（将在 iOS 启动就绪后自动对接）</string>
     <string name="usb_bridge_status_need_root">需要 Root 权限（当前 uid=2000 Shizuku ADB 无法修改 ConfigFS）</string>
     <string name="usb_bridge_status_arming">正在接管 USB：%1$s…</string>
     <string name="usb_bridge_status_waiting">等待 PC / 主机枚举（%1$s）</string>
     <string name="usb_bridge_status_connected">已连接（%1$s · 仅限本地 127.0.0.1 回环）</string>
-    <string name="usb_bridge_status_carplay_armed">已挂载 0x05ac:0x12a8 iAP2+NCM（等待 0x51 角色翻转）</string>
-    <string name="usb_bridge_status_carplay_switched">已翻转至 HOST 角色（待实车验证 MFi/iAP2）</string>
     <string name="usb_bridge_status_error">错误：%1$s</string>
 </resources>
