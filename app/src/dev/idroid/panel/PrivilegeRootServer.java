@@ -47,6 +47,9 @@ public final class PrivilegeRootServer extends Binder {
     /** Public no-arg constructor required by Shizuku UserService. */
     public PrivilegeRootServer() {
         attachInterface(null, DESCRIPTOR);
+        if (extensionHandler == null) {
+            extensionHandler = new UsbBridgeRootHandler();
+        }
     }
 
     /** Optional Context constructor supported by Shizuku UserService v13+. */

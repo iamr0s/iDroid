@@ -109,6 +109,10 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private final UsbBridge.Listener usbBridgeListener = status ->
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && page == Page.MAIN) render();
+            });
     private void refreshMacTouchIfVisible() {
         if (isFinishing() || isDestroyed() || Device.current(this) != Device.MAC) return;
         if (page == Page.CONTROLS && macTouchDetail != null) {
@@ -126,6 +130,7 @@ public final class SettingsActivity extends Activity {
         super.onStart();
         diagnostics.resume();
         HostPrivilege.addListener(privilegeListener);
+        UsbBridge.addListener(usbBridgeListener);
         if (Device.current(this) == Device.MAC) {
             if (displayManager == null) displayManager = getSystemService(DisplayManager.class);
             if (displayManager != null) {
@@ -165,6 +170,7 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onStop() {
         HostPrivilege.removeListener(privilegeListener);
+        UsbBridge.removeListener(usbBridgeListener);
         diagnostics.pause();
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
         if (panelPrefs != null) panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefListener);
@@ -1589,6 +1595,14 @@ public final class SettingsActivity extends Activity {
             LinearLayout priv = group(null);
             ui.row(priv, getString(R.string.settings_privilege), privilegeStatusText(),
                     R.string.settings_privilege_help, v -> choosePrivilegeMode());
+            ui.switchRow(priv, getString(R.string.usb_bridge_title),
+                    UsbBridge.statusSummary(this), UsbBridge.isEnabled(this),
+                    (button, checked) -> {
+                        UsbBridge.setEnabled(this, checked);
+                        button.post(this::render);
+                    });
+            ui.row(priv, getString(R.string.usb_bridge_mode), usbBridgeModeLabel(),
+                    R.string.usb_bridge_help, v -> chooseUsbBridgeMode());
         }
         g = group(null);
         if (current.ios())
@@ -1641,6 +1655,28 @@ public final class SettingsActivity extends Activity {
         String[] labels = AppLanguage.guestLabels(this);
         ui.choose(getString(R.string.settings_language_guest), labels, AppLanguage.guestSelected(this), which -> {
             AppLanguage.saveGuest(this, AppLanguage.TAGS[which]);
+            render();
+        });
+    }
+
+    private String usbBridgeModeLabel() {
+        return UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(UsbBridge.getMode(this))
+                ? getString(R.string.usb_bridge_mode_carplay)
+                : getString(R.string.usb_bridge_mode_usbmux);
+    }
+
+    private void chooseUsbBridgeMode() {
+        String[] modes = {
+                UsbFunctionFsDescriptors.MODE_USBMUX,
+                UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2
+        };
+        String[] labels = {
+                getString(R.string.usb_bridge_mode_usbmux),
+                getString(R.string.usb_bridge_mode_carplay)
+        };
+        int selected = UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(UsbBridge.getMode(this)) ? 1 : 0;
+        ui.choose(getString(R.string.usb_bridge_mode), labels, selected, which -> {
+            UsbBridge.setMode(this, modes[which]);
             render();
         });
     }
@@ -1999,6 +2035,7 @@ public final class SettingsActivity extends Activity {
         shuttingDown = true;
         LocationLink.stop(this);
         new Thread(() -> {
+            UsbBridge.stopBlocking();
             Kernel.shutdownAll();
             runOnUiThread(() -> {
                 MainActivity.closeTask();
