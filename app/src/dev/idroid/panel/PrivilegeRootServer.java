@@ -43,6 +43,21 @@ public final class PrivilegeRootServer extends Binder {
     static final int CODE_WIFI_SCAN_RESULTS = IBinder.FIRST_CALL_TRANSACTION + 2; // 3
     static final int CODE_WIFI_CONNECTION_INFO = IBinder.FIRST_CALL_TRANSACTION + 3; // 4
     static final int CODE_SHUTDOWN = IBinder.FIRST_CALL_TRANSACTION + 4; // 5
+    static final int CODE_USB_ENABLE = IBinder.FIRST_CALL_TRANSACTION + 10;     // 11
+    static final int CODE_USB_DISABLE = IBinder.FIRST_CALL_TRANSACTION + 11;    // 12
+    static final int CODE_USB_ROLE_NCM = IBinder.FIRST_CALL_TRANSACTION + 12;   // 13
+    static final int CODE_USB_STATUS = IBinder.FIRST_CALL_TRANSACTION + 13;     // 14
+
+    interface ExtensionHandler {
+        boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException;
+        void onCleanup();
+    }
+
+    private static volatile ExtensionHandler extensionHandler;
+
+    static void setExtensionHandler(ExtensionHandler handler) {
+        extensionHandler = handler;
+    }
 
     /** Public no-arg constructor required by Shizuku UserService. */
     public PrivilegeRootServer() {
@@ -124,10 +139,18 @@ public final class PrivilegeRootServer extends Binder {
         }
         if (code == CODE_SHUTDOWN) {
             data.enforceInterface(DESCRIPTOR);
+            ExtensionHandler ext = extensionHandler;
+            if (ext != null) {
+                try { ext.onCleanup(); } catch (Throwable ignored) {}
+            }
             if (reply != null) {
                 reply.writeNoException();
             }
             new Handler(Looper.getMainLooper()).post(() -> System.exit(0));
+            return true;
+        }
+        ExtensionHandler ext = extensionHandler;
+        if (ext != null && ext.onTransact(code, data, reply, flags)) {
             return true;
         }
         return super.onTransact(code, data, reply, flags);

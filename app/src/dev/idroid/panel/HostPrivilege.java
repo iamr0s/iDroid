@@ -85,6 +85,13 @@ final class HostPrivilege {
         void onPrivilegeChanged(Tier tier);
     }
 
+    interface RootBinderCallback {
+        void onReady(IBinder rootServerBinder);
+        void onError(String reason);
+    }
+
+    private static final CopyOnWriteArraySet<RootBinderCallback> pendingRootCallbacks = new CopyOnWriteArraySet<>();
+
     private static final Object directRootLock = new Object();
     private static final AtomicBoolean hiddenApiUnlocked = new AtomicBoolean(false);
     private static final AtomicBoolean initialized = new AtomicBoolean(false);
@@ -381,6 +388,10 @@ final class HostPrivilege {
             }, 0);
         } catch (RemoteException ignored) {
         }
+        for (RootBinderCallback cb : pendingRootCallbacks) {
+            pendingRootCallbacks.remove(cb);
+            try { cb.onReady(server); } catch (Throwable ignored) {}
+        }
         onPrivilegeReady();
         return true;
     }
@@ -438,11 +449,35 @@ final class HostPrivilege {
                         rootStarting = false;
                         if (!isDirectRootAlive()) {
                             expectedToken = "";
+                            for (RootBinderCallback cb : pendingRootCallbacks) {
+                                pendingRootCallbacks.remove(cb);
+                                try { cb.onError("direct root exited before connecting"); } catch (Throwable ignored) {}
+                            }
                         }
                     }
                 }
             }
         }, "idroid-direct-root").start();
+    }
+
+    static void obtainRootServerBinder(RootBinderCallback callback) {
+        if (callback == null) return;
+        if (isDirectRootAlive()) {
+            callback.onReady(directRootBinder);
+            return;
+        }
+        if (appContext == null) {
+            callback.onError("no application context");
+            return;
+        }
+        pendingRootCallbacks.add(callback);
+        ensureDirectRootAsync();
+        synchronized (directRootLock) {
+            if (!rootStarting && !isDirectRootAlive()) {
+                pendingRootCallbacks.remove(callback);
+                callback.onError("root mode not active (enable Direct Root or Auto with su)");
+            }
+        }
     }
 
     private static void shutdownServerBinder(IBinder b) {
