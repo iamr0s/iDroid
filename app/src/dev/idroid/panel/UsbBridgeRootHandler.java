@@ -311,8 +311,8 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         sb.append("if test -s '").append(dir).append("/orig.bindings'; then\n");
         sb.append("  while IFS=\"\\$(printf '\\t')\" read -r lname ltarget; do\n");
         sb.append("    if test -n \"\\$lname\" && test -d \"\\$ltarget\"; then\n");
-        sb.append("      rm -f '").append(config).append("'/'\"\\$lname\"' 2>/dev/null || true\n");
-        sb.append("      ln -s \"\\$ltarget\" '").append(config).append("/'\"\\$lname\" 2>/dev/null || true\n");
+        sb.append("      rm -f '").append(config).append("'\"/\\$lname\" 2>/dev/null || true\n");
+        sb.append("      ln -s \"\\$ltarget\" '").append(config).append("'\"/\\$lname\" 2>/dev/null || true\n");
         sb.append("    fi\n");
         sb.append("  done <'").append(dir).append("/orig.bindings'\n");
         sb.append("fi\n");

@@ -32,7 +32,7 @@ final class UsbMuxRelay implements Closeable {
     private static final String TAG = "iDroidUsb";
     private static final int LOCKDOWN_PORT = 62078;
     private static final int DEFAULT_WINDOW = 131072;
-    private static final int MAX_TCP_PAYLOAD = 16384;
+    private static final int MAX_TCP_PAYLOAD = 16000;
     private static final int CONNECT_TIMEOUT_MS = 3000;
 
     interface StatusListener {
