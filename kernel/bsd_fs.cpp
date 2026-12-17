@@ -124,7 +124,6 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   // TotalDataAvailable negative (TotalDataCapacity - TotalSystemCapacity < 0).
   if (!d::g_macos_ssv && strcmp(m.on, "/") == 0) {
     bfree = blocks;
-    bavail = blocks;
   }
   memcpy(out + 0, &bsize, 4);
   memcpy(out + 4, &iosize, 4);
@@ -586,7 +585,6 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     uint64_t total = hs.f_blocks * hs.f_bsize, freeb = hs.f_bfree * hs.f_bsize, avail = hs.f_bavail * hs.f_bsize;
     if (!d::g_macos_ssv && strcmp(mnt.on, "/") == 0) {
       freeb = total;
-      avail = total;
     }
     // Not in the order of their bits: SPACEUSED follows SPACEAVAIL, the three of the top
     // come before FSTYPENAME, and OWNER before FSSUBTYPE (tests/abi/volattr.c finds XNU's
