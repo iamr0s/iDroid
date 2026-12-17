@@ -63,7 +63,14 @@ public final class PrivilegeRootServer extends Binder {
     public PrivilegeRootServer() {
         attachInterface(null, DESCRIPTOR);
         if (extensionHandler == null) {
-            extensionHandler = new UsbBridgeRootHandler();
+            try {
+                Class<?> cls = Class.forName("dev.idroid.panel.UsbBridgeRootHandler");
+                java.lang.reflect.Constructor<?> ctor = cls.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                extensionHandler = (ExtensionHandler) ctor.newInstance();
+            } catch (Throwable ignored) {
+                // Optional USB bridge extension may be absent in minimal host test builds.
+            }
         }
     }
 
