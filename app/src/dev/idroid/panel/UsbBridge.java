@@ -64,6 +64,10 @@ final class UsbBridge {
         return prefs(ctx).getBoolean(KEY_ENABLED, false);
     }
 
+    static boolean isRunning() {
+        return activeRootBinder != null && !"off".equals(lastStatus);
+    }
+
     static String getMode(Context ctx) {
         String m = prefs(ctx).getString(KEY_MODE, UsbFunctionFsDescriptors.MODE_USBMUX);
         return UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(m)
@@ -98,7 +102,7 @@ final class UsbBridge {
     }
 
     static String statusSummary(Context ctx) {
-        if (!isEnabled(ctx)) {
+        if (!isEnabled(ctx) || "off".equals(lastStatus)) {
             return ctx.getString(R.string.usb_bridge_status_off);
         }
         String modeLabel = UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(getMode(ctx))
@@ -132,9 +136,11 @@ final class UsbBridge {
         roleSwitchIssued.set(false);
         registerShutdownHook();
 
-        // Fail fast on non-root Shizuku ADB (uid=2000) without touching ConfigFS.
+        // Only fail fast in explicit Shizuku ADB mode; in AUTO mode let
+        // obtainRootServerBinder() fall back to Direct Root (su).
         HostPrivilege.Tier tier = HostPrivilege.activeTier();
-        if (tier == HostPrivilege.Tier.SHIZUKU_ADB) {
+        if (tier == HostPrivilege.Tier.SHIZUKU_ADB
+                && HostPrivilege.getMode(appCtx) == HostPrivilege.Mode.SHIZUKU) {
             lastStatus = "requires_root";
             Log.w(TAG, "USB bridge skipped: Shizuku running in ADB mode (uid=2000); requires uid=0");
             notifyListeners(lastStatus);
@@ -196,22 +202,28 @@ final class UsbBridge {
                 if (st == null || !st.startsWith("ACTIVE:")) return;
 
                 boolean enabled = st.contains(":enabled=true");
+                String relayState = "";
+                int ri = st.indexOf(":relay=");
+                if (ri >= 0) {
+                    int end = st.indexOf(':', ri + 7);
+                    relayState = end >= 0 ? st.substring(ri + 7, end) : st.substring(ri + 7);
+                }
                 if (UsbFunctionFsDescriptors.MODE_USBMUX.equals(activeMode)) {
-                    if (enabled && activeRelay == null && activeMountDir != null) {
-                        startMuxRelay(activeMountDir);
-                    } else if (!enabled && activeRelay != null) {
-                        closeRelay();
-                        lastStatus = "waiting_host";
+                    String next = lastStatus;
+                    if (!enabled) {
+                        next = "waiting_host";
+                    } else if ("connected".equals(relayState)) {
+                        next = "connected";
+                    } else if (relayState.startsWith("error")) {
+                        next = "error:" + relayState;
+                    } else {
+                        next = "waiting_host";
+                    }
+                    if (!next.equals(lastStatus)) {
+                        lastStatus = next;
                         notifyListeners(lastStatus);
                     }
                 } else {
-                    if (enabled && activeIap2Relay == null && activeMountDir != null) {
-                        startIap2Relay(activeMountDir);
-                    } else if (!enabled && activeIap2Relay != null) {
-                        closeIap2Relay();
-                        lastStatus = "carplay_armed";
-                        notifyListeners(lastStatus);
-                    }
                     if (st.contains(":role=") && roleSwitchIssued.compareAndSet(false, true)) {
                         String sw = transactUsb(rootBinder, PrivilegeRootServer.CODE_USB_ROLE_NCM, null, null, 0);
                         Log.i(TAG, "Wired CarPlay 0x40/0x51 role-switch result: " + sw);

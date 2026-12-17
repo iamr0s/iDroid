@@ -134,12 +134,12 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
 
                 String tok = UUID.randomUUID().toString().replace("-", "").substring(0, 8);
                 String dir = "/data/local/tmp/idroid-usb-" + tok;
-                String name = "idroid" + tok;
+                boolean includeNcm = UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(cleanMode);
+                String name = includeNcm ? ("idroid" + tok) : ("id3" + tok);
                 String mount = "/dev/usb-ffs/" + name;
                 String ffsFn = gadget + "/functions/ffs." + name;
                 String ncmFn = gadget + "/functions/ncm.id" + tok;
                 String apkQuoted = "'" + apkPath.replace("'", "'\\''") + "'";
-                boolean includeNcm = UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(cleanMode);
 
                 String setupScript = buildSetupScript(
                         cleanMode, includeNcm, gadget, config, controller, tok,
@@ -226,6 +226,7 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         boolean enabled = new File(s.dir, "ffs.enabled").exists();
         boolean workerReady = new File(s.dir, "worker.ready").exists();
         String roleReq = readTrimmed(new File(s.dir, "role.request"));
+        String relayState = readTrimmed(new File(s.dir, "relay.state"));
         String ncmIf = "";
         if (UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(s.mode)) {
             ncmIf = readTrimmed(new File(s.ncmFn, "ifname"));
@@ -233,6 +234,7 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         }
         return "ACTIVE:" + s.mode + ":ready=" + workerReady + ":enabled=" + enabled
                 + ":dir=" + s.dir + ":mount=" + s.mount
+                + (relayState.isEmpty() ? "" : ":relay=" + relayState)
                 + (ncmIf.isEmpty() ? "" : ":ncm=" + ncmIf)
                 + (roleReq.isEmpty() ? "" : ":role=" + roleReq);
     }
@@ -289,8 +291,17 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         sb.append("done\n");
 
         // Write rollback script restoring roles, descriptors, strings, bindings, and UDC.
+        String name1 = "id1" + tok;
+        String name2 = "id2" + tok;
+        String mount1 = "/dev/usb-ffs/" + name1;
+        String mount2 = "/dev/usb-ffs/" + name2;
+        String ffsFn1 = gadget + "/functions/ffs." + name1;
+        String ffsFn2 = gadget + "/functions/ffs." + name2;
+
         sb.append("cat >").append(dir).append("/restore.sh <<IDROID_USB_RESTORE\n");
-        sb.append("if test -f '").append(dir).append("/worker.pid'; then kill -TERM \"\\$(cat '").append(dir).append("/worker.pid')\" 2>/dev/null || true; fi\n");
+        sb.append("for pf in '").append(dir).append("/worker.pid' '").append(dir).append("/worker1.pid' '").append(dir).append("/worker2.pid'; do\n");
+        sb.append("  if test -f \"\\$pf\"; then kill -TERM \"\\$(cat \"\\$pf\")\" 2>/dev/null || true; fi\n");
+        sb.append("done\n");
         sb.append("if test -s '").append(dir).append("/orig.roles'; then\n");
         sb.append("  while IFS=\"\\$(printf '\\t')\" read -r rnode rval; do\n");
         sb.append("    if test -n \"\\$rnode\" && test -w \"\\$rnode\"; then\n");
@@ -302,9 +313,24 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         sb.append("fi\n");
         sb.append("printf '\\n' >'").append(gadget).append("/UDC' 2>/dev/null || true\n");
         sb.append("for cf in '").append(config).append("'/*; do test -L \"\\$cf\" && rm -f \"\\$cf\" 2>/dev/null || true; done\n");
+        sb.append("for ec in b.2 b.3 b.4; do\n");
+        sb.append("  if test -d '").append(gadget).append("/configs/'\"\\$ec\"; then\n");
+        sb.append("    for cf in '").append(gadget).append("/configs/'\"\\$ec\"/*; do test -L \"\\$cf\" && rm -f \"\\$cf\" 2>/dev/null || true; done\n");
+        sb.append("    rmdir '").append(gadget).append("/configs/'\"\\$ec\"/strings/0x409 2>/dev/null || true\n");
+        sb.append("    rmdir '").append(gadget).append("/configs/'\"\\$ec\" 2>/dev/null || true\n");
+        sb.append("  fi\n");
+        sb.append("done\n");
         sb.append("umount '").append(mount).append("' 2>/dev/null || true\n");
         sb.append("rmdir '").append(mount).append("' 2>/dev/null || true\n");
         sb.append("rmdir '").append(ffsFn).append("' 2>/dev/null || true\n");
+        if (!includeNcm) {
+            sb.append("umount '").append(mount1).append("' 2>/dev/null || true\n");
+            sb.append("rmdir '").append(mount1).append("' 2>/dev/null || true\n");
+            sb.append("rmdir '").append(ffsFn1).append("' 2>/dev/null || true\n");
+            sb.append("umount '").append(mount2).append("' 2>/dev/null || true\n");
+            sb.append("rmdir '").append(mount2).append("' 2>/dev/null || true\n");
+            sb.append("rmdir '").append(ffsFn2).append("' 2>/dev/null || true\n");
+        }
         sb.append("rmdir '").append(ncmFn).append("' 2>/dev/null || true\n");
         sb.append("if test -s '").append(dir).append("/orig.vid'; then cat '").append(dir).append("/orig.vid' >'").append(gadget).append("/idVendor' 2>/dev/null || true; fi\n");
         sb.append("if test -s '").append(dir).append("/orig.pid'; then cat '").append(dir).append("/orig.pid' >'").append(gadget).append("/idProduct' 2>/dev/null || true; fi\n");
@@ -373,6 +399,57 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         sb.append("  exit 65\n");
         sb.append("fi\n");
 
+        if (!includeNcm) {
+            // Create independent minimal placeholder FunctionFS instances for b.1 and b.2
+            // so Windows does not fail with ProblemCode=10 (shared ffs) and Linux does not reject empty configs (-22).
+            sb.append("mkdir -p ").append(dir).append("/id1 ").append(dir).append("/id2 || exit 61\n");
+            sb.append("mkdir ").append(ffsFn1).append(" || exit 62\n");
+            sb.append("mkdir -p ").append(mount1).append(" || exit 63\n");
+            sb.append("mount -t functionfs ").append(name1).append(" ").append(mount1).append(" || exit 64\n");
+            sb.append("for ffs_wait in $(seq 1 25); do test -e ").append(mount1).append("/ep0 && break; sleep 0.02; done\n");
+            sb.append("test -e ").append(mount1).append("/ep0 || exit 64\n");
+            sb.append("CLASSPATH=").append(apkPathQuoted).append(" /system/bin/app_process /system/bin --nice-name=idroid-usb1-").append(tok)
+                    .append(" dev.idroid.panel.UsbBridgeFunctionFsMain ")
+                    .append(UsbFunctionFsDescriptors.MODE_PLACEHOLDER).append(" ").append(mount1).append(" ").append(dir).append("/id1 ")
+                    .append(ownerPid).append(" \"$owner_start\" </dev/null >").append(dir).append("/worker1.log 2>&1 &\n");
+            sb.append("wp1=$!\n");
+            sb.append("echo \"$wp1\" >").append(dir).append("/worker1.pid\n");
+            sb.append("for i in $(seq 1 50); do\n");
+            sb.append("  test -f ").append(dir).append("/id1/worker.ready && break\n");
+            sb.append("  kill -0 \"$wp1\" 2>/dev/null || break\n");
+            sb.append("  sleep 0.05\n");
+            sb.append("done\n");
+            sb.append("if test ! -f ").append(dir).append("/id1/worker.ready; then\n");
+            sb.append("  cat ").append(dir).append("/worker1.log 2>/dev/null || true\n");
+            sb.append("  /system/bin/sh ").append(dir).append("/restore.sh 2>/dev/null || true\n");
+            sb.append("  rm -rf ").append(dir).append(" 2>/dev/null || true\n");
+            sb.append("  exit 65\n");
+            sb.append("fi\n");
+
+            sb.append("mkdir ").append(ffsFn2).append(" || exit 62\n");
+            sb.append("mkdir -p ").append(mount2).append(" || exit 63\n");
+            sb.append("mount -t functionfs ").append(name2).append(" ").append(mount2).append(" || exit 64\n");
+            sb.append("for ffs_wait in $(seq 1 25); do test -e ").append(mount2).append("/ep0 && break; sleep 0.02; done\n");
+            sb.append("test -e ").append(mount2).append("/ep0 || exit 64\n");
+            sb.append("CLASSPATH=").append(apkPathQuoted).append(" /system/bin/app_process /system/bin --nice-name=idroid-usb2-").append(tok)
+                    .append(" dev.idroid.panel.UsbBridgeFunctionFsMain ")
+                    .append(UsbFunctionFsDescriptors.MODE_PLACEHOLDER).append(" ").append(mount2).append(" ").append(dir).append("/id2 ")
+                    .append(ownerPid).append(" \"$owner_start\" </dev/null >").append(dir).append("/worker2.log 2>&1 &\n");
+            sb.append("wp2=$!\n");
+            sb.append("echo \"$wp2\" >").append(dir).append("/worker2.pid\n");
+            sb.append("for i in $(seq 1 50); do\n");
+            sb.append("  test -f ").append(dir).append("/id2/worker.ready && break\n");
+            sb.append("  kill -0 \"$wp2\" 2>/dev/null || break\n");
+            sb.append("  sleep 0.05\n");
+            sb.append("done\n");
+            sb.append("if test ! -f ").append(dir).append("/id2/worker.ready; then\n");
+            sb.append("  cat ").append(dir).append("/worker2.log 2>/dev/null || true\n");
+            sb.append("  /system/bin/sh ").append(dir).append("/restore.sh 2>/dev/null || true\n");
+            sb.append("  rm -rf ").append(dir).append(" 2>/dev/null || true\n");
+            sb.append("  exit 65\n");
+            sb.append("fi\n");
+        }
+
         if (includeNcm) {
             sb.append("modprobe usb_f_ncm 2>/dev/null || true\n");
             sb.append("modprobe cdc_ncm 2>/dev/null || true\n");
@@ -399,9 +476,20 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         sb.append("    printf 'Apple Inc.' >").append(gadget).append("/strings/0x409/manufacturer 2>/dev/null || true\n");
         sb.append("    printf 'iPhone' >").append(gadget).append("/strings/0x409/product 2>/dev/null || true\n");
         sb.append("  fi\n");
-        sb.append("  if ln -s ").append(ffsFn).append(" ").append(config).append("/f0.id").append(tok).append(" 2>/dev/null; then\n");
         if (includeNcm) {
+            sb.append("  if ln -s ").append(ffsFn).append(" ").append(config).append("/f0.id").append(tok).append(" 2>/dev/null; then\n");
             sb.append("    if test -n \"$ncm_dir\" && test -d \"$ncm_dir\"; then ln -s \"$ncm_dir\" ").append(config).append("/f9.id").append(tok).append(" 2>/dev/null || true; fi\n");
+        } else {
+            // Mirror real iPhone multi-configuration layout (bNumConfigurations=3) with independent
+            // ffs instances (ffs.id1 -> b.1, ffs.id2 -> b.2, ffs.id3 -> b.3).
+            // Only b.3 exposes MI_00 PTP + MI_01 usbmux (0xFF/0xFE/0x02 + Bulk ep1/ep2).
+            sb.append("  for ec in b.2 b.3; do\n");
+            sb.append("    for cf in ").append(gadget).append("/configs/$ec/*; do test -L \"$cf\" && rm -f \"$cf\" 2>/dev/null || true; done\n");
+            sb.append("  done\n");
+            sb.append("  mkdir -p ").append(gadget).append("/configs/b.2/strings/0x409 ").append(gadget).append("/configs/b.3/strings/0x409 2>/dev/null || true\n");
+            sb.append("  if ln -s ").append(ffsFn1).append(" ").append(config).append("/f0.id1").append(tok).append(" 2>/dev/null; then\n");
+            sb.append("    ln -s ").append(ffsFn2).append(" ").append(gadget).append("/configs/b.2/f0.id2").append(tok).append(" 2>/dev/null || true\n");
+            sb.append("    ln -s ").append(ffsFn).append(" ").append(gadget).append("/configs/b.3/f0.id3").append(tok).append(" 2>/dev/null || true\n");
         }
         sb.append("    linked=1\n");
         sb.append("    break\n");

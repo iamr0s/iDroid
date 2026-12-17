@@ -189,7 +189,7 @@ public final class UsbMuxProtocol {
         bb.putInt((int) (ack & 0xFFFFFFFFL));
         bb.put((byte) 0x50); // data offset = 5 (20 bytes)
         bb.put((byte) (flags & 0xFF));
-        bb.putShort((short) (window & 0xFFFF));
+        bb.putShort((short) Math.max(0, Math.min(window, 0xFFFF)));
         bb.putShort((short) 0); // checksum (unused over USB mux)
         bb.putShort((short) 0); // urgent pointer
         if (payloadLen > 0) {

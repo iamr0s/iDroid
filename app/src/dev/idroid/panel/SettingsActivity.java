@@ -1596,7 +1596,7 @@ public final class SettingsActivity extends Activity {
             ui.row(priv, getString(R.string.settings_privilege), privilegeStatusText(),
                     R.string.settings_privilege_help, v -> choosePrivilegeMode());
             ui.switchRow(priv, getString(R.string.usb_bridge_title),
-                    UsbBridge.statusSummary(this), UsbBridge.isEnabled(this),
+                    UsbBridge.statusSummary(this), UsbBridge.isEnabled(this) && UsbBridge.isRunning(),
                     (button, checked) -> {
                         UsbBridge.setEnabled(this, checked);
                         button.post(this::render);

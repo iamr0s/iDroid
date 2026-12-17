@@ -3075,6 +3075,26 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         if (!get) return Sys::ok();
         policy = true;
         break;
+      case 0x204: {  // Darwin TCP_PEERPID (lockdownd peer_is_safe checks pid == 0 on loopback 62078)
+        if (!get) return Sys::fail(d::ENOPROTOOPT_);
+        sockaddr_storage local_sa{};
+        socklen_t sa_len = sizeof local_sa;
+        char dev[16] = {};
+        socklen_t dev_len = sizeof dev;
+        bool is_lo = !getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len) && !strcmp(dev, "lo");
+        uint16_t port = 0;
+        if (!getsockname(fd, reinterpret_cast<sockaddr*>(&local_sa), &sa_len)) {
+          if (local_sa.ss_family == AF_INET) port = ntohs(reinterpret_cast<sockaddr_in&>(local_sa).sin_port);
+          else if (local_sa.ss_family == AF_INET6) port = ntohs(reinterpret_cast<sockaddr_in6&>(local_sa).sin6_port);
+        }
+        sockaddr_storage peer_sa{};
+        socklen_t peer_len = sizeof peer_sa;
+        bool peer_lo = !getpeername(fd, reinterpret_cast<sockaddr*>(&peer_sa), &peer_len) && loopback(peer_sa);
+        if (port == 62078 && (is_lo || peer_lo)) {
+          return option_result(a, 0);
+        }
+        return Sys::fail(d::ENOPROTOOPT_);
+      }
       default: known = false; break;
     }
   } else if (level == IPPROTO_IPV6) {

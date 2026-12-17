@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class UsbMuxRelay implements Closeable {
     private static final String TAG = "iDroidUsb";
     private static final int LOCKDOWN_PORT = 62078;
-    private static final int DEFAULT_WINDOW = 131072;
+    private static final int DEFAULT_WINDOW = 512; // usbmux wire window is shifted << 8 (512 * 256 = 128 KiB)
     private static final int MAX_TCP_PAYLOAD = 16000;
     private static final int CONNECT_TIMEOUT_MS = 3000;
 
@@ -88,10 +88,25 @@ final class UsbMuxRelay implements Closeable {
     private void readLoop() {
         byte[] buf = new byte[UsbMuxProtocol.MAX_PACKET_LEN];
         int buffered = 0;
+        int eshutdownRetries = 0;
         try {
-            FileInputStream in = inStream;
-            while (running.get() && in != null) {
-                int n = in.read(buf, buffered, buf.length - buffered);
+            while (running.get()) {
+                FileInputStream in = inStream;
+                if (in == null) break;
+                int n;
+                try {
+                    n = in.read(buf, buffered, buf.length - buffered);
+                    eshutdownRetries = 0;
+                } catch (IOException ioe) {
+                    String msg = ioe.getMessage();
+                    if (running.get() && msg != null && (msg.contains("errno 108") || msg.contains("shutdown"))
+                            && eshutdownRetries < 20) {
+                        eshutdownRetries++;
+                        try { Thread.sleep(50); } catch (InterruptedException ie) { break; }
+                        continue;
+                    }
+                    throw ioe;
+                }
                 if (n < 0) break;
                 if (n == 0) continue;
                 rxBytes += n;
@@ -264,7 +279,7 @@ final class UsbMuxRelay implements Closeable {
                 }
                 if (n > 0) {
                     sendTcp(s.dstPort, s.srcPort, s.serverSeq, s.clientAck,
-                            UsbMuxProtocol.TCP_ACK | UsbMuxProtocol.TCP_PSH, buf, 0, n);
+                            UsbMuxProtocol.TCP_ACK, buf, 0, n);
                     s.serverSeq = (s.serverSeq + n) & 0xFFFFFFFFL;
                 }
             }

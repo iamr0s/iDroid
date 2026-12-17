@@ -13,6 +13,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 
 /**
  * Privileged FunctionFS EP0 holder executed via root {@code app_process}.
@@ -38,6 +39,9 @@ public final class UsbBridgeFunctionFsMain {
         String ownerStart = args[4];
         int ownerUid = resolveOwnerUid(ownerPid);
         boolean isCarPlay = UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(mode);
+        boolean isPlaceholder = UsbFunctionFsDescriptors.MODE_PLACEHOLDER.equals(mode);
+        File ep0Log = new File(stateDir, "ep0.log");
+        stateDir.mkdirs();
 
         Thread watchdog = new Thread(() -> {
             try {
@@ -60,11 +64,16 @@ public final class UsbBridgeFunctionFsMain {
             Os.write(ep0, desc, 0, desc.length);
             Os.write(ep0, strs, 0, strs.length);
 
-            grantBulkEndpointAccess(mountDir, ownerUid);
+            if (!isPlaceholder) {
+                grantBulkEndpointAccess(mountDir, ownerUid);
+            }
 
+            appendLog(ep0Log, "READY mode=" + mode + " mount=" + mountDir.getAbsolutePath());
             writeAtomic(new File(stateDir, "worker.ready"), String.valueOf(Os.getpid()));
 
             UsbEp0RolePolicy policy = isCarPlay ? new UsbEp0RolePolicy(1L, 128) : null;
+            final UsbMuxRelay[] muxRelayRef = new UsbMuxRelay[1];
+            UsbIap2SocketRelay iap2Relay = null;
             long generation = 1L;
             long tokenSeq = 1L;
             StructPollfd poll = new StructPollfd();
@@ -82,15 +91,61 @@ public final class UsbBridgeFunctionFsMain {
                 for (int offset = 0; offset + 12 <= read; offset += 12) {
                     int eventType = eventBuf[offset + 8] & 0xFF;
                     // FUNCTIONFS_BIND=0, UNBIND=1, ENABLE=2, DISABLE=3, SETUP=4
+                    if (eventType == 0) {
+                        appendLog(ep0Log, "EVENT BIND gen=" + generation);
+                        continue;
+                    }
                     if (eventType == 1 || eventType == 3) {
+                        appendLog(ep0Log, "EVENT " + (eventType == 1 ? "UNBIND" : "DISABLE") + " gen=" + generation);
                         generation++;
                         if (policy != null) policy.advanceGeneration(generation);
+                        if (muxRelayRef[0] != null) { muxRelayRef[0].close(); muxRelayRef[0] = null; }
+                        if (iap2Relay != null) { iap2Relay.close(); iap2Relay = null; }
                         Files.deleteIfExists(new File(stateDir, "ffs.enabled").toPath());
+                        Files.deleteIfExists(new File(stateDir, "relay.state").toPath());
                         continue;
                     }
                     if (eventType == 2) {
+                        appendLog(ep0Log, "EVENT ENABLE gen=" + generation);
+                        if (isPlaceholder) {
+                            writeAtomic(new File(stateDir, "ffs.enabled"), String.valueOf(generation));
+                            continue;
+                        }
                         grantBulkEndpointAccess(mountDir, ownerUid);
                         writeAtomic(new File(stateDir, "ffs.enabled"), String.valueOf(generation));
+                        if (policy == null && muxRelayRef[0] == null) {
+                            try {
+                                UsbMuxRelay r = new UsbMuxRelay(mountDir.getAbsolutePath(),
+                                        (st, active, rx, tx) -> {
+                                            try {
+                                                writeAtomic(new File(stateDir, "relay.state"),
+                                                        st + ":" + active + ":" + rx + ":" + tx);
+                                                appendLog(ep0Log, "RELAY state=" + st + " active=" + active + " rx=" + rx + " tx=" + tx);
+                                                if ("stopped".equals(st)) {
+                                                    muxRelayRef[0] = null;
+                                                }
+                                            } catch (Exception ignored) {}
+                                        });
+                                r.start();
+                                muxRelayRef[0] = r;
+                            } catch (Throwable t) {
+                                writeAtomic(new File(stateDir, "relay.state"), "error:" + t.getMessage());
+                            }
+                        } else if (policy != null && iap2Relay == null) {
+                            try {
+                                UsbIap2SocketRelay r = new UsbIap2SocketRelay(mountDir.getAbsolutePath(),
+                                        (st, rx, tx) -> {
+                                            try {
+                                                writeAtomic(new File(stateDir, "relay.state"),
+                                                        st + ":" + rx + ":" + tx);
+                                            } catch (Exception ignored) {}
+                                        });
+                                r.start();
+                                iap2Relay = r;
+                            } catch (Throwable t) {
+                                writeAtomic(new File(stateDir, "relay.state"), "error:" + t.getMessage());
+                            }
+                        }
                         continue;
                     }
                     if (eventType != 4) continue;
@@ -98,11 +153,42 @@ public final class UsbBridgeFunctionFsMain {
                     byte[] setup = new byte[8];
                     System.arraycopy(eventBuf, offset, setup, 0, 8);
                     int reqType = setup[0] & 0xFF;
+                    int bReq = setup[1] & 0xFF;
+                    ByteBuffer sbb = ByteBuffer.wrap(setup).order(ByteOrder.LITTLE_ENDIAN);
+                    int wValue = sbb.getShort(2) & 0xFFFF;
+                    int wIndex = sbb.getShort(4) & 0xFFFF;
+                    int wLength = sbb.getShort(6) & 0xFFFF;
                     boolean dirIn = (reqType & 0x80) != 0;
-                    int wLength = ByteBuffer.wrap(setup).order(ByteOrder.LITTLE_ENDIAN).getShort(6) & 0xFFFF;
+                    String setupDesc = String.format(
+                            "SETUP gen=%d raw=%s bmReqType=0x%02X bReq=0x%02X wVal=0x%04X wIdx=0x%04X wLen=%d",
+                            generation, toHex(setup), reqType, bReq, wValue, wIndex, wLength);
 
                     if (policy == null) {
-                        // In usbmux mode, stall unsupported vendor setup requests cleanly.
+                        if (!isPlaceholder && reqType == 0xC0 && bReq == 0x45 && wLength >= 1) {
+                            // Apple GetPreferredConfig: answer config 3 (MI_00 PTP + MI_01 usbmux, no RESTORE_MODE).
+                            int replyLen = Math.min(wLength, 3);
+                            byte[] pref = new byte[replyLen];
+                            for (int i = 0; i < replyLen; i++) pref[i] = 0x03;
+                            appendLog(ep0Log, setupDesc + " -> reply=" + toHex(pref));
+                            try {
+                                Os.write(ep0, pref, 0, pref.length);
+                            } catch (Exception e) {
+                                appendLog(ep0Log, "SETUP 0x45 reply error: " + e.getMessage());
+                            }
+                            continue;
+                        }
+                        if (!isPlaceholder && reqType == 0x40 && bReq == 0x40 && wLength == 0) {
+                            // Apple power negotiation (0x40/0x40): ACK cleanly so host stops retrying.
+                            appendLog(ep0Log, setupDesc + " -> ack");
+                            try {
+                                Os.read(ep0, new byte[0], 0, 0);
+                            } catch (Exception e) {
+                                appendLog(ep0Log, "SETUP 0x40 ack error: " + e.getMessage());
+                            }
+                            continue;
+                        }
+                        appendLog(ep0Log, setupDesc + " -> stall");
+                        // In usbmux/placeholder mode, stall unsupported vendor setup requests cleanly.
                         stallSetup(ep0, dirIn);
                         continue;
                     }
@@ -117,6 +203,7 @@ public final class UsbBridgeFunctionFsMain {
                     UsbEp0RolePolicy.Decision decision = policy.prepare(setup, token, ctx);
                     if (decision instanceof UsbEp0RolePolicy.Decision.Reply) {
                         byte[] payload = ((UsbEp0RolePolicy.Decision.Reply) decision).responseBytes();
+                        appendLog(ep0Log, setupDesc + " -> reply=" + toHex(payload));
                         boolean ok = false;
                         try {
                             if (dirIn) {
@@ -151,6 +238,27 @@ public final class UsbBridgeFunctionFsMain {
             else Os.write(ep0, new byte[0], 0, 0);
         } catch (Exception ignored) {
         }
+    }
+
+    private static void appendLog(File target, String line) {
+        String msg = System.currentTimeMillis() + " " + line + "\n";
+        System.out.print(msg);
+        System.out.flush();
+        try {
+            Files.write(target.toPath(), msg.getBytes(StandardCharsets.UTF_8),
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String toHex(byte[] data) {
+        if (data == null || data.length == 0) return "";
+        StringBuilder sb = new StringBuilder(data.length * 3);
+        for (int i = 0; i < data.length; i++) {
+            if (i > 0) sb.append(' ');
+            sb.append(String.format("%02X", data[i] & 0xFF));
+        }
+        return sb.toString();
     }
 
     private static void writeAtomic(File target, String content) {

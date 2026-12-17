@@ -26,16 +26,37 @@ public final class UsbBridgeHostTest {
         ByteBuffer mbb = ByteBuffer.wrap(mux).order(ByteOrder.LITTLE_ENDIAN);
         check(mbb.getInt(0) == 3, "usbmux FunctionFS v2 magic");
         check(mbb.getInt(4) == mux.length, "usbmux length header");
-        // First FS interface descriptor begins at offset 24: [9,4,0,0,2, 0xFF, 0xFE, 0x02, 1]
-        check((mux[29] & 0xFF) == 0xFF && (mux[30] & 0xFF) == 0xFE && (mux[31] & 0xFF) == 0x02,
-                "usbmux interface class/subclass/protocol");
+        check(mbb.getInt(12) == 4 && mbb.getInt(16) == 4 && mbb.getInt(20) == 6,
+                "usbmux FS/HS/SS descriptor counts");
+        // MI_00 placeholder PTP interface at offset 24: [9,4,0,0,0, 0x06, 0x01, 0x01, 2]
+        check((mux[26] & 0xFF) == 0 && (mux[28] & 0xFF) == 0
+                && (mux[29] & 0xFF) == 0x06 && (mux[30] & 0xFF) == 0x01 && (mux[31] & 0xFF) == 0x01,
+                "usbmux MI_00 PTP placeholder");
+        // MI_01 Apple USB Multiplexor interface at offset 33: [9,4,1,0,2, 0xFF, 0xFE, 0x02, 1]
+        check((mux[35] & 0xFF) == 1 && (mux[37] & 0xFF) == 2
+                && (mux[38] & 0xFF) == 0xFF && (mux[39] & 0xFF) == 0xFE && (mux[40] & 0xFF) == 0x02,
+                "usbmux MI_01 class/subclass/protocol");
 
         byte[] cp = UsbFunctionFsDescriptors.descriptors(UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2);
         check((cp[29] & 0xFF) == 0xFF && (cp[30] & 0xFF) == 0xF0 && (cp[31] & 0xFF) == 0x00,
                 "carplay iAP2 interface class/subclass/protocol");
 
         byte[] muxStr = UsbFunctionFsDescriptors.strings(UsbFunctionFsDescriptors.MODE_USBMUX);
-        check(ByteBuffer.wrap(muxStr).order(ByteOrder.LITTLE_ENDIAN).getInt(0) == 2, "strings magic");
+        ByteBuffer msbb = ByteBuffer.wrap(muxStr).order(ByteOrder.LITTLE_ENDIAN);
+        check(msbb.getInt(0) == 2 && msbb.getInt(8) == 2, "usbmux strings magic and count=2");
+
+        byte[] ph = UsbFunctionFsDescriptors.descriptors(UsbFunctionFsDescriptors.MODE_PLACEHOLDER);
+        ByteBuffer phbb = ByteBuffer.wrap(ph).order(ByteOrder.LITTLE_ENDIAN);
+        check(phbb.getInt(0) == 3, "placeholder FunctionFS v2 magic");
+        check(phbb.getInt(4) == ph.length, "placeholder length header");
+        check(phbb.getInt(12) == 1 && phbb.getInt(16) == 1 && phbb.getInt(20) == 1,
+                "placeholder FS/HS/SS descriptor counts=1");
+        check((ph[28] & 0xFF) == 0 && (ph[29] & 0xFF) == 0x06 && (ph[30] & 0xFF) == 0x01 && (ph[31] & 0xFF) == 0x01,
+                "placeholder 0-ep PTP interface");
+
+        byte[] phStr = UsbFunctionFsDescriptors.strings(UsbFunctionFsDescriptors.MODE_PLACEHOLDER);
+        ByteBuffer phsbb = ByteBuffer.wrap(phStr).order(ByteOrder.LITTLE_ENDIAN);
+        check(phsbb.getInt(0) == 2 && phsbb.getInt(8) == 1, "placeholder strings magic and count=1");
     }
 
     private static void testEp0RolePolicy() {
