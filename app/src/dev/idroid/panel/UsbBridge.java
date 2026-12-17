@@ -44,6 +44,7 @@ final class UsbBridge {
 
     private static volatile IBinder activeRootBinder;
     private static volatile UsbMuxRelay activeRelay;
+    private static volatile UsbIap2SocketRelay activeIap2Relay;
     private static volatile ScheduledFuture<?> monitorFuture;
     private static volatile String activeMode = UsbFunctionFsDescriptors.MODE_USBMUX;
     private static volatile String lastStatus = "off";
@@ -204,6 +205,13 @@ final class UsbBridge {
                         notifyListeners(lastStatus);
                     }
                 } else {
+                    if (enabled && activeIap2Relay == null && activeMountDir != null) {
+                        startIap2Relay(activeMountDir);
+                    } else if (!enabled && activeIap2Relay != null) {
+                        closeIap2Relay();
+                        lastStatus = "carplay_armed";
+                        notifyListeners(lastStatus);
+                    }
                     if (st.contains(":role=") && roleSwitchIssued.compareAndSet(false, true)) {
                         String sw = transactUsb(rootBinder, PrivilegeRootServer.CODE_USB_ROLE_NCM, null, null, 0);
                         Log.i(TAG, "Wired CarPlay 0x40/0x51 role-switch result: " + sw);
@@ -235,6 +243,30 @@ final class UsbBridge {
         }
     }
 
+    private static void startIap2Relay(String mountDir) {
+        try {
+            UsbIap2SocketRelay relay = new UsbIap2SocketRelay(mountDir, (state, rx, tx) -> {
+                if ("client_connected".equals(state)) {
+                    lastStatus = "carplay_armed";
+                    notifyListeners(lastStatus);
+                }
+            });
+            relay.start();
+            activeIap2Relay = relay;
+            Log.i(TAG, "iAP2 local socket relay started on " + mountDir + " -> @" + UsbIap2SocketRelay.SOCKET_NAME);
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to start iAP2 local socket relay: " + t.getMessage());
+        }
+    }
+
+    private static void closeIap2Relay() {
+        UsbIap2SocketRelay r = activeIap2Relay;
+        activeIap2Relay = null;
+        if (r != null) {
+            try { r.close(); } catch (Throwable ignored) {}
+        }
+    }
+
     private static void closeRelay() {
         UsbMuxRelay r = activeRelay;
         activeRelay = null;
@@ -249,6 +281,7 @@ final class UsbBridge {
             monitorFuture = null;
         }
         closeRelay();
+        closeIap2Relay();
         activeMountDir = null;
         roleSwitchIssued.set(false);
         IBinder b = activeRootBinder;

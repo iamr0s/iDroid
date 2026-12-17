@@ -220,12 +220,20 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
 
     private String status() {
         ActiveSession s = session;
-        if (s == null) return "INACTIVE";
+        if (s == null) {
+            return "INACTIVE";
+        }
         boolean enabled = new File(s.dir, "ffs.enabled").exists();
         boolean workerReady = new File(s.dir, "worker.ready").exists();
         String roleReq = readTrimmed(new File(s.dir, "role.request"));
+        String ncmIf = "";
+        if (UsbFunctionFsDescriptors.MODE_CARPLAY_IAP2.equals(s.mode)) {
+            ncmIf = readTrimmed(new File(s.ncmFn, "ifname"));
+            if (ncmIf.startsWith("(") || ncmIf.contains("unnamed")) ncmIf = "";
+        }
         return "ACTIVE:" + s.mode + ":ready=" + workerReady + ":enabled=" + enabled
                 + ":dir=" + s.dir + ":mount=" + s.mount
+                + (ncmIf.isEmpty() ? "" : ":ncm=" + ncmIf)
                 + (roleReq.isEmpty() ? "" : ":role=" + roleReq);
     }
 
@@ -315,12 +323,12 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         sb.append("      ln -s \"\\$ltarget\" '").append(config).append("'\"/\\$lname\" 2>/dev/null || true\n");
         sb.append("    fi\n");
         sb.append("  done <'").append(dir).append("/orig.bindings'\n");
+        sb.append("  for w in \\$(seq 1 20); do\n");
+        sb.append("    test \"\\$(cat '").append(gadget).append("/UDC' 2>/dev/null)\" = '").append(controller).append("' && break\n");
+        sb.append("    printf '%s' '").append(controller).append("' >'").append(gadget).append("/UDC' 2>/dev/null && break\n");
+        sb.append("    sleep 0.05\n");
+        sb.append("  done\n");
         sb.append("fi\n");
-        sb.append("for w in \\$(seq 1 20); do\n");
-        sb.append("  test \"\\$(cat '").append(gadget).append("/UDC' 2>/dev/null)\" = '").append(controller).append("' && break\n");
-        sb.append("  printf '%s' '").append(controller).append("' >'").append(gadget).append("/UDC' 2>/dev/null && break\n");
-        sb.append("  sleep 0.05\n");
-        sb.append("done\n");
         sb.append("IDROID_USB_RESTORE\n");
 
         // Owner-death watchdog automatically runs restore.sh if app dies abruptly.
@@ -368,7 +376,14 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         if (includeNcm) {
             sb.append("modprobe usb_f_ncm 2>/dev/null || true\n");
             sb.append("modprobe cdc_ncm 2>/dev/null || true\n");
-            sb.append("mkdir ").append(ncmFn).append(" 2>/dev/null || true\n");
+            sb.append("ncm_dir='").append(ncmFn).append("'\n");
+            sb.append("if mkdir \"$ncm_dir\" 2>/dev/null; then\n");
+            sb.append("  printf 'ncm%d' >\"$ncm_dir/ifname\" 2>/dev/null || true\n");
+            sb.append("else\n");
+            sb.append("  for existing_ncm in ").append(gadget).append("/functions/ncm.* ").append(gadget).append("/functions/gsi.ncm; do\n");
+            sb.append("    if test -d \"$existing_ncm\"; then ncm_dir=\"$existing_ncm\"; break; fi\n");
+            sb.append("  done\n");
+            sb.append("fi\n");
         }
 
         sb.append("linked=0\n");
@@ -386,7 +401,7 @@ final class UsbBridgeRootHandler implements PrivilegeRootServer.ExtensionHandler
         sb.append("  fi\n");
         sb.append("  if ln -s ").append(ffsFn).append(" ").append(config).append("/f0.id").append(tok).append(" 2>/dev/null; then\n");
         if (includeNcm) {
-            sb.append("    if test -d ").append(ncmFn).append("; then ln -s ").append(ncmFn).append(" ").append(config).append("/f9.id").append(tok).append(" 2>/dev/null || true; fi\n");
+            sb.append("    if test -n \"$ncm_dir\" && test -d \"$ncm_dir\"; then ln -s \"$ncm_dir\" ").append(config).append("/f9.id").append(tok).append(" 2>/dev/null || true; fi\n");
         }
         sb.append("    linked=1\n");
         sb.append("    break\n");
