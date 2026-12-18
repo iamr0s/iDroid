@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <linux/errqueue.h>
@@ -99,7 +100,8 @@ template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
-constexpr uint32_t kInterfaceIndex = 4;
+constexpr uint32_t kInterfaceIndex = 4;     // en0 (802.11 Wi-Fi when wifi::enabled(), else single NIC)
+constexpr uint32_t kWanInterfaceIndex = 5;  // en1 (built-in virtual Ethernet WAN when wifi::enabled())
 constexpr int kIpOutIf = 0x25e0;
 
 // Darwin ancillary / socket-option flags tracked per open socket description (shared across dup).
@@ -157,11 +159,15 @@ struct SocketMeta {
   std::atomic<bool> hdrincl{false};
   // SO_SNDBUF, SO_RCVBUF as the guest set them (0: never set; socket_buffer).
   std::atomic<int32_t> buf_size[2]{};
+  std::atomic<uint32_t> bound_if{0};
+  std::atomic<uint8_t> net_bound{0};  // 0=unbound, 1=wifi(en0), 2=wan(en1)
+  std::atomic<uint32_t> net_bound_gen{0};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
 
 std::mutex g_meta_lock;
+std::mutex g_net_bind_lock;  // outermost lock; serializes bind+send and held across fork
 std::vector<std::shared_ptr<SocketMeta>> g_fd_meta;
 std::atomic<bool> g_has_meta{false};
 
@@ -925,23 +931,57 @@ uint32_t default_host_ifindex() {
   return fallback_p2p > 1 ? fallback_p2p : 0;
 }
 
-// Bijection swapping guest en0 (4) and the active host interface so en0 resolves to a real
-// host interface while secondary host interfaces preserve distinct indices across round trips.
+// Resolve the host interface index owning a given network-byte-order IPv4 address.
+uint32_t host_ifindex_for_ipv4(uint32_t addr_be) {
+  if (addr_be == 0) return 0;
+  uint32_t found = 0;
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list) == 0 && list) {
+    for (ifaddrs* it = list; it; it = it->ifa_next) {
+      if (!it->ifa_name || !it->ifa_addr || !(it->ifa_flags & IFF_UP) ||
+          (it->ifa_flags & IFF_LOOPBACK))
+        continue;
+      if (it->ifa_addr->sa_family == AF_INET &&
+          reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr == addr_be) {
+        uint32_t idx = if_nametoindex(it->ifa_name);
+        if (idx > 1) { found = idx; break; }
+      }
+    }
+    freeifaddrs(list);
+  }
+  return found;
+}
+
+uint32_t en1_host_ifindex(uint32_t h_en0) {
+  if (!wifi::enabled()) return 0;
+  const uint32_t h_en1 = host_ifindex_for_ipv4(net_wan_ipv4_source());
+  return (h_en1 > 1 && h_en1 != h_en0) ? h_en1 : 0;
+}
+
+// Bijection mapping guest en0 (4) <-> h_en0 and (in dual-NIC mode) en1 (5) <-> h_en1
+// so packet-info ancillary data preserves distinct indices across round trips.
 uint32_t guest_ifindex_to_host(uint32_t gif) {
   if (gif == 0 || gif == 1) return gif;
   const uint32_t h_en0 = default_host_ifindex();
-  if (gif == kInterfaceIndex) return h_en0;
-  if (h_en0 > 1 && gif == h_en0) return kInterfaceIndex;
+  const uint32_t h_en1 = en1_host_ifindex(h_en0);
+  if (gif == kInterfaceIndex && h_en0 > 1) return h_en0;
+  if (gif == kWanInterfaceIndex && h_en1 > 1) return h_en1;
+  if (h_en0 > 1 && gif == h_en0) {
+    if (h_en0 == kWanInterfaceIndex && h_en1 > 1) return h_en1;
+    return kInterfaceIndex;
+  }
+  if (h_en1 > 1 && gif == h_en1) return kWanInterfaceIndex;
   return gif;
 }
 
 uint32_t host_ifindex_to_guest(uint32_t hif) {
   if (hif == 0 || hif == 1) return hif;
   const uint32_t h_en0 = default_host_ifindex();
-  if (h_en0 > 1) {
-    if (hif == h_en0) return kInterfaceIndex;
-    if (hif == kInterfaceIndex) return h_en0;
-  }
+  const uint32_t h_en1 = en1_host_ifindex(h_en0);
+  if (h_en0 > 1 && hif == h_en0) return kInterfaceIndex;
+  if (h_en1 > 1 && hif == h_en1) return kWanInterfaceIndex;
+  if (h_en0 > 1 && hif == kInterfaceIndex) return h_en0;
+  if (h_en1 > 1 && hif == kWanInterfaceIndex) return h_en1;
   return hif;
 }
 
@@ -2167,6 +2207,7 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
 }
 
 bool global_ipv6_unreachable(int fd, const sockaddr* sa);
+bool maybe_bind_network(int fd, const sockaddr* dst);
 
 // Preserve ENETUNREACH on failed sends to unreachable global IPv6 destinations without
 // probing on the successful fast path.
@@ -2211,6 +2252,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   msg.msg_iov = h.iov;
   msg.msg_iovlen = h.count;
   Address peer;
+  std::unique_lock<std::mutex> bind_guard;
   if (h.name) {
     if (receive) {
       if (!vm::range_in_guest(h.name, std::min(h.name_len, kAddressMax))) return Sys::fail(d::EFAULT_);
@@ -2219,6 +2261,10 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     } else {
       bool done;
       if (int e2 = lo_route(fd, peer, false, &done)) return Sys::fail(e2);
+      if (!receive && !lo_routed(peer) && wifi::enabled()) {
+        bind_guard = std::unique_lock<std::mutex>(g_net_bind_lock);
+        if (!maybe_bind_network(fd, peer.ptr())) return Sys::fail(d::err(ENETUNREACH));
+      }
     }
     msg.msg_name = peer.ptr();
     msg.msg_namelen = peer.len;
@@ -2544,8 +2590,217 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
   return bad;
 }
 
+uint32_t wan_ifindex();
+
+bool valid_guest_ifindex(uint32_t idx) {
+  return idx == 1 || idx == kInterfaceIndex || (wifi::enabled() && idx == kWanInterfaceIndex);
+}
+
+bool peer_on_wifi_lan(const sockaddr_storage& ss) {
+  if (!wifi::enabled()) return false;
+  if (ss.ss_family == AF_INET) {
+    uint32_t dst_be = reinterpret_cast<const sockaddr_in&>(ss).sin_addr.s_addr;
+    uint32_t dst_h = ntohl(dst_be);
+    if ((dst_h >> 24) == 127) return false;
+    if ((dst_h >> 16) == 0xa9fe) return true;            // 169.254.0.0/16 link-local
+    if ((dst_h & 0xf0000000u) == 0xe0000000u) return true;  // 224.0.0.0/4 multicast (mDNS etc.)
+    if (dst_h == 0xffffffffu) return true;               // 255.255.255.255 broadcast
+    uint32_t en0_ip = 0, en0_mask = 0;
+    if (net_en0_ipv4(&en0_ip, &en0_mask) && en0_ip != 0 && en0_mask != 0 && en0_mask != UINT32_MAX) {
+      if ((dst_be & en0_mask) == (en0_ip & en0_mask)) return true;
+    }
+    return false;
+  }
+  if (ss.ss_family == AF_INET6) {
+    const in6_addr& a6 = reinterpret_cast<const sockaddr_in6&>(ss).sin6_addr;
+    if (IN6_IS_ADDR_LINKLOCAL(&a6) || IN6_IS_ADDR_MULTICAST(&a6)) return true;
+    if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+      sockaddr_storage v4{};
+      v4.ss_family = AF_INET;
+      memcpy(&reinterpret_cast<sockaddr_in&>(v4).sin_addr, &a6.s6_addr[12], 4);
+      return peer_on_wifi_lan(v4);
+    }
+  }
+  return false;
+}
+
+std::atomic<uint32_t> g_wan_route_gen{1};  // bumped on route/DNS snapshot changes
+std::mutex g_stamp_lock;  // locked across fork in necp_before_fork()/necp_after_fork()
+bool g_stamp_initialized = false;
+uint32_t g_cached_wan_ifindex_gen = 0;
+uint32_t g_cached_wan_ifindex_en0_ip = 0;
+uint32_t g_cached_wan_ifindex_en0_mask = 0;
+uint32_t g_cached_wan_ifindex = 0;
+bool g_cached_wan_ifindex_valid = false;
+uint32_t g_cached_wan_src_gen = 0;
+uint32_t g_cached_wan_src = 0;
+bool g_cached_wan_src_valid = false;
+
+struct WanFileStamp {
+  uint64_t ino = 0;
+  int64_t size = -1;
+  int64_t mtime_sec = 0;
+  int64_t mtime_nsec = 0;
+  bool operator==(const WanFileStamp& o) const {
+    return ino == o.ino && size == o.size && mtime_sec == o.mtime_sec && mtime_nsec == o.mtime_nsec;
+  }
+};
+
+WanFileStamp g_last_v4_stamp;
+WanFileStamp g_last_dns_stamp;
+
+WanFileStamp stat_wan_file(const char* name) {
+  WanFileStamp s;
+  char pathbuf[PATH_MAX];
+  int n = snprintf(pathbuf, sizeof pathbuf, "%s/../%s", path::root(), name);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof pathbuf) return s;
+  struct stat st{};
+  if (stat(pathbuf, &st) == 0) {
+    s.ino = static_cast<uint64_t>(st.st_ino);
+    s.size = static_cast<int64_t>(st.st_size);
+    s.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+    s.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+  }
+  return s;
+}
+
+// Independent of NECP client lifetime: detects atomic snapshot replacements
+// of network-v4 or network-dns so long-lived UDP sockets rebind after handover.
+uint32_t current_wan_route_gen() {
+  WanFileStamp cur_v4 = stat_wan_file("network-v4");
+  WanFileStamp cur_dns = stat_wan_file("network-dns");
+  std::lock_guard<std::mutex> lock(g_stamp_lock);
+  if (!g_stamp_initialized) {
+    g_stamp_initialized = true;
+    g_last_v4_stamp = cur_v4;
+    g_last_dns_stamp = cur_dns;
+  } else if (!(cur_v4 == g_last_v4_stamp) || !(cur_dns == g_last_dns_stamp)) {
+    g_last_v4_stamp = cur_v4;
+    g_last_dns_stamp = cur_dns;
+    g_wan_route_gen.fetch_add(1, std::memory_order_release);
+    g_cached_wan_ifindex_valid = false;
+    g_cached_wan_src_valid = false;
+  }
+  return g_wan_route_gen.load(std::memory_order_acquire);
+}
+
+uint32_t wan_ifindex() {
+  if (!wifi::enabled()) return kInterfaceIndex;
+  const uint32_t gen = current_wan_route_gen();
+  uint32_t en0_ip = 0, en0_mask = 0;
+  (void)net_en0_ipv4(&en0_ip, &en0_mask);
+  {
+    std::lock_guard<std::mutex> lock(g_stamp_lock);
+    if (g_cached_wan_ifindex_valid && g_cached_wan_ifindex_gen == gen &&
+        g_cached_wan_ifindex_en0_ip == en0_ip && g_cached_wan_ifindex_en0_mask == en0_mask)
+      return g_cached_wan_ifindex;
+  }
+  const uint32_t idx = net_wan_ifindex();
+  uint32_t en0_ip_after = 0, en0_mask_after = 0;
+  (void)net_en0_ipv4(&en0_ip_after, &en0_mask_after);
+  {
+    std::lock_guard<std::mutex> lock(g_stamp_lock);
+    if (g_wan_route_gen.load(std::memory_order_acquire) == gen &&
+        en0_ip_after == en0_ip && en0_mask_after == en0_mask) {
+      g_cached_wan_ifindex_gen = gen;
+      g_cached_wan_ifindex_en0_ip = en0_ip;
+      g_cached_wan_ifindex_en0_mask = en0_mask;
+      g_cached_wan_ifindex = idx;
+      g_cached_wan_ifindex_valid = true;
+    }
+  }
+  return idx;
+}
+
+// sel: 0=bind en0 (Wi-Fi), 1=bind en1 (WAN), 3=unbind (NETWORK_UNSPECIFIED).
+bool bind_socket_via_host(int fd, uint8_t sel) {
+  int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (sock < 0) return false;
+  timeval tv{0, 200000};  // 200ms bound so CLI/test runs without panel never stall
+  (void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  (void)setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  int n = snprintf(addr.sun_path, sizeof addr.sun_path, "%s/../net-bind.sock", path::root());
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof addr.sun_path ||
+      connect(sock, reinterpret_cast<sockaddr*>(&addr),
+              static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + n + 1)) < 0) {
+    close(sock);
+    return false;
+  }
+  iovec iov{&sel, 1};
+  alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))]{};
+  msghdr msg{};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = cbuf;
+  msg.msg_controllen = sizeof cbuf;
+  cmsghdr* c = CMSG_FIRSTHDR(&msg);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(c), &fd, sizeof(int));
+  bool ok = sendmsg(sock, &msg, MSG_NOSIGNAL) == 1;
+  if (ok) {
+    uint8_t ack = 1;
+    ok = recv(sock, &ack, 1, 0) == 1 && ack == 0;
+  }
+  close(sock);
+  return ok;
+}
+
+bool unbind_socket_network(int fd) {
+  return bind_socket_via_host(fd, 3);
+}
+
+bool maybe_bind_network(int fd, const sockaddr* dst) {
+  if (!wifi::enabled() || !dst) return true;
+  if (dst->sa_family != AF_INET && dst->sa_family != AF_INET6) return true;
+  sockaddr_storage ss{};
+  if (dst->sa_family == AF_INET) memcpy(&ss, dst, sizeof(sockaddr_in));
+  else memcpy(&ss, dst, sizeof(sockaddr_in6));
+  if (loopback(ss)) return true;
+
+  auto meta = socket_meta(fd, true);
+  uint32_t explicit_if = meta ? meta->bound_if.load(std::memory_order_acquire) : 0;
+  uint8_t want = 0;  // 0=default/unbound, 1=wifi(en0), 2=wan(en1)
+  if (explicit_if == 1) return true;
+  if (explicit_if == kInterfaceIndex) {
+    want = 1;
+  } else if (explicit_if == kWanInterfaceIndex) {
+    want = 2;
+  } else if (peer_on_wifi_lan(ss)) {
+    want = 1;
+  } else if (wan_ifindex() == kWanInterfaceIndex) {
+    want = 2;
+  } else {
+    if (meta && meta->net_bound.load(std::memory_order_acquire) != 0) {
+      if (!unbind_socket_network(fd)) return false;
+      meta->net_bound.store(0, std::memory_order_release);
+      meta->net_bound_gen.store(0, std::memory_order_release);
+    }
+    return true;
+  }
+
+  const uint32_t cur_gen = current_wan_route_gen();
+  if (meta && meta->net_bound.load(std::memory_order_acquire) == want &&
+      meta->net_bound_gen.load(std::memory_order_acquire) == cur_gen) return true;
+  if (bind_socket_via_host(fd, want == 2 ? 1 : 0)) {
+    if (meta) {
+      meta->net_bound.store(want, std::memory_order_release);
+      meta->net_bound_gen.store(cur_gen, std::memory_order_release);
+    }
+    return true;
+  }
+  return false;
+}
+
 Sys connect_socket(int fd, Address& dst) {
   if (!lo_routed(dst) && global_ipv6_unreachable(fd, dst.ptr())) {
+    kevent::socket_ready(fd);
+    return Sys::fail(d::err(ENETUNREACH));
+  }
+  if (!maybe_bind_network(fd, dst.ptr())) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
   }
@@ -2557,6 +2812,46 @@ Sys connect_socket(int fd, Address& dst) {
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
   return result;
+}
+
+Sys set_bound_if_option(int fd, uint64_t val_addr, uint64_t val_len) {
+  uint32_t idx = 0;
+  if (val_len < sizeof idx) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&idx, val_addr, sizeof idx)) return Sys::fail(d::EFAULT_);
+  if (idx != 0 && !valid_guest_ifindex(idx)) return Sys::fail(d::ENXIO_);
+  std::lock_guard<std::mutex> bind_guard(g_net_bind_lock);
+  auto m = socket_meta(fd, true);
+  if (idx == 0) {
+    if (m && m->net_bound.load(std::memory_order_acquire) != 0) {
+      if (!unbind_socket_network(fd)) return Sys::fail(d::err(ENETUNREACH));
+    }
+    if (m) {
+      m->bound_if.store(0, std::memory_order_release);
+      m->net_bound.store(0, std::memory_order_release);
+      m->net_bound_gen.store(0, std::memory_order_release);
+    }
+    return Sys::ok();
+  }
+  if (wifi::enabled() && (idx == kInterfaceIndex || idx == kWanInterfaceIndex)) {
+    const uint32_t cur_gen = current_wan_route_gen();
+    if (!bind_socket_via_host(fd, idx == kWanInterfaceIndex ? 1 : 0))
+      return Sys::fail(d::err(ENETUNREACH));
+    if (m) {
+      m->bound_if.store(idx, std::memory_order_release);
+      m->net_bound.store(idx == kWanInterfaceIndex ? 2 : 1, std::memory_order_release);
+      m->net_bound_gen.store(cur_gen, std::memory_order_release);
+    }
+    return Sys::ok();
+  }
+  if (m) {
+    if (m->net_bound.load(std::memory_order_acquire) != 0) {
+      if (!unbind_socket_network(fd)) return Sys::fail(d::err(ENETUNREACH));
+      m->net_bound.store(0, std::memory_order_release);
+      m->net_bound_gen.store(0, std::memory_order_release);
+    }
+    m->bound_if.store(idx, std::memory_order_release);
+  }
+  return Sys::ok();
 }
 
 // XNU truncates a socket option to the caller's buffer, including a zero-length
@@ -2729,7 +3024,7 @@ Sys tcp_info_option(int fd, const uint64_t* a, bool public_info) {
   sockaddr_storage peer{};
   len = sizeof peer;
   if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len))
-    info.last_interface = loopback(peer) ? 1 : kInterfaceIndex;
+    info.last_interface = loopback(peer) ? 1 : (peer_on_wifi_lan(peer) ? kInterfaceIndex : wan_ifindex());
   return option_result(a, info);
 }
 
@@ -3098,12 +3393,14 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
                                 kRecvIpPktInfo | kRecvIpDstAddr | kRecvIpIf);
       }
       case 23:  // Darwin IP_STRIPHDR
-      case 25:  // Darwin IP_BOUND_IF (one interface)
       case 28:  // Darwin IP_DONTFRAG
       case 69:  // Darwin IP_NO_IFT_CELLULAR
         if (!get) return Sys::ok();
         policy = true;
         break;
+      case 25:  // Darwin IP_BOUND_IF
+        if (get) { policy = true; break; }
+        return set_bound_if_option(fd, a[3], a[4]);
       case 80:  // Darwin MCAST_JOIN_GROUP
       case 81:  // Darwin MCAST_LEAVE_GROUP
         return mcast_group_option(fd, get, opt == 80, a[3], a[4]);
@@ -3204,10 +3501,12 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 42:  // Darwin IPV6_USE_MIN_MTU (XNU bsd/netinet6/in6.h)
       case 62:  // Darwin IPV6_DONTFRAG
       case 63:  // Darwin IPV6_PREFER_TEMPADDR
-      case 125: // Darwin IPV6_BOUND_IF
         if (!get) return Sys::ok();
         policy = true;
         break;
+      case 125:  // Darwin IPV6_BOUND_IF
+        if (get) { policy = true; break; }
+        return set_bound_if_option(fd, a[3], a[4]);
       case kDarwinIpv62292PktInfo:
       case kDarwinIpv6RecvPktInfo:
         return recv_cmsg_option(fd, a, get, IPPROTO_IPV6, kLinuxIpv6RecvPktInfo,
@@ -3341,10 +3640,17 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       value = 0;
     } else {
       // Network.framework associates a connected socket with its NECP path.
-      sockaddr_storage peer{};
-      socklen_t size = sizeof peer;
-      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
-      else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
+      auto m = socket_meta(fd, false);
+      uint32_t bif = m ? m->bound_if.load(std::memory_order_acquire) : 0;
+      if (bif != 0) {
+        value = static_cast<int>(bif);
+      } else {
+        sockaddr_storage peer{};
+        socklen_t size = sizeof peer;
+        if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size))
+          value = static_cast<int>(loopback(peer) ? 1 : (peer_on_wifi_lan(peer) ? kInterfaceIndex : wan_ifindex()));
+        else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
+      }
     }
     *gp<int>(a[3]) = value;
     return Sys::ok();
@@ -3375,6 +3681,7 @@ struct NecpState {
   NetworkRoute route;
   uint32_t generation = 1;
   uint32_t dns_hash = 0;  // active host IPv4 DNS server list digest
+  uint32_t wan_if = 0;    // active WAN interface index (en0 or en1)
   NecpClient client[4096];
   NecpFlow flow[16384];
   std::span<NecpClient> clients() { return {client, nclients.load()}; }
@@ -3448,8 +3755,54 @@ bool dns_publisher_alive() {
 // network's plaintext DNS resolvers. When network-v4 is empty (IPv6-only
 // cellular with a stacked 464XLAT CLAT link), accept only the RFC 7335 CLAT
 // source prefix 192.0.0.0/29.
+uint32_t wan_bound_ipv4_source(bool force_refresh = false) {
+  if (!wifi::enabled()) return net_ipv4_source();
+  const uint32_t gen = current_wan_route_gen();
+  if (!force_refresh) {
+    std::lock_guard<std::mutex> lock(g_stamp_lock);
+    if (g_cached_wan_src_valid && g_cached_wan_src_gen == gen)
+      return g_cached_wan_src;
+  }
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return 0;
+  sockaddr_in dest{}, src{};
+  dest.sin_family = AF_INET;
+  dest.sin_port = htons(80);
+  dest.sin_addr.s_addr = htonl(0xc0000201);
+  // Probe only the selected en1 Android Network. Do not fall back to the unbound
+  // default source here, otherwise an excluded/unvalidated VPN could reactivate en1.
+  if (!bind_socket_via_host(fd, /*sel=*/1)) {
+    close(fd);
+    std::lock_guard<std::mutex> lock(g_stamp_lock);
+    if (g_cached_wan_src_valid) {
+      g_cached_wan_src_valid = false;
+      g_cached_wan_ifindex_valid = false;
+    }
+    return 0;
+  }
+  socklen_t len = sizeof src;
+  uint32_t out = 0;
+  if (connect(fd, reinterpret_cast<const sockaddr*>(&dest), sizeof dest) == 0 &&
+      getsockname(fd, reinterpret_cast<sockaddr*>(&src), &len) == 0) {
+    out = src.sin_addr.s_addr;
+  }
+  close(fd);
+  if (out != 0) {
+    std::lock_guard<std::mutex> lock(g_stamp_lock);
+    if (g_wan_route_gen.load(std::memory_order_acquire) == gen) {
+      if (!g_cached_wan_src_valid || g_cached_wan_src != out) {
+        g_cached_wan_ifindex_valid = false;
+      }
+      g_cached_wan_src_gen = gen;
+      g_cached_wan_src = out;
+      g_cached_wan_src_valid = true;
+    }
+  }
+  return out;
+}
+
 bool network_v4_matches_source() {
-  uint32_t src = net_ipv4_source();
+  uint32_t src = wan_bound_ipv4_source();
   if (src == 0) return false;
   char v4_path[path::kMax + 32];
   snprintf(v4_path, sizeof v4_path, "%s/../network-v4", path::root());
@@ -3549,6 +3902,29 @@ bool g_route_seen_up = false;      // guarded by g_necp_lock
 
 void refresh_route() {
   auto route = network_route();
+  if (wifi::enabled()) {
+    uint32_t source = wan_bound_ipv4_source(/*force_refresh=*/true);
+    if (source == 0) source = net_ipv4_source();
+    if (source != route.addr) {
+      route = NetworkRoute{source};
+      if (source && dns_publisher_alive()) {
+        char file[path::kMax + 32];
+        snprintf(file, sizeof file, "%s/../network-v4", path::root());
+        if (FILE* f = fopen(file, "rb")) {
+          uint32_t entry[4];
+          while (fread(entry, sizeof entry, 1, f) == 1) {
+            if (entry[0] != source) continue;
+            route.mask = entry[1];
+            route.gateway = entry[2];
+            route.flags = ntohl(entry[3]);
+            route.published = true;
+            break;
+          }
+          fclose(f);
+        }
+      }
+    }
+  }
   const uint64_t now = commpage::absolute_time();
   if (route.addr) {
     g_route_seen_up = true;
@@ -3563,14 +3939,15 @@ void refresh_route() {
       g_route_last = {};
     }
   }
-  // Preserve main's DNS-only changes, and notify same-address transport/cost changes too.
+  // Preserve main's DNS-only changes, and notify same-address transport/cost or en0/en1 shifts too.
   const uint32_t dns_hash = route.routed() ? host_dns4_hash() : 0;
+  const uint32_t wan_if = route.routed() ? wan_ifindex() : 0;
   uint32_t generation = 0;
   bool changed = false;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
-    bool different = state.route != route || state.dns_hash != dns_hash;
+    bool different = state.route != route || state.dns_hash != dns_hash || state.wan_if != wan_if;
     changed |= different || (generation && generation != state.generation);
     generation = std::max(generation, state.generation + different);
   }
@@ -3579,9 +3956,11 @@ void refresh_route() {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
     if (state.generation > generation ||
-        (state.route == route && state.dns_hash == dns_hash && state.generation == generation)) continue;
+        (state.route == route && state.dns_hash == dns_hash &&
+         state.wan_if == wan_if && state.generation == generation)) continue;
     state.route = route;
     state.dns_hash = dns_hash;
+    state.wan_if = wan_if;
     state.generation = generation;
     for (auto& c : state.clients()) c.read = false;
     state.sync(desc.fds.front().number);
@@ -3626,9 +4005,10 @@ size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out
   put(1, id, 16);             // CLIENT_ID
   put32(2, 1);                // POLICY_RESULT: pass
   if (up) {
-    put32(5, kInterfaceIndex);  // INTERFACE_INDEX
-    put32(10, 1500);            // EFFECTIVE_MTU
-    const uint32_t iface[2] = {generation, kInterfaceIndex};  // INTERFACE: generation, index
+    const uint32_t wan_idx = wan_ifindex();
+    put32(5, wan_idx);  // INTERFACE_INDEX
+    put32(10, 1500);    // EFFECTIVE_MTU
+    const uint32_t iface[2] = {generation, wan_idx};  // INTERFACE: generation, index
     put(8, iface, sizeof iface);
   }
   return n;
@@ -3661,9 +4041,17 @@ Sys necp_action(const uint64_t* a) {
       auto& state = *owner->state;
       if (!state.nclients || g_route_source < 0) refresh_route();
       shm::Hold hold(state.lock);
+      uint32_t flags = (wifi::enabled() || state.route.routed()) ? 0x1400u : 0u;
+      if (!wifi::enabled() && state.route.expensive()) flags |= 1;
+      uint32_t type = wifi::enabled() ? 3u : state.route.functional_type();
+      iface = {"en0", kInterfaceIndex, state.generation, type, 0, flags, 1500};
+    } else if (wifi::enabled() && req_index == kWanInterfaceIndex) {
+      auto& state = *owner->state;
+      if (!state.nclients || g_route_source < 0) refresh_route();
+      shm::Hold hold(state.lock);
       uint32_t flags = state.route.routed() ? 0x1400u : 0u;
       if (state.route.expensive()) flags |= 1;
-      iface = {"en0", kInterfaceIndex, state.generation, state.route.functional_type(), 0, flags, 1500};
+      iface = {"en1", kWanInterfaceIndex, state.generation, 2u, 0, flags, 1500};
     }
     else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
     else return Sys::fail(d::ENOENT_);
@@ -3756,7 +4144,8 @@ Sys necp_action(const uint64_t* a) {
 }
 // Minimal RFC 1035 IPv4 A-record fallback for an unreachable Android resolver socket
 // or a plain Linux host without that socket and without static glibc NSS.
-void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t cap, size_t* len) {
+void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t cap, size_t* len,
+                        bool scoped_wan = false) {
   // A fully qualified name can have a final dot after its 253 characters.
   if (name_len && name[name_len - 1] == '.') --name_len;
   if (cap < 4 || name_len == 0 || name_len > 253) return;
@@ -3816,7 +4205,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
   char dns_path[path::kMax + 32];
   snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
   if (access(dns_path, F_OK) == 0) {
-    if (dns_publisher_alive()) {
+    if (dns_publisher_alive() && (!scoped_wan || network_v4_matches_source())) {
       if (FILE* f = fopen(dns_path, "r")) {
         char line[128];
         while (nservers < 4 && fgets(line, sizeof line, f)) {
@@ -3902,6 +4291,18 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     uint8_t resp[512];
     ssize_t r = -1;
+    if (scoped_wan) {
+      // Never send a scoped WAN fallback query over the offline default network.
+      if (!bind_socket_via_host(fd, /*sel=*/1)) {
+        close(fd);
+        continue;
+      }
+    } else {
+      if (!maybe_bind_network(fd, reinterpret_cast<const sockaddr*>(&servers[s].addr))) {
+        close(fd);
+        continue;
+      }
+    }
     if (connect(fd, reinterpret_cast<const sockaddr*>(&servers[s].addr), servers[s].len) == 0 &&
         send(fd, pkt, qlen, MSG_NOSIGNAL) == static_cast<ssize_t>(qlen)) {
       r = recv(fd, resp, sizeof resp, 0);
@@ -3937,6 +4338,8 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 }  // namespace
 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
+bool net_peer_on_wifi_lan(const sockaddr_storage& addr) { return peer_on_wifi_lan(addr); }
+uint32_t net_wan_ipv4_source() { return wan_bound_ipv4_source(); }
 
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;
@@ -3982,6 +4385,7 @@ void necp_route_event() {
     const auto* e = reinterpret_cast<const inotify_event*>(buf + pos);
     if ((e->mask & IN_Q_OVERFLOW) ||
         (e->len && (!strcmp(e->name, "network-v4") || !strcmp(e->name, "network-dns")))) {
+      g_wan_route_gen.fetch_add(1, std::memory_order_release);
       refresh_route();
       break;
     }
@@ -4078,12 +4482,20 @@ int necp_clofork(int fd, int flags) {
   return 0;
 }
 
-void necp_before_fork() { g_necp_lock.lock(); g_ctl_lock.lock(); g_meta_lock.lock(); }
-void necp_after_fork() { g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.unlock(); }
+void necp_before_fork() { g_net_bind_lock.lock(); g_necp_lock.lock(); g_ctl_lock.lock(); g_meta_lock.lock(); g_stamp_lock.lock(); }
+void necp_after_fork() { g_stamp_lock.unlock(); g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.unlock(); g_net_bind_lock.unlock(); }
 
 // XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
+  if (how == NecpReset::Fork && g_has_meta.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> hold(g_meta_lock);
+    for (auto& m : g_fd_meta) {
+      if (!m) continue;
+      m->net_bound.store(0, std::memory_order_release);
+      m->net_bound_gen.store(0, std::memory_order_release);
+    }
+  }
   if (how == NecpReset::Exec && g_has_meta.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> hold(g_meta_lock);
     for (size_t i = 0; i < g_fd_meta.size(); ++i) {
@@ -4236,6 +4648,75 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network,
 // falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
+bool resolve4_via_net_bind(const char* name, size_t name_len, uint8_t* out,
+                           size_t cap, size_t* out_len) {
+  if (name_len == 0 || name_len > 255) return false;
+  int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (sock < 0) return false;
+  timeval tv{5, 0};
+  (void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  (void)setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  int n = snprintf(addr.sun_path, sizeof addr.sun_path, "%s/../net-bind.sock", path::root());
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof addr.sun_path ||
+      connect(sock, reinterpret_cast<sockaddr*>(&addr),
+              static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + n + 1)) < 0) {
+    close(sock);
+    return false;
+  }
+  uint8_t req[3 + 255];
+  req[0] = 2;  // resolve IPv4 on selected en1 Network via Network.getAllByName()
+  req[1] = static_cast<uint8_t>((name_len >> 8) & 0xff);
+  req[2] = static_cast<uint8_t>(name_len & 0xff);
+  memcpy(req + 3, name, name_len);
+  size_t req_len = 3 + name_len;
+  size_t sent = 0;
+  while (sent < req_len) {
+    ssize_t r = send(sock, req + sent, req_len - sent, MSG_NOSIGNAL);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) {
+      close(sock);
+      return false;
+    }
+    sent += static_cast<size_t>(r);
+  }
+  uint8_t hdr[2];
+  size_t got = 0;
+  while (got < 2) {
+    ssize_t r = recv(sock, hdr + got, 2 - got, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) {
+      close(sock);
+      return false;
+    }
+    got += static_cast<size_t>(r);
+  }
+  if (hdr[0] != 0) {
+    close(sock);
+    return false;
+  }
+  size_t count = hdr[1];
+  if (count > 4) count = 4;
+  size_t need = count * 4;
+  uint8_t buf[16];
+  got = 0;
+  while (got < need) {
+    ssize_t r = recv(sock, buf + got, need - got, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) {
+      close(sock);
+      return false;
+    }
+    got += static_cast<size_t>(r);
+  }
+  close(sock);
+  size_t copy_bytes = std::min(need, (cap / 4) * 4);
+  if (copy_bytes > 0) memcpy(out, buf, copy_bytes);
+  *out_len = copy_bytes;
+  return true;
+}
+
 Sys resolve4(const uint64_t* a) {
   if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
   char name[256] = {};
@@ -4269,6 +4750,17 @@ Sys resolve4(const uint64_t* a) {
 
   uint8_t stage[256] = {};
   const size_t stage_cap = std::min<size_t>(cap, sizeof stage);
+  // In dual-NIC mode (en1 active), resolve through the selected Android Network via
+  // net-bind.sock (Network.getAllByName) so Private DNS / DoT / VPN DNS are preserved.
+  // Only if that bridge is unreachable, fall back to resolve4_linux_dns bound to en1.
+  if (wifi::enabled() && wan_ifindex() == kWanInterfaceIndex) {
+    if (!resolve4_via_net_bind(name, a[5], stage, stage_cap, &out_len)) {
+      resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len, /*scoped_wan=*/true);
+    }
+    if (out_len && !copy_out(a[2], stage, out_len)) return Sys::fail(d::EFAULT_);
+    if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return Sys::fail(d::err(errno));
   timeval tv{5, 0};
@@ -4329,7 +4821,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if ((ep.srcif && !valid_guest_ifindex(ep.srcif)) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (ep.srcif == kInterfaceIndex || ep.srcif == kWanInterfaceIndex) {
+        if (auto m = socket_meta(fd, true)) m->bound_if.store(ep.srcif, std::memory_order_release);
+      }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
       // WebKit retries QUIC path migration indefinitely without NECP flow
@@ -4449,9 +4944,17 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       Address addr;
       int e = a[4] ? addr.read(a[4], a[5]) : 0;
+      std::unique_lock<std::mutex> bind_guard;
       bool done;
       if (!e && a[4]) {
         e = lo_route(fd, addr, false, &done);
+        if (!e && !lo_routed(addr)) {
+          if (global_ipv6_unreachable(fd, addr.ptr())) e = d::err(ENETUNREACH);
+          else if (wifi::enabled()) {
+            bind_guard = std::unique_lock<std::mutex>(g_net_bind_lock);
+            if (!maybe_bind_network(fd, addr.ptr())) e = d::err(ENETUNREACH);
+          }
+        }
       }
       if (!e && is_icmp_v4_fd(fd)) {
         if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }

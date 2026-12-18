@@ -15,6 +15,7 @@ import (
 
 const (
 	wifiServiceID  = "dev.idroid.en0"
+	wanServiceID   = "dev.idroid.en1"
 	scPrefsRelPath = "private/var/preferences/SystemConfiguration/preferences.plist"
 )
 
@@ -72,48 +73,77 @@ func syncWifiService(root string, enable bool) error {
 	}
 
 	if enable {
-		// iOS can add settings to this service between boots. Update the
-		// interface identity in place and keep the other settings and names.
-		svc, _ := services[wifiServiceID].(map[string]any)
-		if svc == nil {
-			svc = map[string]any{}
-			services[wifiServiceID] = svc
-			changed = true
-		}
-		iface, _ := svc["Interface"].(map[string]any)
-		if iface == nil {
-			iface = map[string]any{}
-			svc["Interface"] = iface
-			changed = true
-		}
-		for key, value := range map[string]string{
-			"DeviceName": "en0",
-			"Hardware":   "AirPort",
-			"Type":       "Ethernet",
-		} {
-			if iface[key] != value {
-				iface[key] = value
+		ensureNetService := func(svcID, devName, hw, userLabel string) {
+			svc, _ := services[svcID].(map[string]any)
+			if svc == nil {
+				svc = map[string]any{}
+				services[svcID] = svc
 				changed = true
 			}
-		}
-		for _, entry := range []map[string]any{svc, iface} {
-			if _, exists := entry["UserDefinedName"]; !exists {
-				entry["UserDefinedName"] = "Wi-Fi"
+			iface, _ := svc["Interface"].(map[string]any)
+			if iface == nil {
+				iface = map[string]any{}
+				svc["Interface"] = iface
+				changed = true
+			}
+			for key, value := range map[string]string{
+				"DeviceName": devName,
+				"Hardware":   hw,
+				"Type":       "Ethernet",
+			} {
+				if iface[key] != value {
+					iface[key] = value
+					changed = true
+				}
+			}
+			for _, entry := range []map[string]any{svc, iface} {
+				if _, exists := entry["UserDefinedName"]; !exists {
+					entry["UserDefinedName"] = userLabel
+					changed = true
+				}
+			}
+			if _, ok := svc["DNS"].(map[string]any); !ok {
+				svc["DNS"] = map[string]any{}
+				changed = true
+			}
+			ipv4Proto, _ := svc["IPv4"].(map[string]any)
+			if ipv4Proto == nil {
+				ipv4Proto = map[string]any{}
+				svc["IPv4"] = ipv4Proto
+				changed = true
+			}
+			if _, exists := ipv4Proto["ConfigMethod"]; !exists {
+				ipv4Proto["ConfigMethod"] = "DHCP"
+				changed = true
+			}
+			if _, ok := svc["IPv6"].(map[string]any); !ok {
+				svc["IPv6"] = map[string]any{"ConfigMethod": "Automatic"}
+				changed = true
+			}
+			if _, ok := svc["Proxies"].(map[string]any); !ok {
+				svc["Proxies"] = map[string]any{
+					"ExceptionsList": []any{"*.local", "169.254/16"},
+					"FTPPassive":     1,
+				}
+				changed = true
+			}
+			setSvc, _ := netMap["Service"].(map[string]any)
+			if setSvc == nil {
+				setSvc = map[string]any{}
+				netMap["Service"] = setSvc
+				changed = true
+			}
+			wantLink := map[string]any{"__LINK__": "/NetworkServices/" + svcID}
+			if !reflect.DeepEqual(setSvc[svcID], wantLink) {
+				setSvc[svcID] = wantLink
 				changed = true
 			}
 		}
 
-		setSvc, _ := netMap["Service"].(map[string]any)
-		if setSvc == nil {
-			setSvc = map[string]any{}
-			netMap["Service"] = setSvc
-			changed = true
-		}
-		wantLink := map[string]any{"__LINK__": "/NetworkServices/" + wifiServiceID}
-		if !reflect.DeepEqual(setSvc[wifiServiceID], wantLink) {
-			setSvc[wifiServiceID] = wantLink
-			changed = true
-		}
+		// Register both en1 (built-in virtual Ethernet WAN) and en0 (Wi-Fi / CarPlay),
+		// prioritizing en1 ahead of en0 in ServiceOrder so CarPlay SoftAP joins never drop WAN.
+		ensureNetService(wanServiceID, "en1", "Ethernet", "Ethernet")
+		ensureNetService(wifiServiceID, "en0", "AirPort", "Wi-Fi")
 
 		global, _ := netMap["Global"].(map[string]any)
 		if global == nil {
@@ -128,10 +158,10 @@ func syncWifiService(root string, enable bool) error {
 			changed = true
 		}
 		curOrder, _ := ipv4["ServiceOrder"].([]any)
-		newOrder := make([]any, 0, len(curOrder)+1)
-		newOrder = append(newOrder, wifiServiceID)
+		newOrder := make([]any, 0, len(curOrder)+2)
+		newOrder = append(newOrder, wanServiceID, wifiServiceID)
 		for _, item := range curOrder {
-			if s, ok := item.(string); ok && s == wifiServiceID {
+			if s, ok := item.(string); ok && (s == wanServiceID || s == wifiServiceID) {
 				continue
 			}
 			newOrder = append(newOrder, item)
@@ -141,25 +171,29 @@ func syncWifiService(root string, enable bool) error {
 			changed = true
 		}
 	} else {
-		if services != nil {
-			if _, ok := services[wifiServiceID]; ok {
-				delete(services, wifiServiceID)
-				changed = true
-			}
-		}
-		if netMap != nil {
-			if setSvc, _ := netMap["Service"].(map[string]any); setSvc != nil {
-				if _, ok := setSvc[wifiServiceID]; ok {
-					delete(setSvc, wifiServiceID)
+		for _, sid := range []string{wifiServiceID, wanServiceID} {
+			if services != nil {
+				if _, ok := services[sid]; ok {
+					delete(services, sid)
 					changed = true
 				}
 			}
+			if netMap != nil {
+				if setSvc, _ := netMap["Service"].(map[string]any); setSvc != nil {
+					if _, ok := setSvc[sid]; ok {
+						delete(setSvc, sid)
+						changed = true
+					}
+				}
+			}
+		}
+		if netMap != nil {
 			if global, _ := netMap["Global"].(map[string]any); global != nil {
 				if ipv4, _ := global["IPv4"].(map[string]any); ipv4 != nil {
 					if curOrder, _ := ipv4["ServiceOrder"].([]any); len(curOrder) > 0 {
 						newOrder := make([]any, 0, len(curOrder))
 						for _, item := range curOrder {
-							if s, ok := item.(string); ok && s == wifiServiceID {
+							if s, ok := item.(string); ok && (s == wifiServiceID || s == wanServiceID) {
 								continue
 							}
 							newOrder = append(newOrder, item)

@@ -135,7 +135,7 @@ func TestSyncWifiServiceAddIdempotentAndRemove(t *testing.T) {
 		t.Fatalf("unexpected link: %#v", link)
 	}
 	order := netMap["Global"].(map[string]any)["IPv4"].(map[string]any)["ServiceOrder"].([]any)
-	wantOrder := []any{wifiServiceID, existingID}
+	wantOrder := []any{wanServiceID, wifiServiceID, existingID}
 	if !reflect.DeepEqual(order, wantOrder) {
 		t.Fatalf("ServiceOrder = %#v, want %#v", order, wantOrder)
 	}
@@ -156,9 +156,15 @@ func TestSyncWifiServiceAddIdempotentAndRemove(t *testing.T) {
 		t.Fatalf("expected idempotent no-op without rewrite")
 	}
 
-	// Between boots iOS can store more than the initial interface dictionary.
+	// Between boots iOS can store more than the initial interface dictionary,
+	// including a manual IPv4 configuration.
 	svc["DNS"] = map[string]any{"SearchDomains": []any{"example.invalid"}}
 	svc["Proxies"] = map[string]any{"ExceptionsList": []any{"example.invalid"}}
+	svc["IPv4"] = map[string]any{
+		"ConfigMethod": "Manual",
+		"Addresses":    []any{"192.0.2.10"},
+		"Router":       "192.0.2.1",
+	}
 	svc["UserDefinedName"] = "My link"
 	iface["UserDefinedName"] = "My interface"
 	iface["Hardware"] = "Ethernet"
