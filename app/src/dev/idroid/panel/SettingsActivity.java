@@ -111,7 +111,7 @@ public final class SettingsActivity extends Activity {
 
     private final UsbBridge.Listener usbBridgeListener = status ->
             runOnUiThread(() -> {
-                if (!isFinishing() && !isDestroyed() && page == Page.MAIN) render();
+                if (!isFinishing() && !isDestroyed() && page == Page.HARDWARE) render();
             });
     private void refreshMacTouchIfVisible() {
         if (isFinishing() || isDestroyed() || Device.current(this) != Device.MAC) return;
@@ -123,7 +123,7 @@ public final class SettingsActivity extends Activity {
 
     private final HostPrivilege.Listener privilegeListener = tier ->
             runOnUiThread(() -> {
-                if (!isFinishing() && !isDestroyed() && page == Page.MAIN) render();
+                if (!isFinishing() && !isDestroyed() && page == Page.HARDWARE) render();
             });
 
     @Override protected void onStart() {
