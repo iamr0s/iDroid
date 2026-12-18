@@ -162,6 +162,7 @@ struct SocketMeta {
   std::atomic<uint32_t> bound_if{0};
   std::atomic<uint8_t> net_bound{0};  // 0=unbound, 1=wifi(en0), 2=wan(en1)
   std::atomic<uint32_t> net_bound_gen{0};
+  std::atomic<bool> may_share_binding{false};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
@@ -845,7 +846,16 @@ ssize_t icmp_recv_packet(int fd, uint8_t* dst_buf, size_t dst_cap, int flags,
 // Resolve the active non-loopback host interface backing guest en0 (index 4).
 // Prefers non-point-to-point broadcast/multicast interfaces (wlan0/eth0) so link-local IPv6
 // and multicast traffic on en0 are not misrouted to a point-to-point TUN overlay.
+uint32_t host_ifindex_for_ipv4(uint32_t addr_be);
+
 uint32_t default_host_ifindex() {
+  if (wifi::enabled()) {
+    uint32_t en0_ip = 0, en0_mask = 0;
+    if (net_en0_ipv4(&en0_ip, &en0_mask) && en0_ip != 0) {
+      if (uint32_t idx = host_ifindex_for_ipv4(en0_ip); idx > 1) return idx;
+    }
+    return 0;
+  }
   uint32_t best = 0, fallback_p2p = 0;
   const uint32_t src4 = net_ipv4_source();
   ifaddrs* list = nullptr;
@@ -2783,7 +2793,8 @@ bool maybe_bind_network(int fd, const sockaddr* dst) {
   }
 
   const uint32_t cur_gen = current_wan_route_gen();
-  if (meta && meta->net_bound.load(std::memory_order_acquire) == want &&
+  const bool shared = meta && meta->may_share_binding.load(std::memory_order_acquire);
+  if (meta && !shared && meta->net_bound.load(std::memory_order_acquire) == want &&
       meta->net_bound_gen.load(std::memory_order_acquire) == cur_gen) return true;
   if (bind_socket_via_host(fd, want == 2 ? 1 : 0)) {
     if (meta) {
@@ -2796,11 +2807,12 @@ bool maybe_bind_network(int fd, const sockaddr* dst) {
 }
 
 Sys connect_socket(int fd, Address& dst) {
-  if (!lo_routed(dst) && global_ipv6_unreachable(fd, dst.ptr())) {
+  if (!maybe_bind_network(fd, dst.ptr())) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
   }
-  if (!maybe_bind_network(fd, dst.ptr())) {
+  if (!lo_routed(dst) && (!wifi::enabled() || wan_ifindex() != kWanInterfaceIndex) &&
+      global_ipv6_unreachable(fd, dst.ptr())) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
   }
@@ -4042,7 +4054,12 @@ Sys necp_action(const uint64_t* a) {
       if (!state.nclients || g_route_source < 0) refresh_route();
       shm::Hold hold(state.lock);
       uint32_t flags = (wifi::enabled() || state.route.routed()) ? 0x1400u : 0u;
-      if (!wifi::enabled() && state.route.expensive()) flags |= 1;
+      if (wifi::enabled()) {
+        uint32_t en0_ip = 0, en0_mask = 0;
+        if (net_en0_ipv4(&en0_ip, &en0_mask) && en0_ip != 0 && net_addr_expensive(en0_ip)) flags |= 1;
+      } else if (state.route.expensive()) {
+        flags |= 1;
+      }
       uint32_t type = wifi::enabled() ? 3u : state.route.functional_type();
       iface = {"en0", kInterfaceIndex, state.generation, type, 0, flags, 1500};
     } else if (wifi::enabled() && req_index == kWanInterfaceIndex) {
@@ -4340,6 +4357,25 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 bool net_peer_on_wifi_lan(const sockaddr_storage& addr) { return peer_on_wifi_lan(addr); }
 uint32_t net_wan_ipv4_source() { return wan_bound_ipv4_source(); }
+bool net_dns_publisher_alive() { return dns_publisher_alive(); }
+
+bool net_addr_expensive(uint32_t addr) {
+  if (!addr || !dns_publisher_alive()) return false;
+  char file[path::kMax + 32];
+  snprintf(file, sizeof file, "%s/../network-v4", path::root());
+  FILE* f = fopen(file, "rb");
+  if (!f) return false;
+  uint32_t entry[4];
+  bool exp = false;
+  while (fread(entry, sizeof entry, 1, f) == 1) {
+    if (entry[0] != addr) continue;
+    NetworkRoute r{entry[0], entry[1], entry[2], ntohl(entry[3]), true};
+    exp = r.expensive();
+    break;
+  }
+  fclose(f);
+  return exp;
+}
 
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;
@@ -4482,7 +4518,18 @@ int necp_clofork(int fd, int flags) {
   return 0;
 }
 
-void necp_before_fork() { g_net_bind_lock.lock(); g_necp_lock.lock(); g_ctl_lock.lock(); g_meta_lock.lock(); g_stamp_lock.lock(); }
+void necp_before_fork() {
+  g_net_bind_lock.lock();
+  g_necp_lock.lock();
+  g_ctl_lock.lock();
+  g_meta_lock.lock();
+  g_stamp_lock.lock();
+  if (g_has_meta.load(std::memory_order_acquire)) {
+    for (auto& m : g_fd_meta) {
+      if (m) m->may_share_binding.store(true, std::memory_order_release);
+    }
+  }
+}
 void necp_after_fork() { g_stamp_lock.unlock(); g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.unlock(); g_net_bind_lock.unlock(); }
 
 // XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
@@ -4754,8 +4801,11 @@ Sys resolve4(const uint64_t* a) {
   // net-bind.sock (Network.getAllByName) so Private DNS / DoT / VPN DNS are preserved.
   // Only if that bridge is unreachable, fall back to resolve4_linux_dns bound to en1.
   if (wifi::enabled() && wan_ifindex() == kWanInterfaceIndex) {
-    if (!resolve4_via_net_bind(name, a[5], stage, stage_cap, &out_len)) {
-      resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len, /*scoped_wan=*/true);
+    {
+      threads::BlockingGuard bg;
+      if (!resolve4_via_net_bind(name, a[5], stage, stage_cap, &out_len)) {
+        resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len, /*scoped_wan=*/true);
+      }
     }
     if (out_len && !copy_out(a[2], stage, out_len)) return Sys::fail(d::EFAULT_);
     if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
@@ -4948,12 +4998,9 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       bool done;
       if (!e && a[4]) {
         e = lo_route(fd, addr, false, &done);
-        if (!e && !lo_routed(addr)) {
-          if (global_ipv6_unreachable(fd, addr.ptr())) e = d::err(ENETUNREACH);
-          else if (wifi::enabled()) {
-            bind_guard = std::unique_lock<std::mutex>(g_net_bind_lock);
-            if (!maybe_bind_network(fd, addr.ptr())) e = d::err(ENETUNREACH);
-          }
+        if (!e && !lo_routed(addr) && wifi::enabled()) {
+          bind_guard = std::unique_lock<std::mutex>(g_net_bind_lock);
+          if (!maybe_bind_network(fd, addr.ptr())) e = d::err(ENETUNREACH);
         }
       }
       if (!e && is_icmp_v4_fd(fd)) {
