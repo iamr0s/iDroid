@@ -62,6 +62,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private final File file;
     private final File lockFile;
     private final File wifiIfIndexFile;
+    private final File netHandlesFile;
     private final boolean dualNic;
     private RandomAccessFile lockRaf;
     private FileLock publisherLock;
@@ -314,6 +315,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         this.file = new File(home, "network-v4");
         this.lockFile = new File(home, "network-dns.lock");
         this.wifiIfIndexFile = new File(home, "wifi-ifindex");
+        this.netHandlesFile = new File(home, "net-handles");
     }
 
     private void acquireLock() {
@@ -415,6 +417,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             if (task instanceof ResolveTask) ((ResolveTask) task).closeClient();
         }
         wifiIfIndexFile.delete();
+        netHandlesFile.delete();
         releaseLock();
     }
 
@@ -1101,6 +1104,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 }
             }
             writeWifiIfIndex();
+            writeNetHandles();
             writeDns(allProps);
             if (!tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
             WifiLink.refresh();
@@ -1136,6 +1140,37 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 out.write((index + "\n").getBytes(StandardCharsets.US_ASCII));
             }
             if (!tmp.renameTo(wifiIfIndexFile)) tmp.delete();
+        } catch (IOException ignored) {
+            tmp.delete();
+        }
+    }
+
+    private void writeNetHandles() {
+        long en0Handle = 0L;
+        long en1Handle = 0L;
+        synchronized (NetworkLink.class) {
+            if (wifiNetwork != null) {
+                try { en0Handle = wifiNetwork.getNetworkHandle(); } catch (RuntimeException ignored) { }
+            }
+            Network en1 = selectBindNetwork(1);
+            if (en1 != null) {
+                try { en1Handle = en1.getNetworkHandle(); } catch (RuntimeException ignored) { }
+            }
+        }
+        String content = en0Handle + "\n" + en1Handle + "\n";
+        byte[] bytes = content.getBytes(StandardCharsets.US_ASCII);
+        try {
+            if (netHandlesFile.isFile() && java.util.Arrays.equals(bytes, Files.readAllBytes(netHandlesFile.toPath()))) {
+                return;
+            }
+        } catch (IOException ignored) {
+        }
+        File tmp = new File(home, "net-handles.tmp");
+        try {
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(bytes);
+            }
+            if (!tmp.renameTo(netHandlesFile)) tmp.delete();
         } catch (IOException ignored) {
             tmp.delete();
         }
