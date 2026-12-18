@@ -674,6 +674,10 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             return null;
         }
         if (validatedNonWifi != null) {
+            if (defaultNet != null && (wifiNet == null || !defaultNet.equals(wifiNet))
+                    && validatedNonWifi.contains(defaultNet)) {
+                return defaultNet;
+            }
             for (T n : validatedNonWifi) {
                 if (n != null && (wifiNet == null || !n.equals(wifiNet))) return n;
             }
@@ -809,7 +813,9 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                     nonWifiNets,
                     cellularNet,
                     nonWifiNets,
-                    wifiNet);
+                    wifiNet,
+                    wifiValidated,
+                    defaultNet);
             if (primary != null) ordered.add(primary);
             if (validatedVpns != null) {
                 for (T vpn : validatedVpns) {

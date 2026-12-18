@@ -128,6 +128,36 @@ NetIfInfo wifi_if_info() {
     info.mask = r.ipv4_mask ? r.ipv4_mask : htonl(0xffffff00u);
     info.gateway = r.ipv4_gw;
     info.has_default = r.ipv4_gw != 0;
+    return info;
+  }
+  // On IPv6-only Wi-Fi with a stacked 464XLAT (CLAT) address, WifiLink reports
+  // no IPv4 address. Preserve en0's IPv4 lease when Wi-Fi is associated and no
+  // separate WAN interface is eligible for en1.
+  if (r.associated && net_wan_ipv4_source() == 0) {
+    const auto route = network_route();
+    const bool is_clat = (ntohl(route.addr) & 0xFFFFFFF8u) == 0xC0000000u;
+    const bool is_wifi = (route.flags & 2u) != 0;
+    if (route.addr != 0 && (is_clat || is_wifi || !route.published)) {
+      info.addr = route.addr;
+      info.mask = route.mask;
+      info.gateway = route.gateway;
+      info.has_default = (route.flags & 1u) != 0;
+      if (!info.mask) {
+        ifaddrs* list = nullptr;
+        if (!getifaddrs(&list)) {
+          for (auto* i = list; i; i = i->ifa_next) {
+            if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !i->ifa_netmask ||
+                reinterpret_cast<sockaddr_in*>(i->ifa_addr)->sin_addr.s_addr != info.addr) continue;
+            info.mask = reinterpret_cast<sockaddr_in*>(i->ifa_netmask)->sin_addr.s_addr;
+            break;
+          }
+          freeifaddrs(list);
+        }
+      }
+      if (!info.mask) return {};
+      if (!info.gateway) info.gateway = gateway_to(htonl(0xc0000201), info.addr, info.has_default);
+      return info;
+    }
   }
   return info;
 }
@@ -157,12 +187,13 @@ NetIfInfo wan_if_info(uint32_t exclude_addr = 0) {
 
   NetIfInfo info;
   const uint32_t dest = htonl(0xc0000201);
-  // In dual-NIC mode, always require a live confirmed WAN source from the Android
-  // binding bridge. Never fall back to the unbound OS FIB or stale network-v4 records.
+  // In dual-NIC mode, always require a live publisher and confirmed WAN source from the
+  // Android binding bridge. Never fall back to the unbound OS FIB or stale network-v4 records.
+  if (!net_dns_publisher_alive()) return {};
   uint32_t src = net_wan_ipv4_source();
   if (!src || src == exclude_addr) return {};
 
-  if (net_dns_publisher_alive()) {
+  {
     char file[path::kMax + 32];
     snprintf(file, sizeof file, "%s/../network-v4", path::root());
     if (FILE* f = fopen(file, "rb")) {
@@ -410,7 +441,7 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
   const bool dual = wifi::enabled();
   const NetIfInfo en0 = en0_if_info();
   const NetIfInfo en1 = en1_if_info(en0);
-  const bool use_en1 = dual && en1.addr && en1.has_default;
+  const bool use_en1 = dual && en1.addr != 0;
   const NetIfInfo& info = use_en1 ? en1 : en0;
   const uint16_t idx = use_en1 ? 5 : 4;
   std::vector<uint8_t> out;
@@ -715,8 +746,16 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
       uint32_t kind[] = {lo ? 24u : 6u, lo ? 1u : 2u, sub};
       return answer(kind);
     }
-    // The functional classification matches NECP COPY_INTERFACE (1=loopback, 2=wired, 3=Wi-Fi).
-    case 0xc02069adu: return answer(lo ? 1u : ((is_en0 && dual) ? 3u : (is_en1 ? 2u : network_route().functional_type())));  // SIOCGIFFUNCTIONALTYPE
+    // The functional classification matches NECP COPY_INTERFACE (1=loopback, 2=wired, 3=Wi-Fi, 5=cellular, 0=VPN/unknown).
+    case 0xc02069adu: {  // SIOCGIFFUNCTIONALTYPE
+      if (lo) return answer(1u);
+      if (is_en0 && dual) return answer(3u);
+      if (is_en1) {
+        NetIfInfo info = target_info();
+        return answer(info.addr ? net_route_for_ipv4(info.addr).functional_type() : 0u);
+      }
+      return answer(network_route().functional_type());
+    }
     case 0xc02c6938u:  // SIOCGIFMEDIA
     case 0xc02c6948u: {  // SIOCGIFXMEDIA
       if (lo) { *out = Sys::fail(d::ENXIO_); return true; }

@@ -51,10 +51,12 @@ bool synthetic_device(const char* host_path);
 bool is_anonymous_pipe(int fd);
 
 // NECP result readiness and lifetime (bsd_net.cpp) and effective en0/en1 IPv4 (bsd_if.cpp).
+struct NetworkRoute;
 uint32_t net_ipv4_source();
 uint32_t net_wan_ipv4_source();
 bool net_dns_publisher_alive();
 bool net_addr_expensive(uint32_t addr);
+NetworkRoute net_route_for_ipv4(uint32_t addr);
 uint32_t net_wan_ifindex();
 bool net_en0_ipv4(uint32_t* addr, uint32_t* mask);
 void necp_route_event();

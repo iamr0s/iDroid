@@ -134,5 +134,25 @@ public final class NetworkLinkTest {
         check(!unvalidatedVpnOrder.contains("vpn-unvalidated") && !unvalidatedVpnOrder.contains("cell")
                         && unvalidatedVpnOrder.size() == 1 && "wifi".equals(unvalidatedVpnOrder.get(0)),
                 "orderNetworksForWan excludes unvalidated VPN when Wi-Fi is validated");
+
+        // Without Wi-Fi, when cellular is registered before Ethernet and Ethernet becomes Android's
+        // active default, selectEn1Target() and orderNetworksForWan() both pick Ethernet.
+        check("eth".equals(NetworkLink.selectEn1Target(
+                Collections.emptyList(),
+                Collections.emptySet(),
+                Arrays.asList("cell", "eth"),
+                "cell",
+                Arrays.asList("cell", "eth"),
+                null,
+                false,
+                "eth")), "active Ethernet default beats earlier-registered cellular without Wi-Fi");
+        List<String> noWifiEthOrder = NetworkLink.orderNetworksForWan(
+                "eth", null, false, "cell",
+                Arrays.asList("cell", "eth"),
+                Collections.emptyList(),
+                Collections.emptyList(),
+                Collections.emptySet());
+        check(noWifiEthOrder.size() == 2 && "eth".equals(noWifiEthOrder.get(0)) && "cell".equals(noWifiEthOrder.get(1)),
+                "orderNetworksForWan matches selectEn1Target when Ethernet is default without Wi-Fi");
     }
 }

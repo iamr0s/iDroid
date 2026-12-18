@@ -475,7 +475,7 @@ void test_events_and_handover() {
   }
   check(power_events == 1, "one POWER_CHANGED for Android turning Wi-Fi off");
   check(saw_80211_down, "802.11 LINK_CHANGED down emitted when Wi-Fi turns off");
-  check(recv_kev(fd_dl, &msg, 100) && msg.event_code == 2,
+  check(recv_kev(fd_dl, &msg, 100) && msg.event_code == 12,
         "KEV_DL_LINK_OFF takes en0 down when Wi-Fi disconnects");
 
   // Re-associating to Wi-Fi emits 0x21c-byte ASSOC_DONE and KEV_DL_LINK_ON on "en" unit 0.

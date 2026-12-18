@@ -151,6 +151,14 @@ struct IcmpState {
   sockaddr_in peeked_err_peer{};
 };
 
+// Cross-process socket network-binding state shared across fork via MAP_SHARED|MAP_ANONYMOUS.
+struct SharedBinding {
+  shm::Lock lock;
+  std::atomic<uint8_t> net_bound{0};    // 0=unbound, 1=wifi(en0), 2=wan(en1)
+  std::atomic<uint32_t> net_bound_gen{0};
+  std::atomic<uint32_t> bound_if{0};
+};
+
 struct SocketMeta {
   std::atomic<uint8_t> recv_cmsg_mask{0};
   std::atomic<uint8_t> reuse_mask{0};
@@ -163,14 +171,75 @@ struct SocketMeta {
   std::atomic<uint8_t> net_bound{0};  // 0=unbound, 1=wifi(en0), 2=wan(en1)
   std::atomic<uint32_t> net_bound_gen{0};
   std::atomic<bool> may_share_binding{false};
+  SharedBinding* shared_binding{nullptr};  // MAP_SHARED|MAP_ANONYMOUS across fork
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
+  ~SocketMeta() {
+    if (shared_binding) munmap(shared_binding, sizeof(SharedBinding));
+  }
 };
 
 std::mutex g_meta_lock;
 std::mutex g_net_bind_lock;  // outermost lock; serializes bind+send and held across fork
 std::vector<std::shared_ptr<SocketMeta>> g_fd_meta;
 std::atomic<bool> g_has_meta{false};
+
+SharedBinding* alloc_shared_binding_locked(SocketMeta& m) {
+  if (m.shared_binding) return m.shared_binding;
+  void* mem = mmap(nullptr, sizeof(SharedBinding), PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (mem == MAP_FAILED) return nullptr;
+  auto* sb = new (mem) SharedBinding{};
+  sb->net_bound.store(m.net_bound.load(std::memory_order_acquire), std::memory_order_release);
+  sb->net_bound_gen.store(m.net_bound_gen.load(std::memory_order_acquire), std::memory_order_release);
+  sb->bound_if.store(m.bound_if.load(std::memory_order_acquire), std::memory_order_release);
+  m.shared_binding = sb;
+  return sb;
+}
+
+SharedBinding* ensure_shared_binding(SocketMeta& m) {
+  if (m.shared_binding) return m.shared_binding;
+  std::lock_guard<std::mutex> hold(g_meta_lock);
+  return alloc_shared_binding_locked(m);
+}
+
+struct BindHold {
+  std::unique_lock<std::mutex> proc_lock;
+  SharedBinding* sb = nullptr;
+  BindHold() = default;
+  BindHold(int fd, bool lock_proc) {
+    if (lock_proc) proc_lock = std::unique_lock<std::mutex>(g_net_bind_lock);
+    if (wifi::enabled()) {
+      auto meta = std::shared_ptr<SocketMeta>();
+      if (fd >= 0 && fd < kInertBits) {
+        std::lock_guard<std::mutex> hold(g_meta_lock);
+        if (static_cast<size_t>(fd) >= g_fd_meta.size()) g_fd_meta.resize(static_cast<size_t>(fd) + 1);
+        if (!g_fd_meta[fd]) {
+          g_fd_meta[fd] = std::make_shared<SocketMeta>();
+          g_has_meta.store(true, std::memory_order_release);
+        }
+        meta = g_fd_meta[fd];
+        sb = alloc_shared_binding_locked(*meta);
+      }
+      if (sb) sb->lock.lock();
+    }
+  }
+  ~BindHold() {
+    if (sb) sb->lock.unlock();
+  }
+  BindHold(const BindHold&) = delete;
+  BindHold& operator=(const BindHold&) = delete;
+  BindHold(BindHold&& o) noexcept : proc_lock(std::move(o.proc_lock)), sb(o.sb) { o.sb = nullptr; }
+  BindHold& operator=(BindHold&& o) noexcept {
+    if (this != &o) {
+      if (sb) sb->lock.unlock();
+      proc_lock = std::move(o.proc_lock);
+      sb = o.sb;
+      o.sb = nullptr;
+    }
+    return *this;
+  }
+};
 
 std::shared_ptr<SocketMeta> socket_meta(int fd, bool create) {
   if (fd < 0 || fd >= kInertBits) return nullptr;
@@ -854,7 +923,49 @@ uint32_t default_host_ifindex() {
     if (net_en0_ipv4(&en0_ip, &en0_mask) && en0_ip != 0) {
       if (uint32_t idx = host_ifindex_for_ipv4(en0_ip); idx > 1) return idx;
     }
-    return 0;
+    // IPv6-only Wi-Fi has no IPv4 address on en0. Resolve wlan0 from published
+    // Wi-Fi metadata or sysfs wireless marker instead of returning 0.
+    {
+      char v4_path[path::kMax + 32];
+      snprintf(v4_path, sizeof v4_path, "%s/../network-v4", path::root());
+      if (FILE* f = fopen(v4_path, "rb")) {
+        uint32_t rec[4];
+        while (fread(rec, sizeof rec, 1, f) == 1) {
+          uint32_t fl = ntohl(rec[3]);
+          if ((fl & 4u) && (fl & 2u)) {
+            uint32_t idx = fl >> 8;
+            char name[IF_NAMESIZE]{};
+            if (idx > 1 && if_indextoname(idx, name)) {
+              fclose(f);
+              return idx;
+            }
+          }
+        }
+        fclose(f);
+      }
+    }
+    ifaddrs* list = nullptr;
+    uint32_t wifi_idx = 0;
+    if (getifaddrs(&list) == 0 && list) {
+      for (ifaddrs* it = list; it; it = it->ifa_next) {
+        if (!it->ifa_name || !it->ifa_addr || !(it->ifa_flags & IFF_UP) ||
+            (it->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)))
+          continue;
+        char sys_path[128];
+        snprintf(sys_path, sizeof sys_path, "/sys/class/net/%s/wireless", it->ifa_name);
+        bool is_wifi = access(sys_path, F_OK) == 0;
+        if (!is_wifi) {
+          snprintf(sys_path, sizeof sys_path, "/sys/class/net/%s/phy80211", it->ifa_name);
+          is_wifi = access(sys_path, F_OK) == 0;
+        }
+        if (is_wifi) {
+          uint32_t idx = if_nametoindex(it->ifa_name);
+          if (idx > 1) { wifi_idx = idx; break; }
+        }
+      }
+      freeifaddrs(list);
+    }
+    return wifi_idx;
   }
   uint32_t best = 0, fallback_p2p = 0;
   const uint32_t src4 = net_ipv4_source();
@@ -2262,7 +2373,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   msg.msg_iov = h.iov;
   msg.msg_iovlen = h.count;
   Address peer;
-  std::unique_lock<std::mutex> bind_guard;
+  BindHold bind_guard;
   if (h.name) {
     if (receive) {
       if (!vm::range_in_guest(h.name, std::min(h.name_len, kAddressMax))) return Sys::fail(d::EFAULT_);
@@ -2272,7 +2383,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       bool done;
       if (int e2 = lo_route(fd, peer, false, &done)) return Sys::fail(e2);
       if (!receive && !lo_routed(peer) && wifi::enabled()) {
-        bind_guard = std::unique_lock<std::mutex>(g_net_bind_lock);
+        bind_guard = BindHold(fd, true);
         if (!maybe_bind_network(fd, peer.ptr())) return Sys::fail(d::err(ENETUNREACH));
       }
     }
@@ -2694,8 +2805,16 @@ uint32_t current_wan_route_gen() {
   return g_wan_route_gen.load(std::memory_order_acquire);
 }
 
+bool dns_publisher_alive();
+
 uint32_t wan_ifindex() {
   if (!wifi::enabled()) return kInterfaceIndex;
+  if (!dns_publisher_alive()) {
+    std::lock_guard<std::mutex> lock(g_stamp_lock);
+    g_cached_wan_ifindex_valid = false;
+    g_cached_wan_src_valid = false;
+    return kInterfaceIndex;
+  }
   const uint32_t gen = current_wan_route_gen();
   uint32_t en0_ip = 0, en0_mask = 0;
   (void)net_en0_ipv4(&en0_ip, &en0_mask);
@@ -2756,6 +2875,11 @@ bool bind_socket_via_host(int fd, uint8_t sel) {
     ok = recv(sock, &ack, 1, 0) == 1 && ack == 0;
   }
   close(sock);
+  if (!ok && sel == 1) {
+    std::lock_guard<std::mutex> lock(g_stamp_lock);
+    g_cached_wan_src_valid = false;
+    g_cached_wan_ifindex_valid = false;
+  }
   return ok;
 }
 
@@ -2772,7 +2896,30 @@ bool maybe_bind_network(int fd, const sockaddr* dst) {
   if (loopback(ss)) return true;
 
   auto meta = socket_meta(fd, true);
-  uint32_t explicit_if = meta ? meta->bound_if.load(std::memory_order_acquire) : 0;
+  SharedBinding* sb = meta ? ensure_shared_binding(*meta) : nullptr;
+  auto get_bound_if = [&] {
+    return sb ? sb->bound_if.load(std::memory_order_acquire)
+              : (meta ? meta->bound_if.load(std::memory_order_acquire) : 0u);
+  };
+  auto get_net_bound = [&] {
+    return sb ? sb->net_bound.load(std::memory_order_acquire)
+              : (meta ? meta->net_bound.load(std::memory_order_acquire) : uint8_t{0});
+  };
+  auto get_net_bound_gen = [&] {
+    return sb ? sb->net_bound_gen.load(std::memory_order_acquire)
+              : (meta ? meta->net_bound_gen.load(std::memory_order_acquire) : 0u);
+  };
+  auto set_net_bound = [&](uint8_t b, uint32_t g) {
+    if (sb) {
+      sb->net_bound.store(b, std::memory_order_release);
+      sb->net_bound_gen.store(g, std::memory_order_release);
+    }
+    if (meta) {
+      meta->net_bound.store(b, std::memory_order_release);
+      meta->net_bound_gen.store(g, std::memory_order_release);
+    }
+  };
+  uint32_t explicit_if = get_bound_if();
   uint8_t want = 0;  // 0=default/unbound, 1=wifi(en0), 2=wan(en1)
   if (explicit_if == 1) return true;
   if (explicit_if == kInterfaceIndex) {
@@ -2784,29 +2931,26 @@ bool maybe_bind_network(int fd, const sockaddr* dst) {
   } else if (wan_ifindex() == kWanInterfaceIndex) {
     want = 2;
   } else {
-    if (meta && meta->net_bound.load(std::memory_order_acquire) != 0) {
+    if (get_net_bound() != 0) {
       if (!unbind_socket_network(fd)) return false;
-      meta->net_bound.store(0, std::memory_order_release);
-      meta->net_bound_gen.store(0, std::memory_order_release);
+      set_net_bound(0, 0);
     }
     return true;
   }
 
   const uint32_t cur_gen = current_wan_route_gen();
-  const bool shared = meta && meta->may_share_binding.load(std::memory_order_acquire);
-  if (meta && !shared && meta->net_bound.load(std::memory_order_acquire) == want &&
-      meta->net_bound_gen.load(std::memory_order_acquire) == cur_gen) return true;
+  const bool shared_without_ipc = !sb && meta && meta->may_share_binding.load(std::memory_order_acquire);
+  if (meta && !shared_without_ipc && get_net_bound() == want &&
+      get_net_bound_gen() == cur_gen) return true;
   if (bind_socket_via_host(fd, want == 2 ? 1 : 0)) {
-    if (meta) {
-      meta->net_bound.store(want, std::memory_order_release);
-      meta->net_bound_gen.store(cur_gen, std::memory_order_release);
-    }
+    set_net_bound(want, cur_gen);
     return true;
   }
   return false;
 }
 
 Sys connect_socket(int fd, Address& dst) {
+  BindHold bind_guard(fd, false);
   if (!maybe_bind_network(fd, dst.ptr())) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
@@ -2831,37 +2975,47 @@ Sys set_bound_if_option(int fd, uint64_t val_addr, uint64_t val_len) {
   if (val_len < sizeof idx) return Sys::fail(d::EINVAL_);
   if (!copy_in(&idx, val_addr, sizeof idx)) return Sys::fail(d::EFAULT_);
   if (idx != 0 && !valid_guest_ifindex(idx)) return Sys::fail(d::ENXIO_);
-  std::lock_guard<std::mutex> bind_guard(g_net_bind_lock);
+  BindHold bind_guard(fd, true);
   auto m = socket_meta(fd, true);
-  if (idx == 0) {
-    if (m && m->net_bound.load(std::memory_order_acquire) != 0) {
-      if (!unbind_socket_network(fd)) return Sys::fail(d::err(ENETUNREACH));
+  SharedBinding* sb = bind_guard.sb;
+  auto set_all = [&](uint32_t bif, uint8_t nb, uint32_t ng) {
+    if (sb) {
+      sb->bound_if.store(bif, std::memory_order_release);
+      sb->net_bound.store(nb, std::memory_order_release);
+      sb->net_bound_gen.store(ng, std::memory_order_release);
     }
     if (m) {
-      m->bound_if.store(0, std::memory_order_release);
-      m->net_bound.store(0, std::memory_order_release);
-      m->net_bound_gen.store(0, std::memory_order_release);
+      m->bound_if.store(bif, std::memory_order_release);
+      m->net_bound.store(nb, std::memory_order_release);
+      m->net_bound_gen.store(ng, std::memory_order_release);
     }
+  };
+  auto is_bound = [&] {
+    return (sb ? sb->net_bound.load(std::memory_order_acquire)
+               : (m ? m->net_bound.load(std::memory_order_acquire) : uint8_t{0})) != 0;
+  };
+  if (idx == 0) {
+    if (is_bound()) {
+      if (!unbind_socket_network(fd)) return Sys::fail(d::err(ENETUNREACH));
+    }
+    set_all(0, 0, 0);
     return Sys::ok();
   }
   if (wifi::enabled() && (idx == kInterfaceIndex || idx == kWanInterfaceIndex)) {
     const uint32_t cur_gen = current_wan_route_gen();
     if (!bind_socket_via_host(fd, idx == kWanInterfaceIndex ? 1 : 0))
       return Sys::fail(d::err(ENETUNREACH));
-    if (m) {
-      m->bound_if.store(idx, std::memory_order_release);
-      m->net_bound.store(idx == kWanInterfaceIndex ? 2 : 1, std::memory_order_release);
-      m->net_bound_gen.store(cur_gen, std::memory_order_release);
-    }
+    set_all(idx, idx == kWanInterfaceIndex ? 2 : 1, cur_gen);
     return Sys::ok();
   }
   if (m) {
-    if (m->net_bound.load(std::memory_order_acquire) != 0) {
+    if (is_bound()) {
       if (!unbind_socket_network(fd)) return Sys::fail(d::err(ENETUNREACH));
-      m->net_bound.store(0, std::memory_order_release);
-      m->net_bound_gen.store(0, std::memory_order_release);
+      set_all(idx, 0, 0);
+    } else {
+      if (sb) sb->bound_if.store(idx, std::memory_order_release);
+      m->bound_if.store(idx, std::memory_order_release);
     }
-    m->bound_if.store(idx, std::memory_order_release);
   }
   return Sys::ok();
 }
@@ -3653,7 +3807,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     } else {
       // Network.framework associates a connected socket with its NECP path.
       auto m = socket_meta(fd, false);
-      uint32_t bif = m ? m->bound_if.load(std::memory_order_acquire) : 0;
+      uint32_t bif = m ? (m->shared_binding ? m->shared_binding->bound_if.load(std::memory_order_acquire)
+                                            : m->bound_if.load(std::memory_order_acquire))
+                       : 0;
       if (bif != 0) {
         value = static_cast<int>(bif);
       } else {
@@ -3771,6 +3927,12 @@ bool dns_publisher_alive() {
 // source prefix 192.0.0.0/29.
 uint32_t wan_bound_ipv4_source(bool force_refresh = false) {
   if (!wifi::enabled()) return net_ipv4_source();
+  if (!dns_publisher_alive()) {
+    std::lock_guard<std::mutex> lock(g_stamp_lock);
+    g_cached_wan_src_valid = false;
+    g_cached_wan_ifindex_valid = false;
+    return 0;
+  }
   const uint32_t gen = current_wan_route_gen();
   if (!force_refresh) {
     std::lock_guard<std::mutex> lock(g_stamp_lock);
@@ -3816,7 +3978,19 @@ uint32_t wan_bound_ipv4_source(bool force_refresh = false) {
 }
 
 bool network_v4_matches_source() {
-  uint32_t src = wan_bound_ipv4_source();
+  uint32_t src = 0;
+  if (wifi::enabled()) {
+    src = wan_bound_ipv4_source();
+    if (src == 0) {
+      // Ordinary validated Wi-Fi has no separate en1 WAN target; validate DNS
+      // against en0 (or the default/CLAT IPv4 source) instead of dropping it.
+      uint32_t en0_mask = 0;
+      (void)net_en0_ipv4(&src, &en0_mask);
+      if (src == 0) src = net_ipv4_source();
+    }
+  } else {
+    src = net_ipv4_source();
+  }
   if (src == 0) return false;
   char v4_path[path::kMax + 32];
   snprintf(v4_path, sizeof v4_path, "%s/../network-v4", path::root());
@@ -4091,9 +4265,14 @@ Sys necp_action(const uint64_t* a) {
       auto& state = *owner->state;
       if (!state.nclients || g_route_source < 0) refresh_route();
       shm::Hold hold(state.lock);
-      uint32_t flags = state.route.routed() ? 0x1400u : 0u;
-      if (state.route.expensive()) flags |= 1;
-      iface = {"en1", kWanInterfaceIndex, state.generation, 2u, 0, flags, 1500};
+      uint32_t en0_ip = 0, en0_mask = 0;
+      (void)net_en0_ipv4(&en0_ip, &en0_mask);
+      uint32_t en1_ip = (wan_ifindex() == kWanInterfaceIndex) ? wan_bound_ipv4_source() : 0;
+      if (en1_ip == en0_ip) en1_ip = 0;
+      NetworkRoute en1_route = en1_ip ? net_route_for_ipv4(en1_ip) : NetworkRoute{};
+      uint32_t flags = en1_route.routed() ? 0x1400u : 0u;
+      if (en1_route.expensive()) flags |= 1;
+      iface = {"en1", kWanInterfaceIndex, state.generation, en1_route.functional_type(), 0, flags, 1500};
     }
     else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
     else return Sys::fail(d::ENOENT_);
@@ -4384,22 +4563,26 @@ bool net_peer_on_wifi_lan(const sockaddr_storage& addr) { return peer_on_wifi_la
 uint32_t net_wan_ipv4_source() { return wan_bound_ipv4_source(); }
 bool net_dns_publisher_alive() { return dns_publisher_alive(); }
 
-bool net_addr_expensive(uint32_t addr) {
-  if (!addr || !dns_publisher_alive()) return false;
+NetworkRoute net_route_for_ipv4(uint32_t addr) {
+  if (!addr) return {};
+  NetworkRoute out{addr};
+  if (!dns_publisher_alive()) return out;
   char file[path::kMax + 32];
   snprintf(file, sizeof file, "%s/../network-v4", path::root());
   FILE* f = fopen(file, "rb");
-  if (!f) return false;
+  if (!f) return out;
   uint32_t entry[4];
-  bool exp = false;
   while (fread(entry, sizeof entry, 1, f) == 1) {
     if (entry[0] != addr) continue;
-    NetworkRoute r{entry[0], entry[1], entry[2], ntohl(entry[3]), true};
-    exp = r.expensive();
+    out = NetworkRoute{entry[0], entry[1], entry[2], ntohl(entry[3]), true};
     break;
   }
   fclose(f);
-  return exp;
+  return out;
+}
+
+bool net_addr_expensive(uint32_t addr) {
+  return net_route_for_ipv4(addr).expensive();
 }
 
 bool net_route_fd(int fd) {
@@ -4551,7 +4734,9 @@ void necp_before_fork() {
   g_stamp_lock.lock();
   if (g_has_meta.load(std::memory_order_acquire)) {
     for (auto& m : g_fd_meta) {
-      if (m) m->may_share_binding.store(true, std::memory_order_release);
+      if (!m) continue;
+      if (wifi::enabled()) (void)alloc_shared_binding_locked(*m);
+      m->may_share_binding.store(true, std::memory_order_release);
     }
   }
 }
@@ -4563,7 +4748,7 @@ void necp_reset(NecpReset how) {
   if (how == NecpReset::Fork && g_has_meta.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> hold(g_meta_lock);
     for (auto& m : g_fd_meta) {
-      if (!m) continue;
+      if (!m || m->shared_binding) continue;
       m->net_bound.store(0, std::memory_order_release);
       m->net_bound_gen.store(0, std::memory_order_release);
     }
@@ -4898,7 +5083,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
       if ((ep.srcif && !valid_guest_ifindex(ep.srcif)) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       if (ep.srcif == kInterfaceIndex || ep.srcif == kWanInterfaceIndex) {
-        if (auto m = socket_meta(fd, true)) m->bound_if.store(ep.srcif, std::memory_order_release);
+        if (auto m = socket_meta(fd, true)) {
+          m->bound_if.store(ep.srcif, std::memory_order_release);
+          if (auto* sb = ensure_shared_binding(*m))
+            sb->bound_if.store(ep.srcif, std::memory_order_release);
+        }
       }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
@@ -5019,12 +5208,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       Address addr;
       int e = a[4] ? addr.read(a[4], a[5]) : 0;
-      std::unique_lock<std::mutex> bind_guard;
+      BindHold bind_guard;
       bool done;
       if (!e && a[4]) {
         e = lo_route(fd, addr, false, &done);
         if (!e && !lo_routed(addr) && wifi::enabled()) {
-          bind_guard = std::unique_lock<std::mutex>(g_net_bind_lock);
+          bind_guard = BindHold(fd, true);
           if (!maybe_bind_network(fd, addr.ptr())) e = d::err(ENETUNREACH);
         }
       }

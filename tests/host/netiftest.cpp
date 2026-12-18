@@ -19,6 +19,7 @@ namespace idroid::path { const char* root() { return "/"; } size_t root_len() { 
 namespace idroid::trap {
 static NetworkRoute fixture;
 NetworkRoute network_route() { return fixture; }
+NetworkRoute net_route_for_ipv4(uint32_t) { return fixture; }
 uint32_t net_wan_ipv4_source() { return 0; }
 bool net_dns_publisher_alive() { return false; }
 bool net_addr_expensive(uint32_t) { return false; }
