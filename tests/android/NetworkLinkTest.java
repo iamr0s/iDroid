@@ -154,5 +154,28 @@ public final class NetworkLinkTest {
                 Collections.emptySet());
         check(noWifiEthOrder.size() == 2 && "eth".equals(noWifiEthOrder.get(0)) && "cell".equals(noWifiEthOrder.get(1)),
                 "orderNetworksForWan matches selectEn1Target when Ethernet is default without Wi-Fi");
+
+        // Finding #3: without Wi-Fi, an unvalidated Ethernet default must NOT precede
+        // validated cellular in WAN DNS/route publication.
+        List<String> unvalEthOrder = NetworkLink.orderNetworksForWan(
+                "eth-unval", null, false, "cell",
+                Collections.singletonList("cell"),
+                Collections.emptyList(), Collections.emptyList(), Collections.emptySet());
+        check(unvalEthOrder.size() == 2 && "cell".equals(unvalEthOrder.get(0))
+                && "eth-unval".equals(unvalEthOrder.get(1)),
+                "validated cellular must precede unvalidated Ethernet default when Wi-Fi absent: "
+                        + unvalEthOrder);
+
+        // Finding #4: deterministic Wi-Fi candidate selection shared with WifiLink.
+        java.util.LinkedHashMap<String, Boolean> wifiCands = new java.util.LinkedHashMap<>();
+        wifiCands.put("ap-val", true);
+        wifiCands.put("ap-car", false);
+        check("ap-car".equals(NetworkLink.selectWifiCandidate(wifiCands, "ap-car")),
+                "active Wi-Fi candidate should be selected");
+        check("ap-val".equals(NetworkLink.selectWifiCandidate(wifiCands, "cell")),
+                "validated Wi-Fi candidate should beat unvalidated fallback");
+        wifiCands.remove("ap-val");
+        check("ap-car".equals(NetworkLink.selectWifiCandidate(wifiCands, "cell")),
+                "remaining Wi-Fi candidate must stay selected after losing another AP");
     }
 }

@@ -205,12 +205,12 @@ SharedBinding* ensure_shared_binding(SocketMeta& m) {
 
 struct BindHold {
   std::unique_lock<std::mutex> proc_lock;
+  std::shared_ptr<SocketMeta> meta;
   SharedBinding* sb = nullptr;
   BindHold() = default;
   BindHold(int fd, bool lock_proc) {
     if (lock_proc) proc_lock = std::unique_lock<std::mutex>(g_net_bind_lock);
     if (wifi::enabled()) {
-      auto meta = std::shared_ptr<SocketMeta>();
       if (fd >= 0 && fd < kInertBits) {
         std::lock_guard<std::mutex> hold(g_meta_lock);
         if (static_cast<size_t>(fd) >= g_fd_meta.size()) g_fd_meta.resize(static_cast<size_t>(fd) + 1);
@@ -229,11 +229,15 @@ struct BindHold {
   }
   BindHold(const BindHold&) = delete;
   BindHold& operator=(const BindHold&) = delete;
-  BindHold(BindHold&& o) noexcept : proc_lock(std::move(o.proc_lock)), sb(o.sb) { o.sb = nullptr; }
+  BindHold(BindHold&& o) noexcept
+      : proc_lock(std::move(o.proc_lock)), meta(std::move(o.meta)), sb(o.sb) {
+    o.sb = nullptr;
+  }
   BindHold& operator=(BindHold&& o) noexcept {
     if (this != &o) {
       if (sb) sb->lock.unlock();
       proc_lock = std::move(o.proc_lock);
+      meta = std::move(o.meta);
       sb = o.sb;
       o.sb = nullptr;
     }
@@ -919,6 +923,24 @@ uint32_t host_ifindex_for_ipv4(uint32_t addr_be);
 
 uint32_t default_host_ifindex() {
   if (wifi::enabled()) {
+    // Prefer the physical Wi-Fi interface index published by NetworkLink so
+    // stacked CLAT IPv4 translators (v4-wlan0) never hijack en0 IPv6 discovery
+    // or link-local scope translation.
+    {
+      char if_path[path::kMax + 32];
+      snprintf(if_path, sizeof if_path, "%s/../wifi-ifindex", path::root());
+      if (FILE* f = fopen(if_path, "r")) {
+        unsigned long idx = 0;
+        if (fscanf(f, "%lu", &idx) == 1 && idx > 1 && idx <= UINT32_MAX) {
+          char name[IF_NAMESIZE]{};
+          if (if_indextoname(static_cast<unsigned int>(idx), name)) {
+            fclose(f);
+            return static_cast<uint32_t>(idx);
+          }
+        }
+        fclose(f);
+      }
+    }
     uint32_t en0_ip = 0, en0_mask = 0;
     if (net_en0_ipv4(&en0_ip, &en0_mask) && en0_ip != 0) {
       if (uint32_t idx = host_ifindex_for_ipv4(en0_ip); idx > 1) return idx;
@@ -2328,7 +2350,8 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
 }
 
 bool global_ipv6_unreachable(int fd, const sockaddr* sa);
-bool maybe_bind_network(int fd, const sockaddr* dst);
+bool maybe_bind_network(int fd, const sockaddr* dst, const std::shared_ptr<SocketMeta>& held_meta = nullptr);
+bool maybe_bind_connected_dgram(int fd, BindHold& bind_guard);
 
 // Preserve ENETUNREACH on failed sends to unreachable global IPv6 destinations without
 // probing on the successful fast path.
@@ -2384,11 +2407,13 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       if (int e2 = lo_route(fd, peer, false, &done)) return Sys::fail(e2);
       if (!receive && !lo_routed(peer) && wifi::enabled()) {
         bind_guard = BindHold(fd, true);
-        if (!maybe_bind_network(fd, peer.ptr())) return Sys::fail(d::err(ENETUNREACH));
+        if (!maybe_bind_network(fd, peer.ptr(), bind_guard.meta)) return Sys::fail(d::err(ENETUNREACH));
       }
     }
     msg.msg_name = peer.ptr();
     msg.msg_namelen = peer.len;
+  } else if (!receive && wifi::enabled()) {
+    if (!maybe_bind_connected_dgram(fd, bind_guard)) return Sys::fail(d::err(ENETUNREACH));
   }
   std::vector<uint8_t> control;
   if (!receive) {
@@ -2753,6 +2778,8 @@ uint32_t g_cached_wan_ifindex_en0_ip = 0;
 uint32_t g_cached_wan_ifindex_en0_mask = 0;
 uint32_t g_cached_wan_ifindex = 0;
 bool g_cached_wan_ifindex_valid = false;
+int64_t g_wan_ifindex_retry_after_ms = 0;
+std::atomic<bool> g_last_wan_probe_transient_fail{false};
 uint32_t g_cached_wan_src_gen = 0;
 uint32_t g_cached_wan_src = 0;
 bool g_cached_wan_src_valid = false;
@@ -2807,24 +2834,37 @@ uint32_t current_wan_route_gen() {
 
 bool dns_publisher_alive();
 
+static int64_t monotonic_now_ms() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
+
 uint32_t wan_ifindex() {
   if (!wifi::enabled()) return kInterfaceIndex;
   if (!dns_publisher_alive()) {
     std::lock_guard<std::mutex> lock(g_stamp_lock);
     g_cached_wan_ifindex_valid = false;
     g_cached_wan_src_valid = false;
+    g_wan_ifindex_retry_after_ms = 0;
     return kInterfaceIndex;
   }
   const uint32_t gen = current_wan_route_gen();
   uint32_t en0_ip = 0, en0_mask = 0;
   (void)net_en0_ipv4(&en0_ip, &en0_mask);
+  const int64_t now_ms = monotonic_now_ms();
   {
     std::lock_guard<std::mutex> lock(g_stamp_lock);
     if (g_cached_wan_ifindex_valid && g_cached_wan_ifindex_gen == gen &&
-        g_cached_wan_ifindex_en0_ip == en0_ip && g_cached_wan_ifindex_en0_mask == en0_mask)
-      return g_cached_wan_ifindex;
+        g_cached_wan_ifindex_en0_ip == en0_ip && g_cached_wan_ifindex_en0_mask == en0_mask) {
+      if (g_cached_wan_ifindex == kWanInterfaceIndex || now_ms < g_wan_ifindex_retry_after_ms) {
+        return g_cached_wan_ifindex;
+      }
+    }
   }
+  g_last_wan_probe_transient_fail.store(false, std::memory_order_release);
   const uint32_t idx = net_wan_ifindex();
+  const bool transient = g_last_wan_probe_transient_fail.load(std::memory_order_acquire);
   uint32_t en0_ip_after = 0, en0_mask_after = 0;
   (void)net_en0_ipv4(&en0_ip_after, &en0_mask_after);
   {
@@ -2836,6 +2876,10 @@ uint32_t wan_ifindex() {
       g_cached_wan_ifindex_en0_mask = en0_mask;
       g_cached_wan_ifindex = idx;
       g_cached_wan_ifindex_valid = true;
+      // Do not permanently cache en0 when the probe failed or timed out; retry with bounded backoff.
+      g_wan_ifindex_retry_after_ms = (idx == kWanInterfaceIndex)
+                                         ? 0
+                                         : (monotonic_now_ms() + (transient ? 1000 : 5000));
     }
   }
   return idx;
@@ -2855,6 +2899,7 @@ bool bind_socket_via_host(int fd, uint8_t sel) {
       connect(sock, reinterpret_cast<sockaddr*>(&addr),
               static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + n + 1)) < 0) {
     close(sock);
+    if (sel == 1) g_last_wan_probe_transient_fail.store(true, std::memory_order_release);
     return false;
   }
   iovec iov{&sel, 1};
@@ -2869,16 +2914,27 @@ bool bind_socket_via_host(int fd, uint8_t sel) {
   c->cmsg_type = SCM_RIGHTS;
   c->cmsg_len = CMSG_LEN(sizeof(int));
   memcpy(CMSG_DATA(c), &fd, sizeof(int));
+  bool transient_fail = false;
   bool ok = sendmsg(sock, &msg, MSG_NOSIGNAL) == 1;
-  if (ok) {
+  if (!ok) {
+    transient_fail = true;
+  } else {
     uint8_t ack = 1;
-    ok = recv(sock, &ack, 1, 0) == 1 && ack == 0;
+    ssize_t rn = recv(sock, &ack, 1, 0);
+    if (rn != 1) {
+      transient_fail = true;
+      ok = false;
+    } else {
+      ok = (ack == 0);
+    }
   }
   close(sock);
   if (!ok && sel == 1) {
+    g_last_wan_probe_transient_fail.store(transient_fail, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_stamp_lock);
     g_cached_wan_src_valid = false;
     g_cached_wan_ifindex_valid = false;
+    g_wan_ifindex_retry_after_ms = 0;
   }
   return ok;
 }
@@ -2887,7 +2943,7 @@ bool unbind_socket_network(int fd) {
   return bind_socket_via_host(fd, 3);
 }
 
-bool maybe_bind_network(int fd, const sockaddr* dst) {
+bool maybe_bind_network(int fd, const sockaddr* dst, const std::shared_ptr<SocketMeta>& held_meta) {
   if (!wifi::enabled() || !dst) return true;
   if (dst->sa_family != AF_INET && dst->sa_family != AF_INET6) return true;
   sockaddr_storage ss{};
@@ -2895,7 +2951,7 @@ bool maybe_bind_network(int fd, const sockaddr* dst) {
   else memcpy(&ss, dst, sizeof(sockaddr_in6));
   if (loopback(ss)) return true;
 
-  auto meta = socket_meta(fd, true);
+  auto meta = held_meta ? held_meta : socket_meta(fd, true);
   SharedBinding* sb = meta ? ensure_shared_binding(*meta) : nullptr;
   auto get_bound_if = [&] {
     return sb ? sb->bound_if.load(std::memory_order_acquire)
@@ -2949,9 +3005,25 @@ bool maybe_bind_network(int fd, const sockaddr* dst) {
   return false;
 }
 
+bool maybe_bind_connected_dgram(int fd, BindHold& bind_guard) {
+  if (!wifi::enabled()) return true;
+  int stype = 0;
+  socklen_t slen = sizeof stype;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0 || stype != SOCK_DGRAM)
+    return true;
+  sockaddr_storage peer{};
+  socklen_t plen = sizeof peer;
+  if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &plen) != 0)
+    return true;
+  if (peer.ss_family != AF_INET && peer.ss_family != AF_INET6)
+    return true;
+  bind_guard = BindHold(fd, true);
+  return maybe_bind_network(fd, reinterpret_cast<const sockaddr*>(&peer), bind_guard.meta);
+}
+
 Sys connect_socket(int fd, Address& dst) {
   BindHold bind_guard(fd, false);
-  if (!maybe_bind_network(fd, dst.ptr())) {
+  if (!maybe_bind_network(fd, dst.ptr(), bind_guard.meta)) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
   }
@@ -2976,7 +3048,7 @@ Sys set_bound_if_option(int fd, uint64_t val_addr, uint64_t val_len) {
   if (!copy_in(&idx, val_addr, sizeof idx)) return Sys::fail(d::EFAULT_);
   if (idx != 0 && !valid_guest_ifindex(idx)) return Sys::fail(d::ENXIO_);
   BindHold bind_guard(fd, true);
-  auto m = socket_meta(fd, true);
+  auto m = bind_guard.meta ? bind_guard.meta : socket_meta(fd, true);
   SharedBinding* sb = bind_guard.sb;
   auto set_all = [&](uint32_t bif, uint8_t nb, uint32_t ng) {
     if (sb) {
@@ -3565,7 +3637,18 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         policy = true;
         break;
       case 25:  // Darwin IP_BOUND_IF
-        if (get) { policy = true; break; }
+        if (get) {
+          if (wifi::enabled()) {
+            auto m = socket_meta(fd, false);
+            int val = static_cast<int>(m ? (m->shared_binding
+                                                ? m->shared_binding->bound_if.load(std::memory_order_acquire)
+                                                : m->bound_if.load(std::memory_order_acquire))
+                                         : 0u);
+            return option_result(a, val);
+          }
+          policy = true;
+          break;
+        }
         return set_bound_if_option(fd, a[3], a[4]);
       case 80:  // Darwin MCAST_JOIN_GROUP
       case 81:  // Darwin MCAST_LEAVE_GROUP
@@ -3671,7 +3754,18 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         policy = true;
         break;
       case 125:  // Darwin IPV6_BOUND_IF
-        if (get) { policy = true; break; }
+        if (get) {
+          if (wifi::enabled()) {
+            auto m = socket_meta(fd, false);
+            int val = static_cast<int>(m ? (m->shared_binding
+                                                ? m->shared_binding->bound_if.load(std::memory_order_acquire)
+                                                : m->bound_if.load(std::memory_order_acquire))
+                                         : 0u);
+            return option_result(a, val);
+          }
+          policy = true;
+          break;
+        }
         return set_bound_if_option(fd, a[3], a[4]);
       case kDarwinIpv62292PktInfo:
       case kDarwinIpv6RecvPktInfo:
@@ -4599,6 +4693,9 @@ bool net_route_fd(int fd) {
 // write and writev are sends too. Keep the whole vector in one datagram and
 // leave the descriptor's blocking mode alone for reads and other holders.
 Sys net_dgram_write(int fd, iovec* iov, int count) {
+  BindHold bind_guard;
+  if (wifi::enabled() && !maybe_bind_connected_dgram(fd, bind_guard))
+    return Sys::fail(d::err(ENETUNREACH));
   msghdr msg{};
   msg.msg_iov = iov;
   msg.msg_iovlen = count;
@@ -5214,8 +5311,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         e = lo_route(fd, addr, false, &done);
         if (!e && !lo_routed(addr) && wifi::enabled()) {
           bind_guard = BindHold(fd, true);
-          if (!maybe_bind_network(fd, addr.ptr())) e = d::err(ENETUNREACH);
+          if (!maybe_bind_network(fd, addr.ptr(), bind_guard.meta)) e = d::err(ENETUNREACH);
         }
+      } else if (!e && !a[4] && wifi::enabled()) {
+        if (!maybe_bind_connected_dgram(fd, bind_guard)) e = d::err(ENETUNREACH);
       }
       if (!e && is_icmp_v4_fd(fd)) {
         if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }

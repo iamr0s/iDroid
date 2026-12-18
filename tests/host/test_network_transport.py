@@ -15,15 +15,21 @@ STUBS.update({
     """,
     "android.net.NetworkCapabilities": """
         public static final int TRANSPORT_WIFI=1, TRANSPORT_CELLULAR=0, TRANSPORT_ETHERNET=3, TRANSPORT_VPN=4;
+        public static final int NET_CAPABILITY_INTERNET=12, NET_CAPABILITY_VALIDATED=16;
         public static final int NET_CAPABILITY_NOT_VPN=15, NET_CAPABILITY_NOT_METERED=11,
                                 NET_CAPABILITY_TEMPORARILY_NOT_METERED=25;
         public int transports;
         public boolean metered, temporary, vpn;
+        public boolean internet=true, validated=true;
         public NetworkCapabilities(int bits) { transports=bits; }
         public boolean hasTransport(int t) { return (transports & (1<<t)) != 0; }
         public boolean hasCapability(int c) {
-            return c==NET_CAPABILITY_NOT_VPN ? !vpn :
-                   c==NET_CAPABILITY_NOT_METERED ? !metered : temporary;
+            if (c==NET_CAPABILITY_NOT_VPN) return !vpn;
+            if (c==NET_CAPABILITY_NOT_METERED) return !metered;
+            if (c==NET_CAPABILITY_TEMPORARILY_NOT_METERED) return temporary;
+            if (c==NET_CAPABILITY_INTERNET) return internet;
+            if (c==NET_CAPABILITY_VALIDATED) return validated;
+            return false;
         }
     """,
     "android.net.ConnectivityManager": """
@@ -48,7 +54,10 @@ STUBS.update({
             return caps.get(n);
         }
         public void registerDefaultNetworkCallback(NetworkCallback c) { primary=c; }
-        public void registerNetworkCallback(NetworkRequest r, NetworkCallback c) { vpn=c; }
+        public void registerNetworkCallback(NetworkRequest r, NetworkCallback c) {
+            if ((r.transportMask & (1 << NetworkCapabilities.TRANSPORT_VPN)) != 0) vpn = c;
+        }
+        public void requestNetwork(NetworkRequest r, NetworkCallback c) {}
         public void unregisterNetworkCallback(NetworkCallback c) {}
     """,
     "android.net.LinkAddress": """
@@ -82,6 +91,7 @@ STUBS.update({
             if (name.equals("hidden")) throw new SecurityException();
             return Integer.parseInt(name);
         }
+        public static void close(java.io.FileDescriptor fd) throws ErrnoException {}
     """,
     "dev.idroid.panel.WifiLink": "static void refresh() {}",
 })
@@ -124,7 +134,7 @@ public class TransportReplay {
         Network a=new Network(); cm.active=a;
         LinkProperties p=link("7","192.0.2.1","192.0.2.53"); cm.links.put(a,p);
         NetworkCapabilities wifi=new NetworkCapabilities(1<<1); cm.caps.put(a,wifi);
-        NetworkLink.start(c,home.toFile()); expect(0x0727);
+        NetworkLink.start(c,home.toFile(),false); expect(0x0727);
         NetworkCapabilities cell=new NetworkCapabilities(1); cell.metered=true; cm.caps.put(a,cell);
         cm.caps.put(a,wifi); // Deliberately stale synchronous service reply.
         cm.primary.onCapabilitiesChanged(a,cell); expect(0x076d);
@@ -181,7 +191,8 @@ class NetworkTransportTest(unittest.TestCase):
             folder=Path(tmp)
             for qualified,body in STUBS.items():
                 package,name=qualified.rsplit(".",1)
-                (folder/(name+".java")).write_text(f"package {package}; public class {name} {{{body}}}\n")
+                extra = " extends Exception" if name == "ErrnoException" else (" implements java.io.Closeable" if name == "LocalSocket" else "")
+                (folder/(name+".java")).write_text(f"package {package}; public class {name}{extra} {{{body}}}\n")
             (folder/'TransportReplay.java').write_text(DRIVER)
             subprocess.run(['javac','--release','8','-d',str(folder),*map(str,folder.glob('*.java')),
                             str(PANEL/'NetworkLink.java')],check=True)

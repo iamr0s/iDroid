@@ -37,8 +37,10 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -59,12 +61,15 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private final File home;
     private final File file;
     private final File lockFile;
+    private final File wifiIfIndexFile;
+    private final boolean dualNic;
     private RandomAccessFile lockRaf;
     private FileLock publisherLock;
 
     private Network defaultNetwork;
     private Network wifiNetwork;
     private boolean wifiValidated;
+    private final LinkedHashMap<Network, Boolean> wifiCandidates = new LinkedHashMap<>();
     private Network cellularNetwork;
     private boolean cellularRequested;
     private final LinkedHashSet<Network> nonWifiNetworks = new LinkedHashSet<>();
@@ -78,14 +83,35 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private LocalServerSocket bindServer;
     private Thread bindThread;
 
+    // Shared deterministic Wi-Fi candidate selector used by both NetworkLink and WifiLink.
+    static <T> T selectWifiCandidate(Map<T, Boolean> candidates, T active) {
+        if (candidates == null || candidates.isEmpty()) return null;
+        if (active != null && candidates.containsKey(active)) return active;
+        List<Map.Entry<T, Boolean>> entries = new ArrayList<>(candidates.entrySet());
+        T fallback = null;
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            Map.Entry<T, Boolean> e = entries.get(i);
+            if (Boolean.TRUE.equals(e.getValue())) return e.getKey();
+            if (fallback == null) fallback = e.getKey();
+        }
+        return fallback;
+    }
+
+    private void recomputeWifiSelectionLocked() {
+        Network selected = selectWifiCandidate(wifiCandidates, activeDefaultNetworkLocked());
+        wifiNetwork = selected;
+        wifiValidated = selected != null && Boolean.TRUE.equals(wifiCandidates.get(selected));
+    }
+
     private final ConnectivityManager.NetworkCallback wifiCallback = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(Network network) {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this) return;
-                wifiNetwork = network;
                 NetworkCapabilities caps = null;
                 try { caps = cm.getNetworkCapabilities(network); } catch (RuntimeException ignored) { }
-                wifiValidated = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                boolean validated = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                wifiCandidates.put(network, validated);
+                recomputeWifiSelectionLocked();
                 reevaluateVpnUnderlaysLocked();
                 syncCellularRequest();
                 refreshAll();
@@ -95,10 +121,16 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this) return;
-                wifiNetwork = network;
                 boolean validated = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-                if (validated == wifiValidated) return;
-                wifiValidated = validated;
+                Boolean prev = wifiCandidates.put(network, validated);
+                Network prevSelected = wifiNetwork;
+                boolean prevValidated = wifiValidated;
+                recomputeWifiSelectionLocked();
+                if (prev != null && prev == validated
+                        && (prevSelected == null ? wifiNetwork == null : prevSelected.equals(wifiNetwork))
+                        && prevValidated == wifiValidated) {
+                    return;
+                }
                 reevaluateVpnUnderlaysLocked();
                 syncCellularRequest();
                 refreshAll();
@@ -108,7 +140,13 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this) return;
-                wifiNetwork = network;
+                if (!wifiCandidates.containsKey(network)) {
+                    NetworkCapabilities caps = null;
+                    try { caps = cm.getNetworkCapabilities(network); } catch (RuntimeException ignored) { }
+                    boolean validated = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                    wifiCandidates.put(network, validated);
+                }
+                recomputeWifiSelectionLocked();
                 refreshAll();
             }
         }
@@ -116,9 +154,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         @Override public void onLost(Network network) {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this) return;
-                if (network.equals(wifiNetwork)) {
-                    wifiNetwork = null;
-                    wifiValidated = false;
+                if (wifiCandidates.remove(network) != null) {
+                    recomputeWifiSelectionLocked();
                     reevaluateVpnUnderlaysLocked();
                     syncCellularRequest();
                     refreshAll();
@@ -244,10 +281,16 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     };
 
     private NetworkLink(ConnectivityManager cm, File home) {
+        this(cm, home, true);
+    }
+
+    private NetworkLink(ConnectivityManager cm, File home, boolean dualNic) {
         this.cm = cm;
         this.home = home;
+        this.dualNic = dualNic;
         this.file = new File(home, "network-v4");
         this.lockFile = new File(home, "network-dns.lock");
+        this.wifiIfIndexFile = new File(home, "wifi-ifindex");
     }
 
     private void acquireLock() {
@@ -277,13 +320,17 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     }
 
     static synchronized void start(Context context, File home) {
+        start(context, home, true);
+    }
+
+    static synchronized void start(Context context, File home, boolean dualNic) {
         ConnectivityManager cm = context.getApplicationContext().getSystemService(ConnectivityManager.class);
-        if (cm == null || (current != null && current.home.equals(home))) return;
+        if (cm == null || (current != null && current.home.equals(home) && current.dualNic == dualNic)) return;
         try {
-            if (current != null) current.stop();
-            current = new NetworkLink(cm, home);
+            if (current != null) current.stopInstance();
+            current = new NetworkLink(cm, home, dualNic);
             current.defaultNetwork = cm.getActiveNetwork();
-            current.startBindServer();
+            if (dualNic) current.startBindServer();
             cm.registerDefaultNetworkCallback(current);
             NetworkRequest wifiReq = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -304,14 +351,22 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             current.acquireLock();
         } catch (RuntimeException e) {
             if (current != null) {
-                current.stop();
+                current.stopInstance();
                 current = null;
             }
             Log.w("iDroid", "Default network unavailable", e);
         }
     }
 
-    private void stop() {
+    static synchronized void stop() {
+        if (current != null) {
+            NetworkLink prev = current;
+            current = null;
+            prev.stopInstance();
+        }
+    }
+
+    private void stopInstance() {
         try { cm.unregisterNetworkCallback(this); } catch (RuntimeException ignored) { }
         try { cm.unregisterNetworkCallback(wifiCallback); } catch (RuntimeException ignored) { }
         try { cm.unregisterNetworkCallback(validatedCallback); } catch (RuntimeException ignored) { }
@@ -336,6 +391,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         for (Runnable task : dnsExecutor.shutdownNow()) {
             if (task instanceof ResolveTask) ((ResolveTask) task).closeClient();
         }
+        wifiIfIndexFile.delete();
         releaseLock();
     }
 
@@ -433,7 +489,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     }
 
     private void syncCellularRequest() {
-        boolean wantCellular = wifiNetwork != null && !wifiValidated;
+        boolean wantCellular = dualNic && wifiNetwork != null && !wifiValidated;
         if (wantCellular && !cellularRequested) {
             try {
                 NetworkRequest req = new NetworkRequest.Builder()
@@ -715,7 +771,9 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             if (current != this) return;
             if (!network.equals(defaultNetwork)) capabilities.remove(network);
             defaultNetwork = network;
+            recomputeWifiSelectionLocked();
             reevaluateVpnUnderlaysLocked();
+            syncCellularRequest();
             refreshAll();
         }
     }
@@ -741,7 +799,9 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             if (current != this) return;
             if (network.equals(defaultNetwork)) defaultNetwork = null;
             capabilities.remove(network);
+            recomputeWifiSelectionLocked();
             reevaluateVpnUnderlaysLocked();
+            syncCellularRequest();
             refreshAll();
         }
     }
@@ -831,6 +891,11 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             }
             return new ArrayList<>(ordered);
         }
+        if (wifiNet == null) {
+            T en1Target = selectEn1Target(validatedVpns, vpnsOnUnvalidatedWifi, nonWifiNets,
+                    cellularNet, nonWifiNets, null, false, defaultNet);
+            if (en1Target != null) ordered.add(en1Target);
+        }
         if (validatedVpns != null) {
             for (T vpn : validatedVpns) {
                 if (vpn == null || (wifiNet != null && vpn.equals(wifiNet))) continue;
@@ -842,11 +907,16 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 || defaultNet.equals(wifiNet)
                 || (nonWifiNets != null && nonWifiNets.contains(defaultNet)))) {
             // When Wi-Fi is absent, exclude unvalidated VPNs from DNS/route precedence
-            // so publication stays aligned with selectEn1Target().
+            // and place the default after any selectEn1Target()-chosen validated network.
             boolean unvalidatedVpn = wifiNet == null
                     && vpnNets != null && vpnNets.contains(defaultNet)
                     && (validatedVpns == null || !validatedVpns.contains(defaultNet));
-            if (!unvalidatedVpn) ordered.add(defaultNet);
+            if (!unvalidatedVpn) {
+                if (wifiNet == null && nonWifiNets != null && !nonWifiNets.isEmpty()) {
+                    ordered.addAll(nonWifiNets);
+                }
+                ordered.add(defaultNet);
+            }
         }
         if (wifiNet != null) {
             ordered.add(wifiNet);
@@ -873,7 +943,12 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         for (Network n : nets) {
             try {
                 LinkProperties lp = cm.getLinkProperties(n);
-                if (lp != null) out.add(snapshot(n, lp));
+                if (lp == null) continue;
+                // Only publish a non-default VPN when it carries a full IPv4 default route.
+                if (vpnNetworks.contains(n) && !n.equals(activeDefault) && !hasFullV4Default(lp)) {
+                    continue;
+                }
+                out.add(snapshot(n, lp));
             } catch (RuntimeException ignored) {
             }
         }
@@ -967,7 +1042,6 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                     LinkProperties properties = snapshot.properties;
                     boolean hasDefault = hasFullV4Default(properties);
                     byte[] gateway = hasDefault ? selectDefaultGateway(properties.getRoutes()) : new byte[4];
-                    boolean hasGateway = (gateway[0] | gateway[1] | gateway[2] | gateway[3]) != 0;
                     for (LinkAddress a : properties.getLinkAddresses()) {
                         if (!(a.getAddress() instanceof Inet4Address)) continue;
                         byte[] addrBytes = a.getAddress().getAddress();
@@ -975,30 +1049,15 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                                 | ((addrBytes[2] & 0xff) << 8) | (addrBytes[3] & 0xff);
                         if (ipInt == 0 || !writtenAddrs.add(ipInt)) continue;
                         int prefix = a.getPrefixLength();
-                        if (hasDefault && !hasGateway && prefix > 30) {
-                            // 464XLAT CLAT (192.0.0.4/32) and /32 WireGuard TUN interfaces need a /30
-                            // subnet so configd IPMonitor sees an on-subnet Ethernet router != addr.
-                            prefix = 30;
-                        }
                         int mask = prefix <= 0 ? 0 : -1 << (32 - prefix);
-                        byte[] entryGw = gateway;
-                        if (hasDefault && !hasGateway && prefix > 0 && prefix <= 30) {
-                            int hostPart = ipInt & ~mask;
-                            int peerInt = (ipInt & mask) | (hostPart == 1 ? 2 : 1);
-                            entryGw = new byte[]{
-                                    (byte) (peerInt >>> 24),
-                                    (byte) (peerInt >>> 16),
-                                    (byte) (peerInt >>> 8),
-                                    (byte) peerInt
-                            };
-                        }
                         out.write(addrBytes);
                         out.writeInt(mask);
-                        out.write(entryGw);
+                        out.write(gateway);
                         out.writeInt(snapshot.flags | (hasDefault ? 1 : 0));
                     }
                 }
             }
+            writeWifiIfIndex();
             writeDns(allProps);
             if (!tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
             WifiLink.refresh();
@@ -1013,6 +1072,32 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     // Active DNS servers, one per line (IPv4 servers first so carrier IPv6 resolvers do not
     // crowd them out), for the kernel's UDP resolver fallback and idroid-dns's ServerAddresses.
     // Publishes an empty list when strict or active opportunistic Private DNS is enabled.
+    private void writeWifiIfIndex() {
+        int index = 0;
+        if (wifiNetwork != null) {
+            try {
+                LinkProperties lp = cm.getLinkProperties(wifiNetwork);
+                if (lp != null) {
+                    String name = lp.getInterfaceName();
+                    if (name != null && !name.isEmpty()) {
+                        int idx = Os.if_nametoindex(name);
+                        if (idx > 1) index = idx;
+                    }
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+        File tmp = new File(home, "wifi-ifindex.tmp");
+        try {
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write((index + "\n").getBytes(StandardCharsets.US_ASCII));
+            }
+            if (!tmp.renameTo(wifiIfIndexFile)) tmp.delete();
+        } catch (IOException ignored) {
+            tmp.delete();
+        }
+    }
+
     private void writeDns(List<LinkProperties> allProps) {
         File dns = new File(home, "network-dns");
         File tmp = new File(home, "network-dns.tmp");
