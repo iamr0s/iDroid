@@ -832,11 +832,15 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 ordered.add(vpn);
             }
         }
-        if (wifiNet == null && vpnNets != null) ordered.addAll(vpnNets);
         if (defaultNet != null && (wifiNet == null || !wifiValidated
                 || defaultNet.equals(wifiNet)
                 || (nonWifiNets != null && nonWifiNets.contains(defaultNet)))) {
-            ordered.add(defaultNet);
+            // When Wi-Fi is absent, exclude unvalidated VPNs from DNS/route precedence
+            // so publication stays aligned with selectEn1Target().
+            boolean unvalidatedVpn = wifiNet == null
+                    && vpnNets != null && vpnNets.contains(defaultNet)
+                    && (validatedVpns == null || !validatedVpns.contains(defaultNet));
+            if (!unvalidatedVpn) ordered.add(defaultNet);
         }
         if (wifiNet != null) {
             ordered.add(wifiNet);

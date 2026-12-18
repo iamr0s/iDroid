@@ -157,43 +157,30 @@ NetIfInfo wan_if_info(uint32_t exclude_addr = 0) {
 
   NetIfInfo info;
   const uint32_t dest = htonl(0xc0000201);
-  uint32_t src = (exclude_addr != 0) ? net_wan_ipv4_source() : ipv4_source(dest);
+  // In dual-NIC mode, always require a live confirmed WAN source from the Android
+  // binding bridge. Never fall back to the unbound OS FIB or stale network-v4 records.
+  uint32_t src = net_wan_ipv4_source();
+  if (!src || src == exclude_addr) return {};
 
-  char file[path::kMax + 32];
-  snprintf(file, sizeof file, "%s/../network-v4", path::root());
-  if (FILE* f = fopen(file, "rb")) {
-    uint32_t entry[4];  // address, mask, gateway and flags (bit 0: default) in network order
-    NetIfInfo fallback_wan{};
-    while (fread(entry, sizeof entry, 1, f) == 1) {
-      if (entry[0] == 0) continue;
-      const bool is_default = (ntohl(entry[3]) & 1u) != 0;
-      if (src != 0 && src != exclude_addr && entry[0] == src) {
+  if (net_dns_publisher_alive()) {
+    char file[path::kMax + 32];
+    snprintf(file, sizeof file, "%s/../network-v4", path::root());
+    if (FILE* f = fopen(file, "rb")) {
+      uint32_t entry[4];  // address, mask, gateway and flags (bit 0: default) in network order
+      while (fread(entry, sizeof entry, 1, f) == 1) {
+        if (entry[0] != src) continue;
         info.addr = entry[0];
         info.mask = entry[1];
         info.gateway = entry[2];
-        info.has_default = is_default;
+        info.has_default = (ntohl(entry[3]) & 1u) != 0;
         fclose(f);
         ensure_ether_gateway(info);
         return info;
       }
-      if (!fallback_wan.addr && entry[0] != exclude_addr && is_default) {
-        fallback_wan.addr = entry[0];
-        fallback_wan.mask = entry[1];
-        fallback_wan.gateway = entry[2];
-        fallback_wan.has_default = true;
-      }
-    }
-    fclose(f);
-    // When Wi-Fi has no internet and cellular was requested via requestNetwork(),
-    // Android's default OS FIB may still return the unvalidated Wi-Fi IP or 0.
-    // Prefer the explicit non-Wi-Fi WAN entry published in network-v4.
-    if (fallback_wan.addr) {
-      ensure_ether_gateway(fallback_wan);
-      return fallback_wan;
+      fclose(f);
     }
   }
 
-  if (!src || src == exclude_addr) return {};
   info.addr = src;
   // A stacked CLAT link can supply IPv4 while LinkProperties lists only
   // the parent IPv6 link. Match the actual source on Linux in that case
@@ -722,7 +709,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     case 0xc020698eu: return answer(uint64_t{0});  // SIOCGIFEFLAGS
     case 0xc020698au: return answer(lo || target_info().addr ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
     case 0xc02069d9u: return answer(uint64_t{1});  // SIOCGIFGENERATIONID
-    case 0xc02069a0u: return answer(uint32_t{!lo && !(is_en0 && dual) && network_route().expensive()});  // SIOCGIFEXPENSIVE
+    case 0xc02069a0u: return answer(uint32_t{!lo && (dual ? net_addr_expensive(target_info().addr) : network_route().expensive())});  // SIOCGIFEXPENSIVE
     case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (WIFI=3 on en0 when Wi-Fi bridge enabled)
       uint32_t sub = (is_en0 && dual) ? 3u : 0u;
       uint32_t kind[] = {lo ? 24u : 6u, lo ? 1u : 2u, sub};

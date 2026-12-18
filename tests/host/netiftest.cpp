@@ -20,6 +20,8 @@ namespace idroid::trap {
 static NetworkRoute fixture;
 NetworkRoute network_route() { return fixture; }
 uint32_t net_wan_ipv4_source() { return 0; }
+bool net_dns_publisher_alive() { return false; }
+bool net_addr_expensive(uint32_t) { return false; }
 bool net_peer_on_wifi_lan(const sockaddr_storage&) { return false; }
 uint32_t net_guest_ifindex_to_host(uint32_t) { return 0; }
 uint32_t net_host_ifindex_to_guest(uint32_t) { return 0; }
