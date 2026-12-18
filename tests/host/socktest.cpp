@@ -102,7 +102,9 @@ bool is_inherited_writable(int) { return false; }
 bool is_writable_fd(int) { return false; }
 }  // namespace torch
 namespace wifi {
+struct Report;
 bool enabled() { return false; }
+bool current(Report*) { return false; }
 int open_kev_socket() { return -1; }
 void on_fd_closed(int) {}
 }  // namespace wifi

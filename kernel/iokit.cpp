@@ -818,13 +818,18 @@ void add_network_stack() {
       iface.parent = ctl_idx;
       g_nodes[ctl_idx].children.push_back(if_idx);
       g_nodes.push_back(std::move(iface));
-      return;
     }
     // configd's SCNetworkInterfaceCreateWithIONetworkInterfaceObject walks up two
-    // IOService parents: interface (IOEthernetInterface "en0") -> controller
-    // (IOEthernetController) -> bus. Keep the bus named "ethernet" rather than "wlan"
-    // so launchd does not spawn wifid (which hangs clients when no Wi-Fi hardware exists).
+    // IOService parents: interface (IOEthernetInterface) -> controller
+    // (IOEthernetController) -> bus ("ethernet"). When Wi-Fi is enabled, en0 is the
+    // 802.11 interface above and this built-in virtual Ethernet adapter is en1 (host
+    // non-Wi-Fi WAN); otherwise this adapter is en0 itself.
     static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+    static constexpr uint8_t kEn1Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x02};
+    const bool dual = wifi::enabled();
+    const char* eth_bsd = dual ? "en1" : "en0";
+    const uint64_t eth_unit = dual ? 1 : 0;
+    const uint8_t* eth_mac = dual ? kEn1Mac : kEn0Mac;
     int bus_idx = static_cast<int>(g_nodes.size());
     Node bus;
     bus.name = "idroid-net";
@@ -847,7 +852,7 @@ void add_network_stack() {
     ctl.props.t = Value::kDict;
     ctl.props.dict = {{"IOClass", str("IOEthernetController")},
                       {"IOProviderClass", str("IOService")},
-                      {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)},
+                      {"IOMACAddress", bytes(eth_mac, 6)},
                       {"IOBuiltin", flag(true)}};
     ctl.parent = bus_idx;
     g_nodes[bus_idx].children.push_back(ctl_idx);
@@ -855,7 +860,7 @@ void add_network_stack() {
 
     int if_idx = static_cast<int>(g_nodes.size());
     Node iface;
-    iface.name = "en0";
+    iface.name = eth_bsd;
     iface.cls = "IOEthernetInterface";
     iface.chain = {"IOEthernetInterface", "IONetworkInterface", "IOService", "IORegistryEntry", "OSObject"};
     iface.id = ++top;
@@ -863,13 +868,13 @@ void add_network_stack() {
     iface.props.t = Value::kDict;
     iface.props.dict = {{"IOClass", str("IOEthernetInterface")},
                         {"IOProviderClass", str("IOEthernetController")},
-                        {"BSD Name", str("en0")},
+                        {"BSD Name", str(eth_bsd)},
                         {"IOInterfaceNamePrefix", str("en")},
-                        {"IOInterfaceUnit", num(0)},
+                        {"IOInterfaceUnit", num(eth_unit)},
                         {"IOInterfaceType", num(6)},
                         {"IOBuiltin", flag(true)},
-                        {"IOPrimaryInterface", flag(true)},
-                        {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)}};
+                        {"IOPrimaryInterface", flag(!dual)},
+                        {"IOMACAddress", bytes(eth_mac, 6)}};
     iface.parent = ctl_idx;
     g_nodes[ctl_idx].children.push_back(if_idx);
     g_nodes.push_back(std::move(iface));

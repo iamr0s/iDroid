@@ -975,8 +975,10 @@ void report_scans(uint32_t scan_seq, const ScanEntry* entries, size_t count) {
 }
 
 void report(const Report& r) {
-  uint32_t eff_addr = 0, eff_mask = 0;
-  trap::net_en0_ipv4(&eff_addr, &eff_mask);
+  // Derive effective en0 IPv4 directly from the incoming report so address-change
+  // and disconnect notifications never lag by comparing the previous report to itself.
+  const uint32_t eff_addr = r.ipv4_addr;
+  const uint32_t eff_mask = r.ipv4_addr ? (r.ipv4_mask ? r.ipv4_mask : htonl(0xffffff00u)) : 0;
   bool first = false;
   bool notify_events = false;
   {
