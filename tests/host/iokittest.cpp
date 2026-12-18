@@ -70,14 +70,14 @@ int create_host_thread(pthread_t* thread, const pthread_attr_t* attr, void* (*fn
 
 namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
-  static uint32_t queues[2][0x10000 / sizeof(uint32_t)];
+  static uint32_t queues[8][0x10000 / sizeof(uint32_t)];
   static unsigned used;
   static uint32_t frame_info_queue[0x4000 / sizeof(uint32_t)];
   if (size == sizeof frame_info_queue) {
     *addr = reinterpret_cast<uint64_t>(frame_info_queue);
     return 0;
   }
-  if (size != sizeof queues[0] || used == 2) return 1;
+  if (size != sizeof queues[0] || used == 8) return 1;
   *addr = reinterpret_cast<uint64_t>(queues[used++]);
   return 0;
 }
@@ -237,7 +237,21 @@ void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void brightness(uint32_t) {}
 void color_matrix(const float[9]) {}
-void sensor_interval(Sensor, uint32_t) {}
+static uint32_t g_sensor_rates[hostlink::kSensors + 1] = {};
+static bool g_sensor_rate_seen[hostlink::kSensors + 1] = {};
+void sensor_interval(Sensor s, uint32_t us) {
+  const auto idx = static_cast<unsigned>(s);
+  if (idx <= kSensors) {
+    g_sensor_rates[idx] = us;
+    g_sensor_rate_seen[idx] = true;
+  }
+}
+bool sensor_interval_of(Sensor s, uint32_t* out_us) {
+  const auto idx = static_cast<unsigned>(s);
+  if (idx == 0 || idx > kSensors || !g_sensor_rate_seen[idx]) return false;
+  if (out_us) *out_us = g_sensor_rates[idx];
+  return true;
+}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
 static void (*g_changed_hook)() = nullptr;
 void changed(bool) {
@@ -1868,7 +1882,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler})},
+      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("compassmotion", 20, 0xFF0C, 0x04), hid_node("compassmotionaccessory", 21, 0xFF0C, 0x08)})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -3037,6 +3051,233 @@ int main() {
     expect("XML numeric string stays a string",
            !sendSerialized(xml("<string>4.0</string>")) && !iosurface::g_last_surface_props.planes[0].ext_left, 1);
   }
+
+auto test_compass_motion = []() {
+  auto find_hid = [](const char* name) -> uint64_t {
+    std::string match;
+    std::string xml = std::string("<dict><key>IONameMatch</key><string>") + name + "</string></dict>";
+    putCStr(match, xml.c_str());
+    return ask_port(2873, mig::Kobj::kIoMain, 0, match);
+  };
+  const uint64_t n04 = find_hid("compassmotion");
+  const uint64_t n08 = find_hid("compassmotionaccessory");
+  expect("compassmotion 0x04 found", n04 != ~0ull, 1);
+  expect("compassmotionaccessory 0x08 found", n08 != ~0ull, 1);
+  if (n04 == ~0ull || n08 == ~0ull) return;
+
+  // QueueSize must be exposed on both fast-path compass services (65496).
+  for (auto [label, node] : {std::pair<const char*, uint64_t>{"0x04", n04}, {"0x08", n08}}) {
+    std::string req, reply;
+    putCStr(req, "QueueSize");
+    put32(req, 16);
+    expect(label, ask(2812, static_cast<uint32_t>(node), req, &reply), 0);
+    const uint32_t qsz = (reply.size() >= 8 && u32At(reply, 0) >= 4) ? u32At(reply, 4) : 0;
+    expect((std::string("compass QueueSize ") + label).c_str(), qsz, 65496);
+  }
+
+  // Independent ReportInterval slots with 0-stop and min_nonzero aggregation.
+  void* rate_buf = mmap(reinterpret_cast<void*>(0x310000000ull), 4096,
+                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  expect("compass map rate page", rate_buf != MAP_FAILED, 1);
+  if (rate_buf == MAP_FAILED) return;
+  uint64_t rate_page = reinterpret_cast<uint64_t>(rate_buf);
+  auto set_rate = [&](uint64_t node, uint32_t us) {
+    std::string xml = std::string("<dict><key>ReportInterval</key><integer>") +
+                      std::to_string(us) + "</integer></dict>";
+    memcpy(rate_buf, xml.c_str(), xml.size() + 1);
+    uint8_t body[20] = {};
+    const uint32_t count = 1;
+    const uint32_t sz = static_cast<uint32_t>(xml.size() + 1);
+    memcpy(body, &count, 4);
+    memcpy(body + 4, &rate_page, 8);
+    body[4 + 11] = 1;  // MACH_MSG_OOL_DESCRIPTOR
+    memcpy(body + 4 + 12, &sz, 4);
+    mig::Request rq{};
+    rq.id = 2828;
+    rq.kobj_data = node;
+    rq.bits = 0x80000000u;
+    rq.size = 24 + 4 + 16;
+    rq.body = body;
+    mig::ReplySpec out;
+    const bool ok = iokit::serve(mig::Kobj::kIoObject, rq, out);
+    return ok ? out.ret : 0x7fffffff;
+  };
+  uint32_t eff = 99999;
+  expect("compass set_rate 0x04=20000", set_rate(n04, 20000), 0);
+  expect("compass eff after 0x04=20000", hostlink::sensor_interval_of(hostlink::kCompassMotion, &eff) && eff == 20000, 1);
+  expect("compass set_rate 0x08=10000", set_rate(n08, 10000), 0);
+  expect("compass eff min_nonzero(20000,10000)", hostlink::sensor_interval_of(hostlink::kCompassMotion, &eff) && eff == 10000, 1);
+  expect("compass set_rate 0x08=0 (stop)", set_rate(n08, 0), 0);
+  expect("compass eff after 0x08=0 stays 20000", hostlink::sensor_interval_of(hostlink::kCompassMotion, &eff) && eff == 20000, 1);
+  expect("compass set_rate 0x04=0 (stop)", set_rate(n04, 0), 0);
+  expect("compass eff after both stopped is 0", hostlink::sensor_interval_of(hostlink::kCompassMotion, &eff) && eff == 0, 1);
+
+  // Dual fan-out delivery and gyro validity flag (0x100 -> status bit 0x0200).
+  uint64_t c04 = 0, c08 = 0;
+  uint32_t* q04 = open_hid_queue(n04, c04);
+  uint32_t* q08 = open_hid_queue(n08, c08);
+  expect("compass open_hid_queue 0x04", q04 != nullptr, 1);
+  expect("compass open_hid_queue 0x08", q08 != nullptr, 1);
+  if (!q04 || !q08) return;
+  expect("compass notify_port 0x04", hid_request(2818, mig::Kobj::kIoConnect, c04).ret, 0);
+  expect("compass notify_port 0x08", hid_request(2818, mig::Kobj::kIoConnect, c08).ret, 0);
+
+  uint32_t off04 = q04[2], off08 = q08[2];
+  auto send_sample = [&](uint32_t cal_flags, uint64_t ns) {
+    hostlink::Input in{};
+    in.kind = hostlink::Input::kCompassMotion;
+    in.b = cal_flags;
+    in.time_ns = ns;
+    in.motion[0] = 1.0f;   // quat w
+    in.motion[16] = 42.5f; // heading_deg
+    in.motion[17] = 12.0f; // heading_accuracy_deg
+    hostlink::deliver_input(in);
+  };
+  auto check_event = [](uint32_t* q, uint32_t& off, uint64_t want_sender, uint16_t want_usage,
+                        int8_t want_level, uint16_t want_status, float want_score) {
+    if (q[2] <= off) {
+      printf("  compass queue empty: head=%u off=%u\n", q[2], off);
+      return false;
+    }
+    const uint8_t* entry = reinterpret_cast<const uint8_t*>(q + 3) + off;
+    uint32_t sz = 0;
+    memcpy(&sz, entry, 4);
+    off += 4 + sz;
+    if (sz != 164) {
+      printf("  compass bad sz=%u\n", sz);
+      return false;
+    }
+    const uint8_t* ev = entry + 4;
+    uint64_t sender = 0;
+    memcpy(&sender, ev + 8, 8);
+    uint16_t usage = 0;
+    memcpy(&usage, ev + 46, 2);
+    const uint8_t version = ev[56];
+    const int8_t level = static_cast<int8_t>(ev[57]);
+    uint16_t status = 0;
+    memcpy(&status, ev + 58, 2);
+    float score = 0.0f;
+    memcpy(&score, ev + 68, 4);
+    const bool ok = sender == want_sender && usage == want_usage && version == 2 &&
+                    level == want_level && status == want_status && std::abs(score - want_score) < 1e-4f;
+    if (!ok)
+      printf("  compass mismatch: sender=%llu usage=%#x ver=%u lvl=%d status=%#x score=%.2f\n",
+             static_cast<unsigned long long>(sender), usage, version, level, status, score);
+    return ok;
+  };
+
+  send_sample(3u, 5'000'000'000ULL);
+  expect("compass fan-out 0x04 no-gyro", check_event(q04, off04, 20, 0x04, 3, 0x251Cu, 0.6f), 1);
+  expect("compass fan-out 0x08 no-gyro", check_event(q08, off08, 21, 0x08, 3, 0x251Cu, 0.6f), 1);
+
+  send_sample(0x103u, 5'010'000'000ULL);
+  expect("compass fan-out 0x04 gyro-valid", check_event(q04, off04, 20, 0x04, 3, 0x271Cu, 0.6f), 1);
+  expect("compass fan-out 0x08 gyro-valid", check_event(q08, off08, 21, 0x08, 3, 0x271Cu, 0.6f), 1);
+
+  send_sample(0u, 5'020'000'000ULL);
+  expect("compass fan-out 0x04 uncalibrated", check_event(q04, off04, 20, 0x04, 0, 0x011Cu, -1.0f), 1);
+  expect("compass fan-out 0x08 uncalibrated", check_event(q08, off08, 21, 0x08, 0, 0x011Cu, -1.0f), 1);
+
+  // Concurrent stop/start regression test (Fix 1): stopping 0x04 while 0x08 starts must
+  // leave effective interval at 0x08's rate (never clobbered to 0 by stale snapshot).
+  expect("compass race reset 0x04=20000", set_rate(n04, 20000), 0);
+  expect("compass race reset 0x08=0", set_rate(n08, 0), 0);
+  for (int iter = 0; iter < 50; ++iter) {
+    void* p04 = mmap(reinterpret_cast<void*>(0x311000000ull), 4096,
+                     PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* p08 = mmap(reinterpret_cast<void*>(0x312000000ull), 4096,
+                     PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p04 == MAP_FAILED || p08 == MAP_FAILED) break;
+    auto set_rate_on = [](uint64_t node, void* buf, uint32_t us) {
+      std::string xml = std::string("<dict><key>ReportInterval</key><integer>") +
+                        std::to_string(us) + "</integer></dict>";
+      memcpy(buf, xml.c_str(), xml.size() + 1);
+      uint64_t addr = reinterpret_cast<uint64_t>(buf);
+      uint8_t body[20] = {};
+      const uint32_t count = 1;
+      const uint32_t sz = static_cast<uint32_t>(xml.size() + 1);
+      memcpy(body, &count, 4);
+      memcpy(body + 4, &addr, 8);
+      body[4 + 11] = 1;
+      memcpy(body + 4 + 12, &sz, 4);
+      mig::Request rq{};
+      rq.id = 2828;
+      rq.kobj_data = node;
+      rq.bits = 0x80000000u;
+      rq.size = 24 + 4 + 16;
+      rq.body = body;
+      mig::ReplySpec out;
+      iokit::serve(mig::Kobj::kIoObject, rq, out);
+    };
+    set_rate_on(n04, p04, 20000);
+    set_rate_on(n08, p08, 0);
+    struct RaceArg {
+      decltype(set_rate_on) fn;
+      uint64_t node;
+      void* buf;
+      uint32_t us;
+    };
+    RaceArg a04{set_rate_on, n04, p04, 0};
+    RaceArg a08{set_rate_on, n08, p08, 10000};
+    auto runner = [](void* raw) -> void* {
+      auto* a = static_cast<RaceArg*>(raw);
+      a->fn(a->node, a->buf, a->us);
+      return nullptr;
+    };
+    pthread_t t04, t08;
+    pthread_create(&t04, nullptr, runner, &a04);
+    pthread_create(&t08, nullptr, runner, &a08);
+    pthread_join(t04, nullptr);
+    pthread_join(t08, nullptr);
+    munmap(p04, 4096);
+    munmap(p08, 4096);
+    uint32_t final_eff = 0;
+    if (!hostlink::sensor_interval_of(hostlink::kCompassMotion, &final_eff) || final_eff != 10000) {
+      printf("  compass race FAIL iter=%d final_eff=%u\n", iter, final_eff);
+      ++failures;
+      break;
+    }
+  }
+  expect("compass concurrent stop 0x04 / start 0x08 keeps 10000", 1, 1);
+
+  // Delayed-delivery FastPath selector 2 regression test (Fix 2):
+  // A fresh monotonic sample copies 164 bytes; a delayed sample (> max_age_ns old) yields 0.
+  auto fp_open = hid_request(2862, mig::Kobj::kIoObject, n04, 2 /* kHidFastPathClientType */);
+  expect("compass fastpath open", fp_open.ret == 0 && fp_open.ports.size() == 1, 1);
+  if (fp_open.ret == 0 && fp_open.ports.size() == 1) {
+    uint64_t fp_conn = 0;
+    ipc::kobject_of(fp_open.ports[0], &fp_conn);
+    auto fp_map = hid_request(2863, mig::Kobj::kIoConnect, fp_conn);
+    expect("compass fastpath map", fp_map.ret == 0 && fp_map.payload.size() >= 16, 1);
+    if (fp_map.ret == 0 && fp_map.payload.size() >= 16) {
+      uint64_t fp_addr = 0;
+      memcpy(&fp_addr, fp_map.payload.data(), 8);
+      auto* fp = reinterpret_cast<uint32_t*>(fp_addr);
+      auto call_fp2 = [&]() {
+        std::string req;
+        put32(req, 2);  // selector 2: copy latest event
+        put32(req, 0);  // scalar_cnt
+        put32(req, 0);  // inband_cnt
+        put32(req, 0);  // ool_size
+        put32(req, 0);  // scalar_out
+        put32(req, 0);  // inband_out
+        put32(req, 0);  // ool_out
+        ask(2865, static_cast<uint32_t>(fp_conn), req, nullptr, mig::Kobj::kIoConnect);
+        return __atomic_load_n(fp, __ATOMIC_ACQUIRE);
+      };
+      struct timespec ts{};
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      const uint64_t mono_now = static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+                                static_cast<uint64_t>(ts.tv_nsec);
+      send_sample(0x103u, mono_now);
+      expect("compass fastpath fresh sample copies 164B", call_fp2(), 164);
+      send_sample(0x103u, mono_now - 5'000'000'000ULL);
+      expect("compass fastpath delayed sample expires to 0", call_fp2(), 0);
+    }
+  }
+  munmap(rate_buf, 4096);
+};
+  test_compass_motion();
 
   test_scaler_host_fallbacks();
   test_package_service(root);
