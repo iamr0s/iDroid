@@ -87,6 +87,15 @@ final class Kernel {
             if (Device.current(c).ios()) WifiLink.start(c);
             return State.RUNNING;
         }
+        State state = bootInner(c, safe);
+        if (state != State.RUNNING) {
+            WifiLink.stop();
+            NetworkLink.stop();
+        }
+        return state;
+    }
+
+    private static State bootInner(Context c, boolean safe) {
         gpuRequired = false;
         ExitReport.finish();
         NetworkLink.start(c, home(c), Device.current(c).ios());

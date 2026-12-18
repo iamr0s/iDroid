@@ -21,6 +21,7 @@ STUBS = {
     """,
     "android.net.Network": """
         public void bindSocket(java.io.FileDescriptor fd) throws java.io.IOException {}
+        public long getNetworkHandle() { return System.identityHashCode(this); }
         public java.net.InetAddress[] getAllByName(String host) throws java.net.UnknownHostException {
             return java.net.InetAddress.getAllByName(host);
         }

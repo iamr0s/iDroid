@@ -84,21 +84,44 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private Thread bindThread;
 
     // Shared deterministic Wi-Fi candidate selector used by both NetworkLink and WifiLink.
+    // Tie-breaking is independent of callback insertion/reinsertion order.
     static <T> T selectWifiCandidate(Map<T, Boolean> candidates, T active) {
+        return selectWifiCandidate(candidates, active,
+                (a, b) -> String.valueOf(a).compareTo(String.valueOf(b)));
+    }
+
+    static <T> T selectWifiCandidate(Map<T, Boolean> candidates, T active,
+                                     java.util.Comparator<T> tieBreaker) {
         if (candidates == null || candidates.isEmpty()) return null;
         if (active != null && candidates.containsKey(active)) return active;
-        List<Map.Entry<T, Boolean>> entries = new ArrayList<>(candidates.entrySet());
-        T fallback = null;
-        for (int i = entries.size() - 1; i >= 0; i--) {
-            Map.Entry<T, Boolean> e = entries.get(i);
-            if (Boolean.TRUE.equals(e.getValue())) return e.getKey();
-            if (fallback == null) fallback = e.getKey();
+        T bestValidated = null;
+        T bestFallback = null;
+        for (Map.Entry<T, Boolean> e : candidates.entrySet()) {
+            T key = e.getKey();
+            if (Boolean.TRUE.equals(e.getValue())) {
+                if (bestValidated == null || tieBreaker.compare(key, bestValidated) > 0) {
+                    bestValidated = key;
+                }
+            } else {
+                if (bestFallback == null || tieBreaker.compare(key, bestFallback) > 0) {
+                    bestFallback = key;
+                }
+            }
         }
-        return fallback;
+        return bestValidated != null ? bestValidated : bestFallback;
+    }
+
+    static Network selectWifiNetwork(Map<Network, Boolean> candidates, Network active) {
+        return selectWifiCandidate(candidates, active, (a, b) -> {
+            long ha = 0L, hb = 0L;
+            try { ha = a.getNetworkHandle(); } catch (RuntimeException ignored) { }
+            try { hb = b.getNetworkHandle(); } catch (RuntimeException ignored) { }
+            return Long.compare(ha, hb);
+        });
     }
 
     private void recomputeWifiSelectionLocked() {
-        Network selected = selectWifiCandidate(wifiCandidates, activeDefaultNetworkLocked());
+        Network selected = selectWifiNetwork(wifiCandidates, activeDefaultNetworkLocked());
         wifiNetwork = selected;
         wifiValidated = selected != null && Boolean.TRUE.equals(wifiCandidates.get(selected));
     }
@@ -751,18 +774,38 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return activeDefault;
     }
 
+    private List<Network> eligibleValidatedVpnsLocked(Network activeDefault) {
+        if (validatedVpnNetworks.isEmpty()) return Collections.emptyList();
+        List<Network> eligible = new ArrayList<>(validatedVpnNetworks.size());
+        for (Network vpn : validatedVpnNetworks) {
+            if (vpn == null) continue;
+            // Preserve Android's default VPN exception even with intentional route exclusions.
+            if (vpn.equals(activeDefault)) {
+                eligible.add(vpn);
+                continue;
+            }
+            try {
+                LinkProperties lp = cm.getLinkProperties(vpn);
+                if (lp != null && hasFullV4Default(lp)) eligible.add(vpn);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return eligible;
+    }
+
     private Network selectBindNetwork(int selector) {
         synchronized (NetworkLink.class) {
             if (selector == 0) return wifiNetwork;
+            Network activeDefault = activeDefaultNetworkLocked();
             return selectEn1Target(
-                    validatedVpnNetworks,
+                    eligibleValidatedVpnsLocked(activeDefault),
                     vpnOnUnvalidatedWifi,
                     validatedNonWifiNetworks,
                     cellularNetwork,
                     nonWifiNetworks,
                     wifiNetwork,
                     wifiValidated,
-                    activeDefaultNetworkLocked());
+                    activeDefault);
         }
     }
 
@@ -937,7 +980,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 cellularNetwork,
                 validatedNonWifiNetworks,
                 vpnNetworks,
-                validatedVpnNetworks,
+                eligibleValidatedVpnsLocked(activeDefault),
                 vpnOnUnvalidatedWifi);
         List<LinkSnapshot> out = new ArrayList<>(nets.size());
         for (Network n : nets) {

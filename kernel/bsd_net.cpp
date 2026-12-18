@@ -2987,8 +2987,34 @@ bool maybe_bind_network(int fd, const sockaddr* dst, const std::shared_ptr<Socke
   } else if (wan_ifindex() == kWanInterfaceIndex) {
     want = 2;
   } else {
+    want = 0;
+  }
+
+  auto rebind_connected_dgram = [&](uint8_t sel) -> bool {
+    int stype = 0;
+    socklen_t slen = sizeof stype;
+    bool is_dgram = (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 && stype == SOCK_DGRAM);
+    sockaddr_storage saved_peer{};
+    socklen_t saved_len = sizeof saved_peer;
+    bool connected = is_dgram && (getpeername(fd, reinterpret_cast<sockaddr*>(&saved_peer), &saved_len) == 0);
+    if (!connected) {
+      return bind_socket_via_host(fd, sel);
+    }
+    // Android rejects Network.bindSocket() on an already-connected UDP socket.
+    // Disconnect with AF_UNSPEC so the binding change succeeds and the old local
+    // source address is cleared, then reconnect to the preserved peer.
+    sockaddr unspec{};
+    unspec.sa_family = AF_UNSPEC;
+    (void)connect(fd, &unspec, sizeof unspec);
+    bool ok = bind_socket_via_host(fd, sel);
+    int rc = connect(fd, reinterpret_cast<const sockaddr*>(&saved_peer), saved_len);
+    if (ok && rc != 0) ok = false;
+    return ok;
+  };
+
+  if (want == 0) {
     if (get_net_bound() != 0) {
-      if (!unbind_socket_network(fd)) return false;
+      if (!rebind_connected_dgram(3)) return false;
       set_net_bound(0, 0);
     }
     return true;
@@ -2998,7 +3024,7 @@ bool maybe_bind_network(int fd, const sockaddr* dst, const std::shared_ptr<Socke
   const bool shared_without_ipc = !sb && meta && meta->may_share_binding.load(std::memory_order_acquire);
   if (meta && !shared_without_ipc && get_net_bound() == want &&
       get_net_bound_gen() == cur_gen) return true;
-  if (bind_socket_via_host(fd, want == 2 ? 1 : 0)) {
+  if (rebind_connected_dgram(want == 2 ? 1 : 0)) {
     set_net_bound(want, cur_gen);
     return true;
   }
@@ -4692,6 +4718,32 @@ bool net_route_fd(int fd) {
 
 // write and writev are sends too. Keep the whole vector in one datagram and
 // leave the descriptor's blocking mode alone for reads and other holders.
+bool net_inet_dgram_write(int fd, iovec* iov, int count, Sys* out) {
+  if (!wifi::enabled()) return false;
+  int stype = 0;
+  socklen_t slen = sizeof stype;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0 || stype != SOCK_DGRAM)
+    return false;
+  sockaddr_storage peer{};
+  socklen_t plen = sizeof peer;
+  if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &plen) != 0)
+    return false;
+  if (peer.ss_family != AF_INET && peer.ss_family != AF_INET6)
+    return false;
+  BindHold bind_guard(fd, true);
+  if (!maybe_bind_network(fd, reinterpret_cast<const sockaddr*>(&peer), bind_guard.meta)) {
+    *out = Sys::fail(d::err(ENETUNREACH));
+    return true;
+  }
+  threads::BlockingGuard bg(threads::fd_may_block(fd));
+  msghdr msg{};
+  msg.msg_iov = iov;
+  msg.msg_iovlen = static_cast<size_t>(count);
+  long r = count == 1 ? write(fd, iov[0].iov_base, iov[0].iov_len) : sendmsg(fd, &msg, MSG_NOSIGNAL);
+  *out = host(r);
+  return true;
+}
+
 Sys net_dgram_write(int fd, iovec* iov, int count) {
   BindHold bind_guard;
   if (wifi::enabled() && !maybe_bind_connected_dgram(fd, bind_guard))

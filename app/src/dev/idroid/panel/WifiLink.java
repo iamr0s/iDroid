@@ -399,7 +399,7 @@ final class WifiLink {
             candidates.put(entry.getKey(),
                     e.caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED));
         }
-        Network chosen = NetworkLink.selectWifiCandidate(candidates, active);
+        Network chosen = NetworkLink.selectWifiNetwork(candidates, active);
         return chosen != null ? wifiNetworks.get(chosen) : null;
     }
 

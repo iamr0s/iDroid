@@ -177,5 +177,16 @@ public final class NetworkLinkTest {
         wifiCands.remove("ap-val");
         check("ap-car".equals(NetworkLink.selectWifiCandidate(wifiCands, "cell")),
                 "remaining Wi-Fi candidate must stay selected after losing another AP");
+
+        // Two equally ranked unvalidated APs must pick the same winner regardless of insertion order.
+        java.util.LinkedHashMap<String, Boolean> order1 = new java.util.LinkedHashMap<>();
+        order1.put("ap-10", false);
+        order1.put("ap-20", false);
+        java.util.LinkedHashMap<String, Boolean> order2 = new java.util.LinkedHashMap<>();
+        order2.put("ap-20", false);
+        order2.put("ap-10", false);
+        check("ap-20".equals(NetworkLink.selectWifiCandidate(order1, "cell"))
+                && "ap-20".equals(NetworkLink.selectWifiCandidate(order2, "cell")),
+                "tie-breaker must be independent of insertion order");
     }
 }
