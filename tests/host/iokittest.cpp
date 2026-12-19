@@ -3253,16 +3253,9 @@ auto test_compass_motion = []() {
       uint64_t fp_addr = 0;
       memcpy(&fp_addr, fp_map.payload.data(), 8);
       auto* fp = reinterpret_cast<uint32_t*>(fp_addr);
-      auto call_fp2 = [&]() {
-        std::string req;
-        put32(req, 2);  // selector 2: copy latest event
-        put32(req, 0);  // scalar_cnt
-        put32(req, 0);  // inband_cnt
-        put32(req, 0);  // ool_size
-        put32(req, 0);  // scalar_out
-        put32(req, 0);  // inband_out
-        put32(req, 0);  // ool_out
-        ask(2865, static_cast<uint32_t>(fp_conn), req, nullptr, mig::Kobj::kIoConnect);
+      auto call_fp2 = [&](const char* label) {
+        auto r = call_method(fp_conn, 2, {}, nullptr, 0, 0);
+        expect(label, r.ret, 0);
         return __atomic_load_n(fp, __ATOMIC_ACQUIRE);
       };
       struct timespec ts{};
@@ -3270,9 +3263,11 @@ auto test_compass_motion = []() {
       const uint64_t mono_now = static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
                                 static_cast<uint64_t>(ts.tv_nsec);
       send_sample(0x103u, mono_now);
-      expect("compass fastpath fresh sample copies 164B", call_fp2(), 164);
+      expect("compass fastpath fresh sample copies 164B",
+             call_fp2("compass fastpath fresh selector 2 ret"), 164);
       send_sample(0x103u, mono_now - 5'000'000'000ULL);
-      expect("compass fastpath delayed sample expires to 0", call_fp2(), 0);
+      expect("compass fastpath delayed sample expires to 0",
+             call_fp2("compass fastpath delayed selector 2 ret"), 0);
     }
   }
   munmap(rate_buf, 4096);
