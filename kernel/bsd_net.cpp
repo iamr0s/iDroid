@@ -3332,16 +3332,18 @@ Sys set_bound_if_option(int fd, uint64_t val_addr, uint64_t val_len) {
   BindHold bind_guard(fd, true);
   auto m = bind_guard.meta ? bind_guard.meta : socket_meta(fd, true);
   SharedBinding* sb = bind_guard.sb;
-  auto set_all = [&](uint32_t bif, uint8_t nb, uint32_t ng) {
+  auto set_all = [&](uint32_t bif, uint8_t nb, uint32_t ng, uint64_t nh) {
     if (sb) {
       sb->bound_if.store(bif, std::memory_order_release);
       sb->net_bound.store(nb, std::memory_order_release);
       sb->net_bound_gen.store(ng, std::memory_order_release);
+      sb->net_bound_handle.store(nh, std::memory_order_release);
     }
     if (m) {
       m->bound_if.store(bif, std::memory_order_release);
       m->net_bound.store(nb, std::memory_order_release);
       m->net_bound_gen.store(ng, std::memory_order_release);
+      m->net_bound_handle.store(nh, std::memory_order_release);
     }
   };
   auto is_bound = [&] {
@@ -3350,22 +3352,38 @@ Sys set_bound_if_option(int fd, uint64_t val_addr, uint64_t val_len) {
   };
   if (idx == 0) {
     if (is_bound()) {
-      if (!unbind_socket_network(fd)) return Sys::fail(d::err(ENETUNREACH));
+      BindResult res = bind_socket_via_host_ex(fd, 3);
+      if (res == BindResult::Unconfirmed) {
+        set_all(0, kBindUnknown, 0, 0);
+        return Sys::fail(d::err(ENETUNREACH));
+      }
+      if (res != BindResult::Ok) return Sys::fail(d::err(ENETUNREACH));
     }
-    set_all(0, 0, 0);
+    set_all(0, 0, 0, 0);
     return Sys::ok();
   }
   if (wifi::enabled() && (idx == kInterfaceIndex || idx == kWanInterfaceIndex)) {
     const uint32_t cur_gen = current_wan_route_gen();
-    if (!bind_socket_via_host(fd, idx == kWanInterfaceIndex ? 1 : 0))
+    const uint8_t want = (idx == kWanInterfaceIndex) ? 2 : 1;
+    const uint64_t cur_handle = read_published_net_handle(want);
+    BindResult res = bind_socket_via_host_ex(fd, want == 2 ? 1 : 0);
+    if (res == BindResult::Unconfirmed) {
+      set_all(idx, kBindUnknown, 0, 0);
       return Sys::fail(d::err(ENETUNREACH));
-    set_all(idx, idx == kWanInterfaceIndex ? 2 : 1, cur_gen);
+    }
+    if (res != BindResult::Ok) return Sys::fail(d::err(ENETUNREACH));
+    set_all(idx, want, cur_gen, cur_handle);
     return Sys::ok();
   }
   if (m) {
     if (is_bound()) {
-      if (!unbind_socket_network(fd)) return Sys::fail(d::err(ENETUNREACH));
-      set_all(idx, 0, 0);
+      BindResult res = bind_socket_via_host_ex(fd, 3);
+      if (res == BindResult::Unconfirmed) {
+        set_all(idx, kBindUnknown, 0, 0);
+        return Sys::fail(d::err(ENETUNREACH));
+      }
+      if (res != BindResult::Ok) return Sys::fail(d::err(ENETUNREACH));
+      set_all(idx, 0, 0, 0);
     } else {
       if (sb) sb->bound_if.store(idx, std::memory_order_release);
       m->bound_if.store(idx, std::memory_order_release);
@@ -5536,13 +5554,6 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
       if ((ep.srcif && !valid_guest_ifindex(ep.srcif)) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
-      if (ep.srcif == kInterfaceIndex || ep.srcif == kWanInterfaceIndex) {
-        if (auto m = socket_meta(fd, true)) {
-          m->bound_if.store(ep.srcif, std::memory_order_release);
-          if (auto* sb = ensure_shared_binding(*m))
-            sb->bound_if.store(ep.srcif, std::memory_order_release);
-        }
-      }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
       if (!e && dst.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(dst);
@@ -5565,6 +5576,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       bool done;
       if (!e) e = lo_route(fd, dst, false, &done);
+      if (!e && (ep.srcif == kInterfaceIndex || ep.srcif == kWanInterfaceIndex)) {
+        BindHold bind_guard(fd, true);
+        if (bind_guard.meta) {
+          bind_guard.meta->bound_if.store(ep.srcif, std::memory_order_release);
+          if (bind_guard.sb)
+            bind_guard.sb->bound_if.store(ep.srcif, std::memory_order_release);
+        }
+      }
       *out = e ? Sys::fail(e) : lo_connected(fd, dst, connect_socket(fd, dst));
       if (!out->err || out->err == d::EINPROGRESS_) {
         if (a[6]) *gp<size_t>(a[6]) = 0;

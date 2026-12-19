@@ -109,7 +109,7 @@ final class Kernel {
     private static State bootInner(Context c, boolean safe) {
         gpuRequired = false;
         ExitReport.finish();
-        NetworkLink.start(c, home(c), Device.current(c).ios());
+        NetworkLink.start(c, home(c), Device.current(c).wifiBridge());
         AndroidFolder.start(c, Device.current(c));
         // A surviving guest child can still answer the panel after launchd was killed.
         // Only trust the socket when we have no launchd handle (an earlier app process).

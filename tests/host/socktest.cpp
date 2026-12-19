@@ -2464,21 +2464,26 @@ int main() {
     }
   }
 
-  // Dual-NIC regression tests for the 4 Codex review findings in kernel/bsd_net.cpp.
+  // Dual-NIC regression tests for the Codex review findings in kernel/bsd_net.cpp.
   {
     const char* tmp_base = getenv("TMPDIR");
-    if (!tmp_base || !*tmp_base) tmp_base = "/tmp";
+    if (!tmp_base || !*tmp_base) {
+#ifdef __ANDROID__
+      tmp_base = "/data/local/tmp";
+#else
+      tmp_base = "/tmp";
+#endif
+    }
     char dual_dir[4096];
     snprintf(dual_dir, sizeof dual_dir, "%s/idroid-dualnic-XXXXXX", tmp_base);
     bool dual_dir_ok = mkdtemp(dual_dir) != nullptr;
     std::string saved_root = test_root;
-    std::string home = dual_dir_ok ? std::string(dual_dir) : std::string("/tmp");
-    std::string dual_root = home + "/root";
-    if (dual_dir_ok) {
-      mkdir(dual_root.c_str(), 0700);
+    std::string home = dual_dir_ok ? std::string(dual_dir) : std::string();
+    std::string dual_root = dual_dir_ok ? (home + "/root") : std::string();
+    bool dual_root_ok = dual_dir_ok && mkdir(dual_root.c_str(), 0700) == 0;
+    check("dual-nic: temp directory created", dual_root_ok);
+    if (dual_root_ok) {
       test_root = dual_root;
-    }
-    check("dual-nic: temp directory created", dual_dir_ok);
 
     // 1. Minor (~5397): explicit AF_UNSPEC disconnect clears private loopback UDP peer record.
     trap::Sys lo_srv = call(B_socket, {2, SOCK_DGRAM, 0});
@@ -2664,15 +2669,37 @@ int main() {
           int after_sel1 = sel1_count.load(std::memory_order_acquire);
           check("dual-nic ack: lost ack forces fresh sel=1 bind on next WAN send",
                 sel0_count.load(std::memory_order_acquire) >= 1 && after_sel1 > before_sel1);
+          // Also verify setsockopt(IP_BOUND_IF) with a lost ack leaves binding unknown.
+          mode.store(0, std::memory_order_release);
+          uint32_t if_en1 = 5, if_en0 = 4;
+          memcpy(P<void>(kData), &if_en1, sizeof if_en1);
+          check("dual-nic ack: setsockopt IP_BOUND_IF en1",
+                !call(B_setsockopt, {static_cast<uint64_t>(ufd), IPPROTO_IP, 25 /* IP_BOUND_IF */,
+                                     G(kData), sizeof if_en1}).err);
+          // Drop ack on sel=0 (en0) during setsockopt switch from en1 to en0.
+          mode.store(2, std::memory_order_release);
+          memcpy(P<void>(kData), &if_en0, sizeof if_en0);
+          trap::Sys so_lost = call(B_setsockopt, {static_cast<uint64_t>(ufd), IPPROTO_IP, 25 /* IP_BOUND_IF */,
+                                                  G(kData), sizeof if_en0});
+          // Since bound_if is now en0 with kBindUnknown, next send must re-issue sel=0 rather
+          // than reusing the previous cached en1 binding.
+          int before_so_sel0 = sel0_count.load(std::memory_order_acquire);
+          mode.store(0, std::memory_order_release);
+          memcpy(P<void>(kData), wan_sa, sizeof wan_sa);
+          (void)call(B_sendto, {static_cast<uint64_t>(ufd), G(kData + 64), 2, 0, G(kData), 16});
+          int after_so_sel0 = sel0_count.load(std::memory_order_acquire);
+          check("dual-nic ack: setsockopt lost ack forces fresh sel=0 bind on next send",
+                so_lost.err != 0 && after_so_sel0 > before_so_sel0);
           trap::net_fd_closed(ufd);
           close(ufd);
         }
       }
 
-      // 4. Minor (~3014): explicit disconnect in child clears shared peer so parent does not reconnect.
+      // 4. Minor (~3014): explicit disconnect in child clears shared peer so parent's saved_peer does not reconnect.
       {
         write_text(v4_path, "v4-fork-test\n");
         mode.store(0, std::memory_order_release);
+        sel1_count.store(0, std::memory_order_release);
         trap::Sys us = call(B_socket, {2, SOCK_DGRAM, 0});
         if (!us.err) {
           int ufd = static_cast<int>(us.v0);
@@ -2680,6 +2707,16 @@ int main() {
           memcpy(P<void>(kData), wan_sa, sizeof wan_sa);
           check("dual-nic fork: initial WAN connect",
                 !call(B_connect, {static_cast<uint64_t>(ufd), G(kData), 16}).err);
+          // Force a handover that disconnects and fails to reconnect, populating saved_peer.
+          write_text(v4_path, "v4-fork-handover\n");
+          mode.store(1, std::memory_order_release);
+          uint8_t lan_sa[16] = {16, 2, 0x27, 0x0f, 169, 254, 1, 2};
+          memcpy(P<void>(kData), lan_sa, sizeof lan_sa);
+          uint8_t payload[2] = {'z', 'z'};
+          memcpy(P<void>(kData + 64), payload, sizeof payload);
+          (void)call(B_sendto, {static_cast<uint64_t>(ufd), G(kData + 64), 2, 0, G(kData), 16});
+          // Now trigger destination-less WAN send while sel=1 fails so saved_peer is retained.
+          (void)call(B_sendto, {static_cast<uint64_t>(ufd), G(kData + 64), 2, 0, 0, 0});
           trap::necp_before_fork();
           pid_t pid = fork();
           trap::necp_after_fork();
@@ -2692,11 +2729,15 @@ int main() {
           }
           int st = 0;
           waitpid(pid, &st, 0);
-          uint8_t payload[2] = {'z', 'z'};
+          // Restore connectivity; parent must not reconnect using stale saved_peer.
+          mode.store(0, std::memory_order_release);
+          int before_fork_sel1 = sel1_count.load(std::memory_order_acquire);
           memcpy(P<void>(kData), payload, sizeof payload);
           trap::Sys sr = call(B_sendto, {static_cast<uint64_t>(ufd), G(kData), 2, 0, 0, 0});
-          check("dual-nic fork: shared disconnect stops parent destination-less send from reconnecting",
-                WIFEXITED(st) && WEXITSTATUS(st) == 0 && sr.err != 0);
+          int after_fork_sel1 = sel1_count.load(std::memory_order_acquire);
+          check("dual-nic fork: shared disconnect stops parent saved_peer from reconnecting",
+                WIFEXITED(st) && WEXITSTATUS(st) == 0 && sr.err != 0 &&
+                    after_fork_sel1 == before_fork_sel1);
           trap::net_fd_closed(ufd);
           close(ufd);
         }
@@ -2717,10 +2758,9 @@ int main() {
     }
     unlink(lock_path.c_str());
     test_root = saved_root;
-    if (dual_dir_ok) {
-      rmdir(dual_root.c_str());
-      rmdir(dual_dir);
-    }
+    rmdir(dual_root.c_str());
+  }
+    if (dual_dir_ok) rmdir(dual_dir);
   }
 
   if (failures) {

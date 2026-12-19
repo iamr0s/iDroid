@@ -974,7 +974,25 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return new ArrayList<>(ordered);
     }
 
-    private List<LinkSnapshot> collectOrderedLinkProperties() {
+    static <T> boolean shouldSuppressDnsForUnvalidatedVpn(
+            T defaultNet,
+            Collection<T> vpnNets,
+            Collection<T> orderedWanNets) {
+        return defaultNet != null
+                && vpnNets != null && vpnNets.contains(defaultNet)
+                && (orderedWanNets == null || !orderedWanNets.contains(defaultNet));
+    }
+
+    private static final class OrderedLinks {
+        final List<LinkSnapshot> snapshots;
+        final boolean suppressDns;
+        OrderedLinks(List<LinkSnapshot> snapshots, boolean suppressDns) {
+            this.snapshots = snapshots;
+            this.suppressDns = suppressDns;
+        }
+    }
+
+    private OrderedLinks collectOrderedLinkProperties() {
         Network activeDefault = activeDefaultNetworkLocked();
         List<Network> nets = orderNetworksForWan(
                 activeDefault,
@@ -985,6 +1003,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 vpnNetworks,
                 eligibleValidatedVpnsLocked(activeDefault),
                 vpnOnUnvalidatedWifi);
+        boolean suppressDns = shouldSuppressDnsForUnvalidatedVpn(activeDefault, vpnNetworks, nets);
         List<LinkSnapshot> out = new ArrayList<>(nets.size());
         for (Network n : nets) {
             try {
@@ -998,7 +1017,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             } catch (RuntimeException ignored) {
             }
         }
-        return out;
+        return new OrderedLinks(out, suppressDns);
     }
 
     private static final class LinkSnapshot {
@@ -1077,7 +1096,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
 
     // 16-byte IPv4 records: address, mask, gateway, flags (bit 0: default), all network order.
     private void refreshAll() {
-        List<LinkSnapshot> snapshots = collectOrderedLinkProperties();
+        OrderedLinks ordered = collectOrderedLinkProperties();
+        List<LinkSnapshot> snapshots = ordered.snapshots;
         List<LinkProperties> allProps = new ArrayList<>(snapshots.size());
         for (LinkSnapshot snapshot : snapshots) allProps.add(snapshot.properties);
         File tmp = new File(home, "network-v4.tmp");
@@ -1105,7 +1125,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             }
             writeWifiIfIndex();
             writeNetHandles();
-            writeDns(allProps);
+            writeDns(ordered.suppressDns ? Collections.emptyList() : allProps);
             if (!tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
             WifiLink.refresh();
         } catch (IOException e) {

@@ -331,6 +331,26 @@ public final class NetworkDnsReplay {
             duplicate(networks("primary"), Arrays.asList(
                     properties("plain", "192.0.2.1", "2001:db8::1"),
                     properties(2, "active")), networkBytes("primary"));
+        } else if (scenario.equals("unvalidated-vpn")) {
+            // Validated Wi-Fi + unvalidated default VPN: orderNetworksForWan excludes the
+            // unvalidated VPN from WAN, so DNS suppression must prevent leaking Wi-Fi DNS.
+            String wifi = "wifi", vpn = "vpn";
+            List<String> vpnNets = Collections.singletonList(vpn);
+            List<String> ordered = NetworkLink.orderNetworksForWan(
+                    vpn, wifi, true, null, Collections.emptyList(), vpnNets,
+                    Collections.emptyList(), Collections.emptySet());
+            check(ordered.equals(Collections.singletonList(wifi)),
+                    "expected validated Wi-Fi only, got " + ordered);
+            check(NetworkLink.shouldSuppressDnsForUnvalidatedVpn(vpn, vpnNets, ordered),
+                    "unvalidated default VPN must suppress underlying Wi-Fi DNS");
+            update(Collections.emptyList());
+            expect(new byte[0]);
+            // Once the VPN validates, it enters ordered WAN and suppression clears.
+            List<String> orderedValidated = NetworkLink.orderNetworksForWan(
+                    vpn, wifi, true, null, Collections.emptyList(), vpnNets,
+                    vpnNets, Collections.emptySet());
+            check(!NetworkLink.shouldSuppressDnsForUnvalidatedVpn(vpn, vpnNets, orderedValidated),
+                    "validated default VPN must not suppress DNS");
         } else {
             throw new AssertionError("unknown scenario " + scenario);
         }
@@ -418,6 +438,9 @@ class NetworkDnsTest(unittest.TestCase):
         for kind in ("primary", "fallback", "secondary-strict", "secondary-active"):
             with self.subTest(kind=kind):
                 self.replay("multi-changed", kind)
+
+    def test_unvalidated_default_vpn_suppresses_wifi_dns(self):
+        self.replay("unvalidated-vpn")
 
 
 if __name__ == "__main__":

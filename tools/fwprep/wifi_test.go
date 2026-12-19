@@ -291,12 +291,16 @@ func TestSyncWifiServiceMirrorsPrimaryProxy(t *testing.T) {
 	doc := readDoc()
 	services := doc["NetworkServices"].(map[string]any)
 	dev := services[wifiServiceID].(map[string]any)
+	wan := services[wanServiceID].(map[string]any)
 	existing := services[existingID].(map[string]any)
 	if !reflect.DeepEqual(dev["Proxies"], existing["Proxies"]) {
 		t.Fatalf("dev proxies = %#v, want %#v", dev["Proxies"], existing["Proxies"])
 	}
+	if !reflect.DeepEqual(wan["Proxies"], existing["Proxies"]) {
+		t.Fatalf("wan proxies = %#v, want %#v", wan["Proxies"], existing["Proxies"])
+	}
 	order := doc["Sets"].(map[string]any)[setID].(map[string]any)["Network"].(map[string]any)["Global"].(map[string]any)["IPv4"].(map[string]any)["ServiceOrder"].([]any)
-	if !reflect.DeepEqual(order, []any{wifiServiceID, existingID}) {
+	if !reflect.DeepEqual(order, []any{wanServiceID, wifiServiceID, existingID}) {
 		t.Fatalf("ServiceOrder = %#v", order)
 	}
 
@@ -334,6 +338,20 @@ func TestSyncWifiServiceMirrorsPrimaryProxy(t *testing.T) {
 	}
 	if gotProxies["FTPPassive"] != uint64(1) {
 		t.Fatalf("disabled proxy dict did not mirror: %#v", gotProxies)
+	}
+
+	// Disabling Wi-Fi removes both synthetic services and their links.
+	if err := syncWifiService(root, false); err != nil {
+		t.Fatal(err)
+	}
+	doc = readDoc()
+	services = doc["NetworkServices"].(map[string]any)
+	if _, ok := services[wanServiceID]; ok {
+		t.Fatalf("wan service not removed when disabled")
+	}
+	setSvc := doc["Sets"].(map[string]any)[setID].(map[string]any)["Network"].(map[string]any)["Service"].(map[string]any)
+	if _, ok := setSvc[wanServiceID]; ok {
+		t.Fatalf("wan service link not removed when disabled")
 	}
 }
 
@@ -395,7 +413,7 @@ func TestSyncWifiServiceSkipsMissingAndNonEn0Services(t *testing.T) {
 		t.Fatalf("mirrored proxy = %v, want en0 service proxy 192.0.2.40", got)
 	}
 	order := doc["Sets"].(map[string]any)[setID].(map[string]any)["Network"].(map[string]any)["Global"].(map[string]any)["IPv4"].(map[string]any)["ServiceOrder"].([]any)
-	want := []any{wifiServiceID, missing, otherID, en0ID}
+	want := []any{wanServiceID, wifiServiceID, missing, otherID, en0ID}
 	if !reflect.DeepEqual(order, want) {
 		t.Fatalf("ServiceOrder = %#v, want %#v", order, want)
 	}
