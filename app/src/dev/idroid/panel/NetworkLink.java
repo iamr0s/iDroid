@@ -112,6 +112,17 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return bestValidated != null ? bestValidated : bestFallback;
     }
 
+    static boolean isUsableWifi(boolean hasWifiTransport, boolean isLocalNetwork) {
+        return hasWifiTransport && !isLocalNetwork;
+    }
+
+    static boolean isUsableWifi(NetworkCapabilities caps) {
+        if (caps == null) return false;
+        boolean local = Build.VERSION.SDK_INT >= 36
+                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_LOCAL_NETWORK);
+        return isUsableWifi(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI), local);
+    }
+
     static Network selectWifiNetwork(Map<Network, Boolean> candidates, Network active) {
         return selectWifiCandidate(candidates, active, (a, b) -> {
             long ha = 0L, hb = 0L;
@@ -133,7 +144,15 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 if (current != NetworkLink.this) return;
                 NetworkCapabilities caps = null;
                 try { caps = cm.getNetworkCapabilities(network); } catch (RuntimeException ignored) { }
-                boolean validated = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                if (!isUsableWifi(caps)) {
+                    if (wifiCandidates.remove(network) == null) return;
+                    recomputeWifiSelectionLocked();
+                    reevaluateVpnUnderlaysLocked();
+                    syncCellularRequest();
+                    refreshAll();
+                    return;
+                }
+                boolean validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
                 wifiCandidates.put(network, validated);
                 recomputeWifiSelectionLocked();
                 reevaluateVpnUnderlaysLocked();
@@ -145,7 +164,15 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this) return;
-                boolean validated = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                if (!isUsableWifi(caps)) {
+                    if (wifiCandidates.remove(network) == null) return;
+                    recomputeWifiSelectionLocked();
+                    reevaluateVpnUnderlaysLocked();
+                    syncCellularRequest();
+                    refreshAll();
+                    return;
+                }
+                boolean validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
                 Boolean prev = wifiCandidates.put(network, validated);
                 Network prevSelected = wifiNetwork;
                 boolean prevValidated = wifiValidated;
@@ -167,7 +194,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 if (!wifiCandidates.containsKey(network)) {
                     NetworkCapabilities caps = null;
                     try { caps = cm.getNetworkCapabilities(network); } catch (RuntimeException ignored) { }
-                    boolean validated = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                    if (!isUsableWifi(caps)) return;
+                    boolean validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
                     wifiCandidates.put(network, validated);
                 }
                 recomputeWifiSelectionLocked();

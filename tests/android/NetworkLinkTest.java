@@ -188,5 +188,16 @@ public final class NetworkLinkTest {
         check("ap-20".equals(NetworkLink.selectWifiCandidate(order1, "cell"))
                 && "ap-20".equals(NetworkLink.selectWifiCandidate(order2, "cell")),
                 "tie-breaker must be independent of insertion order");
+
+        // LOCAL_NETWORK Wi-Fi (e.g. Android 16+ wlan2 hotspot/P2P) must be excluded, while
+        // regular TRANSPORT_WIFI (with or without INTERNET, e.g. CarPlay SoftAP) stays eligible.
+        check(NetworkLink.isUsableWifi(true, false),
+                "regular TRANSPORT_WIFI (including no-internet CarPlay SoftAP) must be kept");
+        check(!NetworkLink.isUsableWifi(true, true),
+                "LOCAL_NETWORK Wi-Fi must be excluded");
+        check(!NetworkLink.isUsableWifi(false, false),
+                "non-Wi-Fi transport must be excluded");
+        check(!NetworkLink.isUsableWifi(false, true),
+                "non-Wi-Fi LOCAL_NETWORK must be excluded");
     }
 }

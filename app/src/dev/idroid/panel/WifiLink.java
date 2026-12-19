@@ -165,7 +165,7 @@ final class WifiLink {
                 Network cur = cm.getActiveNetwork();
                 if (cur != null) {
                     NetworkCapabilities caps = cm.getNetworkCapabilities(cur);
-                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    if (NetworkLink.isUsableWifi(caps) &&
                             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
                         LinkProperties props = cm.getLinkProperties(cur);
                         synchronized (lock) {
@@ -397,7 +397,7 @@ final class WifiLink {
         java.util.LinkedHashMap<Network, Boolean> candidates = new java.util.LinkedHashMap<>();
         for (Map.Entry<Network, NetEntry> entry : wifiNetworks.entrySet()) {
             NetEntry e = entry.getValue();
-            if (e == null || e.caps == null || !e.caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
+            if (e == null || !NetworkLink.isUsableWifi(e.caps))
                 continue;
             candidates.put(entry.getKey(),
                     e.caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED));
@@ -493,7 +493,7 @@ final class WifiLink {
                 props = chosen.props;
             }
         }
-        boolean associated = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        boolean associated = NetworkLink.isUsableWifi(caps);
         if (associated) powered = true;
 
         int rssi = -52;
