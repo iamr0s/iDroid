@@ -14,6 +14,7 @@
 #include <android/data_space.h>
 #include <android/hardware_buffer.h>
 #include <android/log.h>
+#include <android/multinetwork.h>
 #include <android/native_window_jni.h>
 #include <android/surface_control.h>
 #include <dirent.h>
@@ -1633,4 +1634,21 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setDisplayRefreshRate(
     send_display_refresh_locked();
   }
   pthread_mutex_unlock(&g_client_lock);
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_NetworkLink_unbindSocketFd(
+    JNIEnv* env, jclass cls, jobject fd_obj) {
+  (void)cls;
+  if (!fd_obj) return JNI_FALSE;
+  static jfieldID desc_field = NULL;
+  if (!desc_field) {
+    jclass fd_cls = (*env)->FindClass(env, "java/io/FileDescriptor");
+    if (!fd_cls) return JNI_FALSE;
+    desc_field = (*env)->GetFieldID(env, fd_cls, "descriptor", "I");
+    (*env)->DeleteLocalRef(env, fd_cls);
+    if (!desc_field) return JNI_FALSE;
+  }
+  int fd = (*env)->GetIntField(env, fd_obj, desc_field);
+  if (fd < 0) return JNI_FALSE;
+  return android_setsocknetwork(NETWORK_UNSPECIFIED, fd) == 0 ? JNI_TRUE : JNI_FALSE;
 }

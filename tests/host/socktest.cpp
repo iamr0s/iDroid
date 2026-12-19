@@ -104,8 +104,11 @@ namespace torch {
 bool is_inherited_writable(int) { return false; }
 bool is_writable_fd(int) { return false; }
 }  // namespace torch
+static bool g_wifi_enabled = false;
 namespace wifi {
-bool enabled() { return false; }
+struct Report;
+bool enabled() { return g_wifi_enabled; }
+bool current(Report*) { return false; }
 int open_kev_socket() { return -1; }
 void on_fd_closed(int) {}
 }  // namespace wifi
@@ -2458,6 +2461,265 @@ int main() {
         close(native_pair[0]);
         close(native_pair[1]);
       }
+    }
+  }
+
+  // Dual-NIC regression tests for the 4 Codex review findings in kernel/bsd_net.cpp.
+  {
+    const char* tmp_base = getenv("TMPDIR");
+    if (!tmp_base || !*tmp_base) tmp_base = "/tmp";
+    char dual_dir[4096];
+    snprintf(dual_dir, sizeof dual_dir, "%s/idroid-dualnic-XXXXXX", tmp_base);
+    bool dual_dir_ok = mkdtemp(dual_dir) != nullptr;
+    std::string saved_root = test_root;
+    std::string home = dual_dir_ok ? std::string(dual_dir) : std::string("/tmp");
+    std::string dual_root = home + "/root";
+    if (dual_dir_ok) {
+      mkdir(dual_root.c_str(), 0700);
+      test_root = dual_root;
+    }
+    check("dual-nic: temp directory created", dual_dir_ok);
+
+    // 1. Minor (~5397): explicit AF_UNSPEC disconnect clears private loopback UDP peer record.
+    trap::Sys lo_srv = call(B_socket, {2, SOCK_DGRAM, 0});
+    trap::Sys lo_cli = call(B_socket, {2, SOCK_DGRAM, 0});
+    check("dual-nic lo: open sockets", !lo_srv.err && !lo_cli.err);
+    if (!lo_srv.err && !lo_cli.err) {
+      int sfd = static_cast<int>(lo_srv.v0);
+      int cfd = static_cast<int>(lo_cli.v0);
+      uint8_t sa_lo[16] = {16, 2, 0, 53, 127, 0, 0, 1};
+      memcpy(P<void>(kData), sa_lo, sizeof sa_lo);
+      check("dual-nic lo: bind 127.0.0.1:53", !call(B_bind, {static_cast<uint64_t>(sfd), G(kData), 16}).err);
+      memcpy(P<void>(kData), sa_lo, sizeof sa_lo);
+      check("dual-nic lo: connect 127.0.0.1:53", !call(B_connect, {static_cast<uint64_t>(cfd), G(kData), 16}).err);
+      uint8_t sa_unspec[16] = {16, AF_UNSPEC};
+      memcpy(P<void>(kData), sa_unspec, sizeof sa_unspec);
+      check("dual-nic lo: explicit AF_UNSPEC disconnect",
+            !call(B_connect, {static_cast<uint64_t>(cfd), G(kData), 16}).err);
+      uint8_t msg[4] = {'p', 'i', 'n', 'g'};
+      memcpy(P<void>(kData), msg, sizeof msg);
+      trap::Sys sr = call(B_sendto, {static_cast<uint64_t>(cfd), G(kData), 4, 0, 0, 0});
+      check("dual-nic lo: destination-less send after disconnect fails without reconnect",
+            sr.err != 0);
+      trap::net_fd_closed(cfd);
+      close(cfd);
+      trap::net_fd_closed(sfd);
+      close(sfd);
+    }
+
+    // Helper setup for Findings 1, 2, and 3: network-dns.lock held by child, net-handles,
+    // network-v4, and fake net-bind.sock server.
+    std::string lock_path = home + "/network-dns.lock";
+    std::string handles_path = home + "/net-handles";
+    std::string v4_path = home + "/network-v4";
+    std::string bind_path = home + "/net-bind.sock";
+
+    int lock_ready_pipe[2]{-1, -1}, lock_stop_pipe[2]{-1, -1};
+    pid_t lock_pid = -1;
+    if (pipe(lock_ready_pipe) == 0 && pipe(lock_stop_pipe) == 0) {
+      lock_pid = fork();
+      if (lock_pid == 0) {
+        close(lock_ready_pipe[0]);
+        close(lock_stop_pipe[1]);
+        int lfd = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (lfd >= 0) {
+          struct flock fl{};
+          fl.l_type = F_WRLCK;
+          fl.l_whence = SEEK_SET;
+          (void)fcntl(lfd, F_SETLK, &fl);
+        }
+        char b = 1;
+        (void)write(lock_ready_pipe[1], &b, 1);
+        (void)read(lock_stop_pipe[0], &b, 1);
+        _exit(0);
+      }
+      close(lock_ready_pipe[1]);
+      close(lock_stop_pipe[0]);
+      char b = 0;
+      (void)read(lock_ready_pipe[0], &b, 1);
+      close(lock_ready_pipe[0]);
+    }
+
+    auto write_text = [](const std::string& p, const char* s) {
+      if (FILE* f = fopen(p.c_str(), "w")) {
+        fputs(s, f);
+        fclose(f);
+      }
+    };
+    write_text(handles_path, "100 200\n");
+    write_text(v4_path, "v1\n");
+
+    unlink(bind_path.c_str());
+    int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un bun{};
+    bun.sun_family = AF_UNIX;
+    strncpy(bun.sun_path, bind_path.c_str(), sizeof(bun.sun_path) - 1);
+    bool srv_ok = srv >= 0 && bind(srv, reinterpret_cast<sockaddr*>(&bun),
+                                   static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + bind_path.size() + 1)) == 0 &&
+                  listen(srv, 16) == 0;
+    check("dual-nic: fake net-bind.sock listening", srv_ok);
+
+    if (srv_ok) {
+      std::atomic<bool> stop_srv{false};
+      std::atomic<int> mode{0};  // 0=ack(0), 1=reject sel=1 with ack(1), 2=drop ack on sel=0
+      std::atomic<int> sel0_count{0}, sel1_count{0}, sel3_count{0};
+      std::thread srv_thread([&] {
+        while (!stop_srv.load(std::memory_order_acquire)) {
+          pollfd pfd{srv, POLLIN, 0};
+          if (poll(&pfd, 1, 20) <= 0) continue;
+          int c = accept(srv, nullptr, nullptr);
+          if (c < 0) continue;
+          uint8_t sel = 0xff;
+          alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))]{};
+          iovec iov{&sel, 1};
+          msghdr mh{};
+          mh.msg_iov = &iov;
+          mh.msg_iovlen = 1;
+          mh.msg_control = cbuf;
+          mh.msg_controllen = sizeof cbuf;
+          if (recvmsg(c, &mh, 0) == 1) {
+            for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
+              if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                int rfd = -1;
+                memcpy(&rfd, CMSG_DATA(cm), sizeof rfd);
+                if (rfd >= 0) close(rfd);
+              }
+            }
+            if (sel == 0) sel0_count.fetch_add(1, std::memory_order_acq_rel);
+            else if (sel == 1) sel1_count.fetch_add(1, std::memory_order_acq_rel);
+            else if (sel == 3) sel3_count.fetch_add(1, std::memory_order_acq_rel);
+            int m = mode.load(std::memory_order_acquire);
+            if (m == 2 && sel == 0) {
+              close(c);  // simulate lost acknowledgement / timeout
+              continue;
+            }
+            uint8_t ack = (m == 1 && sel == 1) ? 1 : 0;
+            (void)send(c, &ack, 1, MSG_NOSIGNAL);
+          }
+          close(c);
+        }
+      });
+
+      g_wifi_enabled = true;
+
+      // 2. Major (~3067): unsuccessful WAN probe must not disconnect an unchanged UDP session.
+      {
+        mode.store(0, std::memory_order_release);
+        sel1_count.store(0, std::memory_order_release);
+        sel3_count.store(0, std::memory_order_release);
+        trap::Sys us = call(B_socket, {2, SOCK_DGRAM, 0});
+        if (!us.err) {
+          int ufd = static_cast<int>(us.v0);
+          uint8_t wan_sa[16] = {16, 2, 0x27, 0x0f, 198, 51, 100, 1};  // 198.51.100.1:9999
+          memcpy(P<void>(kData), wan_sa, sizeof wan_sa);
+          check("dual-nic probe: initial WAN connect",
+                !call(B_connect, {static_cast<uint64_t>(ufd), G(kData), 16}).err);
+          sockaddr_in local_before{}, peer_after{};
+          socklen_t llen = sizeof local_before, plen = sizeof peer_after;
+          int gsn_ok = getsockname(ufd, reinterpret_cast<sockaddr*>(&local_before), &llen);
+          // Bump network-v4 to invalidate cached wan_ifindex, then reject sel=1 with ack=1.
+          write_text(v4_path, "v2-refresh\n");
+          mode.store(1, std::memory_order_release);
+          uint8_t payload[2] = {'h', 'i'};
+          memcpy(P<void>(kData), payload, sizeof payload);
+          (void)call(B_sendto, {static_cast<uint64_t>(ufd), G(kData), 2, 0, 0, 0});
+          sockaddr_in local_after{};
+          socklen_t llen2 = sizeof local_after;
+          int gsn_ok2 = getsockname(ufd, reinterpret_cast<sockaddr*>(&local_after), &llen2);
+          int gpn_ok = getpeername(ufd, reinterpret_cast<sockaddr*>(&peer_after), &plen);
+          check("dual-nic probe: failed WAN probe keeps UDP local port and peer without unbind",
+                gsn_ok == 0 && gsn_ok2 == 0 && gpn_ok == 0 &&
+                    local_before.sin_port == local_after.sin_port &&
+                    sel3_count.load(std::memory_order_acquire) == 0);
+          trap::net_fd_closed(ufd);
+          close(ufd);
+        }
+      }
+
+      // 3. Major (~3128): lost binding ack leaves binding unknown, forcing next send to rebind.
+      {
+        write_text(v4_path, "v3-ack-test\n");
+        mode.store(0, std::memory_order_release);
+        sel0_count.store(0, std::memory_order_release);
+        sel1_count.store(0, std::memory_order_release);
+        trap::Sys us = call(B_socket, {2, SOCK_DGRAM, 0});
+        if (!us.err) {
+          int ufd = static_cast<int>(us.v0);
+          uint8_t wan_sa[16] = {16, 2, 0x27, 0x0f, 198, 51, 100, 1};
+          memcpy(P<void>(kData), wan_sa, sizeof wan_sa);
+          check("dual-nic ack: initial WAN connect",
+                !call(B_connect, {static_cast<uint64_t>(ufd), G(kData), 16}).err);
+          // Send to Wi-Fi link-local accessory (sel=0) with dropped ack.
+          mode.store(2, std::memory_order_release);
+          uint8_t lan_sa[16] = {16, 2, 0x27, 0x0f, 169, 254, 1, 2};
+          memcpy(P<void>(kData), lan_sa, sizeof lan_sa);
+          uint8_t payload[2] = {'a', 'b'};
+          memcpy(P<void>(kData + 64), payload, sizeof payload);
+          (void)call(B_sendto, {static_cast<uint64_t>(ufd), G(kData + 64), 2, 0, G(kData), 16});
+          int before_sel1 = sel1_count.load(std::memory_order_acquire);
+          // Next WAN send must NOT reuse stale net_bound=2 shortcut; must send sel=1 again.
+          mode.store(0, std::memory_order_release);
+          memcpy(P<void>(kData), wan_sa, sizeof wan_sa);
+          (void)call(B_sendto, {static_cast<uint64_t>(ufd), G(kData + 64), 2, 0, G(kData), 16});
+          int after_sel1 = sel1_count.load(std::memory_order_acquire);
+          check("dual-nic ack: lost ack forces fresh sel=1 bind on next WAN send",
+                sel0_count.load(std::memory_order_acquire) >= 1 && after_sel1 > before_sel1);
+          trap::net_fd_closed(ufd);
+          close(ufd);
+        }
+      }
+
+      // 4. Minor (~3014): explicit disconnect in child clears shared peer so parent does not reconnect.
+      {
+        write_text(v4_path, "v4-fork-test\n");
+        mode.store(0, std::memory_order_release);
+        trap::Sys us = call(B_socket, {2, SOCK_DGRAM, 0});
+        if (!us.err) {
+          int ufd = static_cast<int>(us.v0);
+          uint8_t wan_sa[16] = {16, 2, 0x27, 0x0f, 198, 51, 100, 1};
+          memcpy(P<void>(kData), wan_sa, sizeof wan_sa);
+          check("dual-nic fork: initial WAN connect",
+                !call(B_connect, {static_cast<uint64_t>(ufd), G(kData), 16}).err);
+          trap::necp_before_fork();
+          pid_t pid = fork();
+          trap::necp_after_fork();
+          if (pid == 0) {
+            trap::necp_reset(trap::NecpReset::Fork);
+            uint8_t sa_unspec[16] = {16, AF_UNSPEC};
+            memcpy(P<void>(kData), sa_unspec, sizeof sa_unspec);
+            trap::Sys dr = call(B_connect, {static_cast<uint64_t>(ufd), G(kData), 16});
+            _exit(dr.err ? 1 : 0);
+          }
+          int st = 0;
+          waitpid(pid, &st, 0);
+          uint8_t payload[2] = {'z', 'z'};
+          memcpy(P<void>(kData), payload, sizeof payload);
+          trap::Sys sr = call(B_sendto, {static_cast<uint64_t>(ufd), G(kData), 2, 0, 0, 0});
+          check("dual-nic fork: shared disconnect stops parent destination-less send from reconnecting",
+                WIFEXITED(st) && WEXITSTATUS(st) == 0 && sr.err != 0);
+          trap::net_fd_closed(ufd);
+          close(ufd);
+        }
+      }
+
+      g_wifi_enabled = false;
+      stop_srv.store(true, std::memory_order_release);
+      srv_thread.join();
+    }
+    if (srv >= 0) close(srv);
+    unlink(bind_path.c_str());
+    unlink(handles_path.c_str());
+    unlink(v4_path.c_str());
+    if (lock_pid > 0) {
+      close(lock_stop_pipe[1]);
+      int st = 0;
+      waitpid(lock_pid, &st, 0);
+    }
+    unlink(lock_path.c_str());
+    test_root = saved_root;
+    if (dual_dir_ok) {
+      rmdir(dual_root.c_str());
+      rmdir(dual_dir);
     }
   }
 

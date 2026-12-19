@@ -98,9 +98,18 @@ final class Kernel {
             if (Device.current(c).wifiBridge()) WifiLink.start(c);
             return State.RUNNING;
         }
+        State state = bootInner(c, safe);
+        if (state != State.RUNNING) {
+            WifiLink.stop();
+            NetworkLink.stop();
+        }
+        return state;
+    }
+
+    private static State bootInner(Context c, boolean safe) {
         gpuRequired = false;
         ExitReport.finish();
-        NetworkLink.start(c, home(c));
+        NetworkLink.start(c, home(c), Device.current(c).ios());
         AndroidFolder.start(c, Device.current(c));
         // A surviving guest child can still answer the panel after launchd was killed.
         // Only trust the socket when we have no launchd handle (an earlier app process).
@@ -472,6 +481,7 @@ final class Kernel {
         synchronized (bootLock) { ++generation; }  // retire even a watcher without a Process
         BackgroundService.stop();
         WifiLink.stop();
+        NetworkLink.stop();
         ExitReport.finish();
         killAll();
         stats = null;
@@ -525,6 +535,7 @@ final class Kernel {
         AndroidFolder.stop(d);
         if (d == Device.current(c)) {
             WifiLink.stop();
+            NetworkLink.stop();
             switchTo(c, d);
         }
         File home = d.home(c), trash = trash(c);
@@ -728,6 +739,7 @@ final class Kernel {
         if (end == End.UNKNOWN) {
             if (child != null) closeVideo();  // leave unexpected exits to the boot watcher
             WifiLink.stop();
+            NetworkLink.stop();
             return;
         }
         boolean restart = end == End.RESTART;
@@ -808,6 +820,7 @@ final class Kernel {
     static synchronized void shutdown() {
         BackgroundService.stop();
         WifiLink.stop();
+        NetworkLink.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();

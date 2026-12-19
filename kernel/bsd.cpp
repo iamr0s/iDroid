@@ -92,6 +92,7 @@ int net_lo_closing(int fd);
 void net_lo_closed(int port);
 bool local_dgram(int fd);
 Sys net_dgram_write(int fd, iovec* iov, int count);
+bool net_inet_dgram_write(int fd, iovec* iov, int count, Sys* out);
 bool net_route_fd(int fd);
 Sys net_route_write(int fd, uint64_t buf, size_t len);
 bool net_ctl_fd(int fd);
@@ -2791,6 +2792,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         iovec iov{buf, len};
         return net_dgram_write(fd, &iov, 1);
       }
+      if (wifi::enabled()) {
+        iovec iov{buf, len};
+        Sys inet_out;
+        if (net_inet_dgram_write(fd, &iov, 1, &inet_out))
+          return transfer(fd, true, inet_out);
+      }
       long r = pipe_write(fd, [&] { return write(fd, buf, len); },
                           [len](size_t written) { return written < len; });
       if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2)) {
@@ -2865,6 +2872,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (dgram) return net_dgram_write(fd, v, count);
+      if (wifi::enabled()) {
+        Sys inet_out;
+        if (net_inet_dgram_write(fd, v, count, &inet_out))
+          return transfer(fd, true, inet_out);
+      }
       auto short_write = [&](size_t written) {
         // Only consulted on a pending SIGPIPE. The guest may have unmapped the
         // vector by now. Do not fault or consume a signal on an unreadable one.

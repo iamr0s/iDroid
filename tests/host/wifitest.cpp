@@ -553,12 +553,18 @@ void test_events_and_handover() {
   }
   check(!recv_kev(fd_inet, &msg, 100), "the guest's POWER requests leave en0's address alone");
 
-  // VPN changes effective en0 IP while underlying Wi-Fi IP stays unchanged.
-  const uint32_t old_eff = g_mock_en0_addr.load(std::memory_order_acquire);
+  // VPN changing only the mocked effective WAN IP must leave en0 unchanged in dual-NIC mode.
+  const uint32_t old_wifi = htonl(0xc0a80132u);
   const uint32_t vpn_eff = htonl(0xc6120005u);  // 198.18.0.5
   g_mock_en0_addr.store(vpn_eff, std::memory_order_release);
   g_mock_en0_mask.store(htonl(0xffff0000u), std::memory_order_release);
-  wifi::report(make_report("HomeWPA3", wifi::kSecWpa3Sae, 5240, htonl(0xc0a80132u)));
+  wifi::report(make_report("HomeWPA3", wifi::kSecWpa3Sae, 5240, old_wifi));
+  check(!recv_kev(fd_inet, &msg, 100),
+        "VPN-only change does not emit en0 address events");
+
+  // An actual Wi-Fi IPv4 address change emits DELETED (old Wi-Fi) and NEW_ADDR (new Wi-Fi).
+  const uint32_t new_wifi = htonl(0xc0a80164u);
+  wifi::report(make_report("HomeWPA3", wifi::kSecWpa3Sae, 5240, new_wifi));
 
   KevMsg del_msg{}, add_msg{};
   check(recv_kev(fd_inet, &del_msg) && del_msg.event_code == 3 &&
@@ -568,18 +574,18 @@ void test_events_and_handover() {
   memcpy(&del_unit, del_msg.data + 4, 4);
   memcpy(&del_ip, del_msg.data + 24, 4);
   check(strcmp(reinterpret_cast<const char*>(del_msg.data + 8), "en") == 0 &&
-            del_unit == 0 && del_ip == old_eff,
-        "KEV_INET_ADDR_DELETED names en unit 0 with previous effective IP");
+            del_unit == 0 && del_ip == old_wifi,
+        "KEV_INET_ADDR_DELETED names en unit 0 with previous Wi-Fi IP");
 
   check(recv_kev(fd_inet, &add_msg) && add_msg.event_code == 1 &&
             add_msg.total_size == 24 + 52,
         "KEV_INET_NEW_ADDR delivered with 52-byte payload");
   uint32_t add_ip = 0;
   memcpy(&add_ip, add_msg.data + 24, 4);
-  check(add_ip == vpn_eff, "KEV_INET_NEW_ADDR announces effective VPN IP, not raw Wi-Fi IP");
+  check(add_ip == new_wifi, "KEV_INET_NEW_ADDR announces new Wi-Fi IP");
 
-  // Wi-Fi turns off while cellular keeps en0 effective IP alive:
-  // 802.11 LINK_CHANGED down fires, but KEV_DL_LINK_OFF must NOT tear down en0.
+  // Wi-Fi turns off while cellular remains available on en1:
+  // en0 goes down (POWER_CHANGED, 802.11 LINK_CHANGED down, and KEV_DL_LINK_OFF).
   const uint32_t cell_ip = htonl(0x0a6b0109u);
   g_mock_en0_addr.store(cell_ip, std::memory_order_release);
   wifi::Report wifi_off{};
@@ -600,8 +606,8 @@ void test_events_and_handover() {
   }
   check(power_events == 1, "one POWER_CHANGED for Android turning Wi-Fi off");
   check(saw_80211_down, "802.11 LINK_CHANGED down emitted when Wi-Fi turns off");
-  check(!recv_kev(fd_dl, &msg, 100),
-        "no KEV_DL_LINK_OFF while cellular keeps en0 active");
+  check(recv_kev(fd_dl, &msg, 100) && msg.event_code == 12,
+        "KEV_DL_LINK_OFF takes en0 down when Wi-Fi disconnects");
 
   // Re-associating to Wi-Fi emits 0x21c-byte ASSOC_DONE and KEV_DL_LINK_ON on "en" unit 0.
   wifi::report(make_report("Rejoined", wifi::kSecWpa2Psk, 5240, htonl(0xc0a80132u)));

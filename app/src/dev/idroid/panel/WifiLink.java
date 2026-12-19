@@ -394,22 +394,16 @@ final class WifiLink {
 
     private NetEntry selectActiveWifiLocked(Network active) {
         if (wifiNetworks.isEmpty()) return null;
-        if (active != null) {
-            NetEntry e = wifiNetworks.get(active);
-            if (e != null && e.caps != null && e.caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
-                return e;
-        }
-        List<Map.Entry<Network, NetEntry>> entries = new ArrayList<>(wifiNetworks.entrySet());
-        NetEntry fallback = null;
-        for (int i = entries.size() - 1; i >= 0; i--) {
-            NetEntry e = entries.get(i).getValue();
+        java.util.LinkedHashMap<Network, Boolean> candidates = new java.util.LinkedHashMap<>();
+        for (Map.Entry<Network, NetEntry> entry : wifiNetworks.entrySet()) {
+            NetEntry e = entry.getValue();
             if (e == null || e.caps == null || !e.caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
                 continue;
-            if (e.caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
-                return e;
-            if (fallback == null) fallback = e;
+            candidates.put(entry.getKey(),
+                    e.caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED));
         }
-        return fallback;
+        Network chosen = NetworkLink.selectWifiNetwork(candidates, active);
+        return chosen != null ? wifiNetworks.get(chosen) : null;
     }
 
     private void publishIfStarted() {

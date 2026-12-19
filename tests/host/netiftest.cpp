@@ -7,16 +7,23 @@
 #include "../../kernel/network_route.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/trap.h"
+#include "../../kernel/wifi.h"
 namespace idroid::wifi {
 bool enabled() { return false; }
 bool powered() { return false; }
 bool associated() { return false; }
+void current(Report* out) { if (out) *out = {}; }
 }
 namespace idroid::proc { int32_t self_pid() { return 1; } Transfers& transfers() { static Transfers value{}; return value; } }
 namespace idroid::path { const char* root() { return "/"; } size_t root_len() { return 1; } }
 namespace idroid::trap {
 static NetworkRoute fixture;
 NetworkRoute network_route() { return fixture; }
+NetworkRoute net_route_for_ipv4(uint32_t) { return fixture; }
+uint32_t net_wan_ipv4_source() { return 0; }
+bool net_dns_publisher_alive() { return false; }
+bool net_addr_expensive(uint32_t) { return false; }
+bool net_peer_on_wifi_lan(const sockaddr_storage&) { return false; }
 uint32_t net_guest_ifindex_to_host(uint32_t) { return 0; }
 uint32_t net_host_ifindex_to_guest(uint32_t) { return 0; }
 bool net_loopback(const sockaddr_storage&) { return false; }

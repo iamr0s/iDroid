@@ -19,19 +19,33 @@ STUBS = {
         public Context getApplicationContext() { return this; }
         public <T> T getSystemService(Class<T> type) { return null; }
     """,
-    "android.net.Network": "",
+    "android.net.Network": """
+        public void bindSocket(java.io.FileDescriptor fd) throws java.io.IOException {}
+        public long getNetworkHandle() { return System.identityHashCode(this); }
+        public java.net.InetAddress[] getAllByName(String host) throws java.net.UnknownHostException {
+            return java.net.InetAddress.getAllByName(host);
+        }
+    """,
     "android.net.NetworkCapabilities": """
         public static final int TRANSPORT_VPN=4, TRANSPORT_WIFI=1, TRANSPORT_CELLULAR=0, TRANSPORT_ETHERNET=3;
+        public static final int NET_CAPABILITY_INTERNET=12, NET_CAPABILITY_VALIDATED=16;
         public static final int NET_CAPABILITY_NOT_METERED=11, NET_CAPABILITY_TEMPORARILY_NOT_METERED=25;
         public boolean hasTransport(int t) { return false; }
         public boolean hasCapability(int c) { return false; }
         public static final int NET_CAPABILITY_NOT_VPN = 15;
     """,
     "android.net.NetworkRequest": """
+        public int transportMask;
         public static class Builder {
-            public Builder addTransportType(int transport) { return this; }
+            private int mask;
+            public Builder addTransportType(int transport) { mask |= (1 << transport); return this; }
+            public Builder addCapability(int capability) { return this; }
             public Builder removeCapability(int capability) { return this; }
-            public NetworkRequest build() { return new NetworkRequest(); }
+            public NetworkRequest build() {
+                NetworkRequest r = new NetworkRequest();
+                r.transportMask = mask;
+                return r;
+            }
         }
     """,
     "android.net.ConnectivityManager": """
@@ -47,6 +61,7 @@ STUBS = {
         public LinkProperties getLinkProperties(Network network) { return null; }
         public void registerDefaultNetworkCallback(NetworkCallback callback) {}
         public void registerNetworkCallback(NetworkRequest request, NetworkCallback callback) {}
+        public void requestNetwork(NetworkRequest request, NetworkCallback callback) {}
         public void unregisterNetworkCallback(NetworkCallback callback) {}
     """,
     "android.net.LinkAddress": """
@@ -80,7 +95,36 @@ STUBS = {
         public void setUsePrivateDns(boolean value) { active = value; }
         public boolean isPrivateDnsActive() { return active; }
     """,
-    "android.system.Os": "public static int if_nametoindex(String name) { return 0; }",
+    "android.system.ErrnoException": """
+        public final int errno;
+        public ErrnoException(String functionName, int errno) { super(functionName); this.errno = errno; }
+    """,
+    "android.net.LocalSocketAddress": """
+        public enum Namespace { ABSTRACT, RESERVED, FILESYSTEM }
+        private final String name;
+        private final Namespace ns;
+        public LocalSocketAddress(String name, Namespace ns) { this.name = name; this.ns = ns; }
+        public String getName() { return name; }
+        public Namespace getNamespace() { return ns; }
+    """,
+    "android.net.LocalSocket": """
+        public static final int SOCKET_STREAM = 2;
+        public LocalSocket() {}
+        public LocalSocket(int sockType) {}
+        public void bind(LocalSocketAddress bindpoint) throws java.io.IOException {}
+        public void close() throws java.io.IOException {}
+        public java.io.FileDescriptor getFileDescriptor() { return new java.io.FileDescriptor(); }
+        public java.io.FileDescriptor[] getAncillaryFileDescriptors() throws java.io.IOException { return null; }
+        public java.io.InputStream getInputStream() throws java.io.IOException { throw new java.io.IOException("stub"); }
+        public java.io.OutputStream getOutputStream() throws java.io.IOException { throw new java.io.IOException("stub"); }
+        public void setSoTimeout(int n) throws java.io.IOException {}
+    """,
+    "android.net.LocalServerSocket": """
+        public LocalServerSocket(java.io.FileDescriptor fd) throws java.io.IOException {}
+        public LocalSocket accept() throws java.io.IOException { throw new java.io.InterruptedIOException("stub"); }
+        public void close() throws java.io.IOException {}
+    """,
+    "android.system.Os": "public static int if_nametoindex(String name) { return 0; } public static void close(java.io.FileDescriptor fd) throws ErrnoException {}",
     "android.os.Build": "public static class VERSION { public static final int SDK_INT = 33; }",
     "android.util.Log": """
         public static int w(String tag, String message) { return 0; }
@@ -322,8 +366,9 @@ class NetworkDnsTest(unittest.TestCase):
         cls.classes = Path(cls.tmp.name)
         for qualified, body in STUBS.items():
             package, name = qualified.rsplit(".", 1)
+            extra = " extends Exception" if name == "ErrnoException" else (" implements java.io.Closeable" if name == "LocalSocket" else "")
             (cls.classes / (name + ".java")).write_text(
-                f"package {package}; public class {name} {{{body}}}\n", encoding="utf-8")
+                f"package {package}; public class {name}{extra} {{{body}}}\n", encoding="utf-8")
         (cls.classes / "NetworkDnsReplay.java").write_text(DRIVER, encoding="utf-8")
         subprocess.run(["javac", "--release", "8", "-Xlint:all", "-Xlint:-options", "-d", cls.classes,
                         *cls.classes.glob("*.java"), PANEL / "NetworkLink.java"], check=True)
