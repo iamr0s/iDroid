@@ -826,6 +826,45 @@ static int publish_proxy(void* store) {
 
 #endif
 
+static void* build_ipv4_dict(uint32_t addr_be, uint32_t mask_be, uint32_t router_be, void* if_name_val) {
+  const uint32_t kUtf8 = 0x08000100u;
+  char ip_str[16], mask_str[16], gw_str[16];
+  format_ipv4(addr_be, ip_str);
+  format_ipv4(mask_be, mask_str);
+  format_ipv4(router_be, gw_str);
+
+  void* ipv4_dict = NULL;
+  void* s_ip = g_sc.cfstr(NULL, ip_str, kUtf8);
+  void* s_mask = g_sc.cfstr(NULL, mask_str, kUtf8);
+  void* s_gw = g_sc.cfstr(NULL, gw_str, kUtf8);
+  void* k_addr = g_sc.cfstr(NULL, "Addresses", kUtf8);
+  void* k_mask = g_sc.cfstr(NULL, "SubnetMasks", kUtf8);
+  void* k_if = g_sc.cfstr(NULL, "InterfaceName", kUtf8);
+  void* k_gw = g_sc.cfstr(NULL, "Router", kUtf8);
+  if (s_ip && s_mask && s_gw && if_name_val && k_addr && k_mask && k_if && k_gw) {
+    const void* ip_el[1] = {s_ip};
+    const void* mk_el[1] = {s_mask};
+    void* a_ip = g_sc.cfarr(NULL, ip_el, 1, g_sc.arr_cbs);
+    void* a_mk = g_sc.cfarr(NULL, mk_el, 1, g_sc.arr_cbs);
+    if (a_ip && a_mk) {
+      const void* ik[4] = {k_addr, k_mask, k_if, k_gw};
+      const void* iv[4] = {a_ip, a_mk, if_name_val, s_gw};
+      ipv4_dict = g_sc.cfdict(NULL, ik, iv, router_be != 0 ? 4 : 3,
+                              g_sc.dict_kcbs, g_sc.dict_vcbs);
+    }
+    if (a_ip) g_sc.cfrel(a_ip);
+    if (a_mk) g_sc.cfrel(a_mk);
+  }
+  if (s_ip) g_sc.cfrel(s_ip);
+  if (s_mask) g_sc.cfrel(s_mask);
+  if (s_gw) g_sc.cfrel(s_gw);
+  if (k_addr) g_sc.cfrel(k_addr);
+  if (k_mask) g_sc.cfrel(k_mask);
+  if (k_if) g_sc.cfrel(k_if);
+  if (k_gw) g_sc.cfrel(k_gw);
+  return ipv4_dict;
+}
+
 static void sync_wan_service(void) {
   if (!ensure_store() || !g_sc.sc_set_mult) return;
 #if !defined(IDROID_DNS_MAC)
@@ -934,39 +973,24 @@ static void sync_wan_service(void) {
   }
 
   void* if_name_val = is_en1 ? g_sc.en1_name_str : g_sc.en0_name_str;
+  void* ipv4_dict = build_ipv4_dict(now.addr_be, now.mask_be, now.router_be, if_name_val);
 
-  void* ipv4_dict = NULL;
-  void* s_ip = g_sc.cfstr(NULL, ip_str, kUtf8);
-  void* s_mask = g_sc.cfstr(NULL, mask_str, kUtf8);
-  void* s_gw = g_sc.cfstr(NULL, gw_str, kUtf8);
-  void* k_addr = g_sc.cfstr(NULL, "Addresses", kUtf8);
-  void* k_mask = g_sc.cfstr(NULL, "SubnetMasks", kUtf8);
-  void* k_if = g_sc.cfstr(NULL, "InterfaceName", kUtf8);
-  void* k_gw = g_sc.cfstr(NULL, "Router", kUtf8);
-  if (s_ip && s_mask && s_gw && if_name_val && k_addr && k_mask && k_if && k_gw) {
-    const void* ip_el[1] = {s_ip};
-    const void* mk_el[1] = {s_mask};
-    void* a_ip = g_sc.cfarr(NULL, ip_el, 1, g_sc.arr_cbs);
-    void* a_mk = g_sc.cfarr(NULL, mk_el, 1, g_sc.arr_cbs);
-    if (a_ip && a_mk) {
-      const void* ik[4] = {k_addr, k_mask, k_if, k_gw};
-      const void* iv[4] = {a_ip, a_mk, if_name_val, s_gw};
-      ipv4_dict = g_sc.cfdict(NULL, ik, iv, now.router_be != 0 ? 4 : 3,
-                              g_sc.dict_kcbs, g_sc.dict_vcbs);
+  // When en1 holds the default route, keep en0's own IPv4 service state published
+  // (without a Router key) whenever en0 still has an IPv4 address so wifid/Settings
+  // does not report en0 as missing its IPv4 configuration.
+  void* en0_ipv4_dict = NULL;
+  if (is_en1 && g_sc.has_en1) {
+    int ifd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ifd >= 0) {
+      uint32_t en0_addr = 0, en0_mask = 0;
+      if (read_if_ipv4(ifd, "en0", &en0_addr, &en0_mask)) {
+        en0_ipv4_dict = build_ipv4_dict(en0_addr, en0_mask, 0, g_sc.en0_name_str);
+      }
+      close(ifd);
     }
-    if (a_ip) g_sc.cfrel(a_ip);
-    if (a_mk) g_sc.cfrel(a_mk);
   }
-  if (s_ip) g_sc.cfrel(s_ip);
-  if (s_mask) g_sc.cfrel(s_mask);
-  if (s_gw) g_sc.cfrel(s_gw);
-  if (k_addr) g_sc.cfrel(k_addr);
-  if (k_mask) g_sc.cfrel(k_mask);
-  if (k_if) g_sc.cfrel(k_if);
-  if (k_gw) g_sc.cfrel(k_gw);
 
   // Publish only the service and interface keys owned by dev.idroid.{en0,en1}.
-  (void)gw_str;
   (void)if_name_val;
   if (ipv4_dict && dns_dict) {
     void* active_svc_ipv4 = is_en1 ? g_sc.en1_svc_ipv4_key : g_sc.en0_svc_ipv4_key;
@@ -975,14 +999,20 @@ static void sync_wan_service(void) {
 
     // Step 1: Atomically publish core per-service keys and remove inactive service keys
     // first so service registration never fails even under restricted store ACLs.
-    const void* svc_keys[2] = {active_svc_ipv4, active_svc_dns};
-    const void* svc_vals[2] = {ipv4_dict, dns_dict};
+    const void* svc_keys[3];
+    const void* svc_vals[3];
+    long sn = 0;
+    svc_keys[sn] = active_svc_ipv4; svc_vals[sn] = ipv4_dict; sn++;
+    svc_keys[sn] = active_svc_dns; svc_vals[sn] = dns_dict; sn++;
+    if (is_en1 && en0_ipv4_dict && g_sc.en0_svc_ipv4_key) {
+      svc_keys[sn] = g_sc.en0_svc_ipv4_key; svc_vals[sn] = en0_ipv4_dict; sn++;
+    }
     void* remove_svc = NULL;
     if (g_sc.has_en1) {
       const void* rm_svc[3];
       long rn = 0;
       if (is_en1) {
-        rm_svc[rn++] = g_sc.en0_svc_ipv4_key;
+        if (!en0_ipv4_dict && g_sc.en0_svc_ipv4_key) rm_svc[rn++] = g_sc.en0_svc_ipv4_key;
         rm_svc[rn++] = g_sc.en0_svc_dns_key;
       } else {
         if (g_sc.en1_svc_ipv4_key) rm_svc[rn++] = g_sc.en1_svc_ipv4_key;
@@ -993,7 +1023,7 @@ static void sync_wan_service(void) {
     }
 
     int svc_ok = 0;
-    void* svc_dict = g_sc.cfdict(NULL, svc_keys, svc_vals, 2,
+    void* svc_dict = g_sc.cfdict(NULL, svc_keys, svc_vals, sn,
                                  g_sc.dict_kcbs, g_sc.dict_vcbs);
     if (svc_dict) {
       svc_ok = g_sc.sc_set_mult(g_sc.store, svc_dict, remove_svc, NULL) ? 1 : 0;
@@ -1010,12 +1040,15 @@ static void sync_wan_service(void) {
       g_sc.last_dns = dns;
 
       // Step 2: Publish Interface/<if>/IPv4 independently. Keep en0's IPv4 key
-      // intact while en1 holds the default route so associated Wi-Fi clients keep seeing it.
-      const void* ext_keys[1];
-      const void* ext_vals[1];
+      // in sync while en1 holds the default route so associated Wi-Fi clients keep seeing it.
+      const void* ext_keys[2];
+      const void* ext_vals[2];
       long en = 0;
       if (active_if_ipv4) {
         ext_keys[en] = active_if_ipv4; ext_vals[en] = ipv4_dict; en++;
+      }
+      if (is_en1 && en0_ipv4_dict && g_sc.en0_if_ipv4_key) {
+        ext_keys[en] = g_sc.en0_if_ipv4_key; ext_vals[en] = en0_ipv4_dict; en++;
       }
       void* remove_ext = NULL;
       void* stale_if = (!is_en1 && g_sc.has_en1) ? g_sc.en1_if_ipv4_key : NULL;
@@ -1035,6 +1068,7 @@ static void sync_wan_service(void) {
     }
   }
 
+  if (en0_ipv4_dict) g_sc.cfrel(en0_ipv4_dict);
   if (ipv4_dict) g_sc.cfrel(ipv4_dict);
   if (dns_dict) g_sc.cfrel(dns_dict);
   if (dom_arr) g_sc.cfrel(dom_arr);
