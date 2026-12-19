@@ -298,6 +298,9 @@ static struct {
   int have_state;
   struct Lease last;
   struct DnsServers last_dns;
+  int last_has_en0;
+  uint32_t last_en0_addr;
+  uint32_t last_en0_mask;
   dispatch_queue_t queue;
   void* store;
   void* store_name;
@@ -707,7 +710,7 @@ static enum ProxyReadStatus preferences_proxies(CFDictionaryRef doc, CFDictionar
   for (CFIndex i = 0; i < CFArrayGetCount(order); ++i) {
     CFStringRef id = CFArrayGetValueAtIndex(order, i);
     if (!id || CFGetTypeID(id) != CFStringGetTypeID()) return kProxyReadError;
-    if (CFEqual(id, CFSTR("dev.idroid.en0"))) continue;
+    if (CFEqual(id, CFSTR("dev.idroid.en0")) || CFEqual(id, CFSTR("dev.idroid.en1"))) continue;
     CFDictionaryRef service = CFDictionaryGetValue(services, id);
     if (!service) continue;
     if (CFGetTypeID(service) != CFDictionaryGetTypeID()) return kProxyReadError;
@@ -716,7 +719,7 @@ static enum ProxyReadStatus preferences_proxies(CFDictionaryRef doc, CFDictionar
     if (CFGetTypeID(iface) != CFDictionaryGetTypeID()) return kProxyReadError;
     CFStringRef device = CFDictionaryGetValue(iface, CFSTR("DeviceName"));
     if (!device) continue;
-    if (CFGetTypeID(device) != CFDictionaryGetTypeID()) return kProxyReadError;
+    if (CFGetTypeID(device) != CFStringGetTypeID()) return kProxyReadError;
     if (!CFEqual(device, CFSTR("en0"))) continue;
     CFDictionaryRef proxies = CFDictionaryGetValue(service, CFSTR("Proxies"));
     if (proxies && CFGetTypeID(proxies) != CFDictionaryGetTypeID()) return kProxyReadError;
@@ -899,6 +902,9 @@ static void sync_wan_service(void) {
         g_sc.active_is_en1 = -1;
         memset(&g_sc.last, 0, sizeof g_sc.last);
         memset(&g_sc.last_dns, 0, sizeof g_sc.last_dns);
+        g_sc.last_has_en0 = 0;
+        g_sc.last_en0_addr = 0;
+        g_sc.last_en0_mask = 0;
       } else {
         reset_store();
         return;
@@ -922,10 +928,27 @@ static void sync_wan_service(void) {
   read_host_dns4(&dns);
   if (is_en1) ensure_en1_setup_and_link();
 
+  // Read secondary en0 lease before deciding whether to skip publication so
+  // joining, renewing or leaving an offline AP updates en0 even when en1 is stable.
+  int has_en0 = 0;
+  uint32_t en0_addr = 0, en0_mask = 0;
+  if (is_en1 && g_sc.has_en1) {
+    int ifd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ifd >= 0) {
+      if (read_if_ipv4(ifd, "en0", &en0_addr, &en0_mask)) {
+        has_en0 = 1;
+      }
+      close(ifd);
+    }
+  }
+
   if (g_sc.have_state == 1 &&
       g_sc.active_is_en1 == is_en1 &&
       memcmp(&now, &g_sc.last, sizeof now) == 0 &&
       memcmp(&dns, &g_sc.last_dns, sizeof dns) == 0 &&
+      has_en0 == g_sc.last_has_en0 &&
+      en0_addr == g_sc.last_en0_addr &&
+      en0_mask == g_sc.last_en0_mask &&
       service_still_published(is_en1, &dns)) {
     return;
   }
@@ -973,22 +996,27 @@ static void sync_wan_service(void) {
   }
 
   void* if_name_val = is_en1 ? g_sc.en1_name_str : g_sc.en0_name_str;
-  void* ipv4_dict = build_ipv4_dict(now.addr_be, now.mask_be, now.router_be, if_name_val);
+  // Synthesize an on-subnet router strictly in the guest service publisher if configd
+  // requires one for en1 while keeping kernel routing tables honest.
+  uint32_t pub_router = now.router_be;
+  if (is_en1 && pub_router == 0 && now.addr_be != 0) {
+    uint32_t a = ntohl(now.addr_be);
+    uint32_t m = ntohl(now.mask_be);
+    if (m != 0 && m != 0xffffffffu) {
+      uint32_t net = a & m;
+      uint32_t cand = net + 1;
+      if (cand == a) cand = net + 2;
+      if ((cand & m) == net && cand != (net | ~m)) pub_router = htonl(cand);
+    } else {
+      pub_router = htonl(0xc0000001u);
+    }
+  }
+  void* ipv4_dict = build_ipv4_dict(now.addr_be, now.mask_be, pub_router, if_name_val);
 
   // When en1 holds the default route, keep en0's own IPv4 service state published
   // (without a Router key) whenever en0 still has an IPv4 address so wifid/Settings
   // does not report en0 as missing its IPv4 configuration.
-  void* en0_ipv4_dict = NULL;
-  if (is_en1 && g_sc.has_en1) {
-    int ifd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (ifd >= 0) {
-      uint32_t en0_addr = 0, en0_mask = 0;
-      if (read_if_ipv4(ifd, "en0", &en0_addr, &en0_mask)) {
-        en0_ipv4_dict = build_ipv4_dict(en0_addr, en0_mask, 0, g_sc.en0_name_str);
-      }
-      close(ifd);
-    }
-  }
+  void* en0_ipv4_dict = has_en0 ? build_ipv4_dict(en0_addr, en0_mask, 0, g_sc.en0_name_str) : NULL;
 
   // Publish only the service and interface keys owned by dev.idroid.{en0,en1}.
   (void)if_name_val;
@@ -1038,9 +1066,12 @@ static void sync_wan_service(void) {
       g_sc.active_is_en1 = is_en1;
       g_sc.last = now;
       g_sc.last_dns = dns;
+      g_sc.last_has_en0 = has_en0;
+      g_sc.last_en0_addr = en0_addr;
+      g_sc.last_en0_mask = en0_mask;
 
       // Step 2: Publish Interface/<if>/IPv4 independently. Keep en0's IPv4 key
-      // in sync while en1 holds the default route so associated Wi-Fi clients keep seeing it.
+      // in sync while en1 holds the default route, and remove it on address loss.
       const void* ext_keys[2];
       const void* ext_vals[2];
       long en = 0;
@@ -1051,18 +1082,23 @@ static void sync_wan_service(void) {
         ext_keys[en] = g_sc.en0_if_ipv4_key; ext_vals[en] = en0_ipv4_dict; en++;
       }
       void* remove_ext = NULL;
-      void* stale_if = (!is_en1 && g_sc.has_en1) ? g_sc.en1_if_ipv4_key : NULL;
+      void* stale_if = NULL;
+      if (!is_en1 && g_sc.has_en1) {
+        stale_if = g_sc.en1_if_ipv4_key;
+      } else if (is_en1 && !has_en0 && g_sc.en0_if_ipv4_key) {
+        stale_if = g_sc.en0_if_ipv4_key;
+      }
       if (stale_if) {
         const void* rm_if[1] = {stale_if};
         remove_ext = g_sc.cfarr(NULL, rm_if, 1, g_sc.arr_cbs);
       }
-      if (en > 0) {
-        void* ext_dict = g_sc.cfdict(NULL, ext_keys, ext_vals, en,
-                                     g_sc.dict_kcbs, g_sc.dict_vcbs);
-        if (ext_dict) {
+      if (en > 0 || remove_ext) {
+        void* ext_dict = en > 0 ? g_sc.cfdict(NULL, ext_keys, ext_vals, en,
+                                              g_sc.dict_kcbs, g_sc.dict_vcbs) : NULL;
+        if (ext_dict || remove_ext) {
           (void)g_sc.sc_set_mult(g_sc.store, ext_dict, remove_ext, NULL);
-          g_sc.cfrel(ext_dict);
         }
+        if (ext_dict) g_sc.cfrel(ext_dict);
       }
       if (remove_ext) g_sc.cfrel(remove_ext);
     }

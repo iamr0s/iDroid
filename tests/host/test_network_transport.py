@@ -17,9 +17,9 @@ STUBS.update({
         public static final int TRANSPORT_WIFI=1, TRANSPORT_CELLULAR=0, TRANSPORT_ETHERNET=3, TRANSPORT_VPN=4;
         public static final int NET_CAPABILITY_INTERNET=12, NET_CAPABILITY_VALIDATED=16;
         public static final int NET_CAPABILITY_NOT_VPN=15, NET_CAPABILITY_NOT_METERED=11,
-                                NET_CAPABILITY_TEMPORARILY_NOT_METERED=25;
+                                NET_CAPABILITY_TEMPORARILY_NOT_METERED=25, NET_CAPABILITY_LOCAL_NETWORK=36;
         public int transports;
-        public boolean metered, temporary, vpn;
+        public boolean metered, temporary, vpn, localNetwork;
         public boolean internet=true, validated=true;
         public NetworkCapabilities(int bits) { transports=bits; }
         public boolean hasTransport(int t) { return (transports & (1<<t)) != 0; }
@@ -29,6 +29,7 @@ STUBS.update({
             if (c==NET_CAPABILITY_TEMPORARILY_NOT_METERED) return temporary;
             if (c==NET_CAPABILITY_INTERNET) return internet;
             if (c==NET_CAPABILITY_VALIDATED) return validated;
+            if (c==NET_CAPABILITY_LOCAL_NETWORK) return localNetwork;
             return false;
         }
     """,

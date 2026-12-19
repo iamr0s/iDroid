@@ -2566,7 +2566,7 @@ int main() {
 
     if (srv_ok) {
       std::atomic<bool> stop_srv{false};
-      std::atomic<int> mode{0};  // 0=ack(0), 1=reject sel=1 with ack(1), 2=drop ack on sel=0
+      std::atomic<int> mode{0};  // 0=ack(0), 1=reject sel=1 with ack(1), 2=drop ack on sel=0, 3=bind rfd to loopback & reject sel=1
       std::atomic<int> sel0_count{0}, sel1_count{0}, sel3_count{0};
       std::thread srv_thread([&] {
         while (!stop_srv.load(std::memory_order_acquire)) {
@@ -2583,22 +2583,30 @@ int main() {
           mh.msg_control = cbuf;
           mh.msg_controllen = sizeof cbuf;
           if (recvmsg(c, &mh, 0) == 1) {
+            int m = mode.load(std::memory_order_acquire);
             for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
               if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
                 int rfd = -1;
                 memcpy(&rfd, CMSG_DATA(cm), sizeof rfd);
-                if (rfd >= 0) close(rfd);
+                if (rfd >= 0) {
+                  if (m == 3 && sel == 1) {
+                    sockaddr_in lo{};
+                    lo.sin_family = AF_INET;
+                    lo.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    (void)bind(rfd, reinterpret_cast<sockaddr*>(&lo), sizeof lo);
+                  }
+                  close(rfd);
+                }
               }
             }
             if (sel == 0) sel0_count.fetch_add(1, std::memory_order_acq_rel);
             else if (sel == 1) sel1_count.fetch_add(1, std::memory_order_acq_rel);
             else if (sel == 3) sel3_count.fetch_add(1, std::memory_order_acq_rel);
-            int m = mode.load(std::memory_order_acquire);
             if (m == 2 && sel == 0) {
               close(c);  // simulate lost acknowledgement / timeout
               continue;
             }
-            uint8_t ack = (m == 1 && sel == 1) ? 1 : 0;
+            uint8_t ack = ((m == 1 || m == 3) && sel == 1) ? 1 : 0;
             (void)send(c, &ack, 1, MSG_NOSIGNAL);
           }
           close(c);
@@ -2681,15 +2689,15 @@ int main() {
           memcpy(P<void>(kData), &if_en0, sizeof if_en0);
           trap::Sys so_lost = call(B_setsockopt, {static_cast<uint64_t>(ufd), IPPROTO_IP, 25 /* IP_BOUND_IF */,
                                                   G(kData), sizeof if_en0});
-          // Since bound_if is now en0 with kBindUnknown, next send must re-issue sel=0 rather
-          // than reusing the previous cached en1 binding.
-          int before_so_sel0 = sel0_count.load(std::memory_order_acquire);
+          // Since bound_if stays en1 with kBindUnknown on unconfirmed switch, next send
+          // must re-issue sel=1 rather than reusing the cached en1 binding.
+          int before_so_sel1 = sel1_count.load(std::memory_order_acquire);
           mode.store(0, std::memory_order_release);
           memcpy(P<void>(kData), wan_sa, sizeof wan_sa);
           (void)call(B_sendto, {static_cast<uint64_t>(ufd), G(kData + 64), 2, 0, G(kData), 16});
-          int after_so_sel0 = sel0_count.load(std::memory_order_acquire);
-          check("dual-nic ack: setsockopt lost ack forces fresh sel=0 bind on next send",
-                so_lost.err != 0 && after_so_sel0 > before_so_sel0);
+          int after_so_sel1 = sel1_count.load(std::memory_order_acquire);
+          check("dual-nic ack: setsockopt lost ack preserves en1 and forces fresh sel=1 bind",
+                so_lost.err != 0 && after_so_sel1 > before_so_sel1);
           trap::net_fd_closed(ufd);
           close(ufd);
         }
@@ -2707,15 +2715,41 @@ int main() {
           memcpy(P<void>(kData), wan_sa, sizeof wan_sa);
           check("dual-nic fork: initial WAN connect",
                 !call(B_connect, {static_cast<uint64_t>(ufd), G(kData), 16}).err);
-          // Force a handover that disconnects and fails to reconnect, populating saved_peer.
+          // Force a handover that disconnects via AF_UNSPEC and fails to reconnect (rfd bound to
+          // loopback so host connect() to 198.51.100.1 fails), deterministically retaining saved_peer.
+          write_text(handles_path, "100 300\n");
           write_text(v4_path, "v4-fork-handover\n");
-          mode.store(1, std::memory_order_release);
-          uint8_t lan_sa[16] = {16, 2, 0x27, 0x0f, 169, 254, 1, 2};
-          memcpy(P<void>(kData), lan_sa, sizeof lan_sa);
+          mode.store(3, std::memory_order_release);
           uint8_t payload[2] = {'z', 'z'};
           memcpy(P<void>(kData + 64), payload, sizeof payload);
-          (void)call(B_sendto, {static_cast<uint64_t>(ufd), G(kData + 64), 2, 0, G(kData), 16});
-          // Now trigger destination-less WAN send while sel=1 fails so saved_peer is retained.
+          (void)call(B_sendto, {static_cast<uint64_t>(ufd), G(kData + 64), 2, 0, 0, 0});
+          sockaddr_in peer_check{};
+          socklen_t pchk_len = sizeof peer_check;
+          int pre_fork_gpn = getpeername(ufd, reinterpret_cast<sockaddr*>(&peer_check), &pchk_len);
+          int pre_fork_err = errno;
+          check("dual-nic fork: reconnect failure leaves socket ENOTCONN before fork",
+                pre_fork_gpn < 0 && pre_fork_err == ENOTCONN);
+          // Control case: without child disconnect, parent's pending saved_peer still triggers sel=1.
+          trap::necp_before_fork();
+          pid_t ctrl_pid = fork();
+          trap::necp_after_fork();
+          if (ctrl_pid == 0) {
+            trap::necp_reset(trap::NecpReset::Fork);
+            _exit(0);
+          }
+          int cst = 0;
+          waitpid(ctrl_pid, &cst, 0);
+          mode.store(0, std::memory_order_release);
+          int ctrl_before = sel1_count.load(std::memory_order_acquire);
+          memcpy(P<void>(kData), payload, sizeof payload);
+          (void)call(B_sendto, {static_cast<uint64_t>(ufd), G(kData), 2, 0, 0, 0});
+          int ctrl_after = sel1_count.load(std::memory_order_acquire);
+          check("dual-nic fork: pending saved_peer recovers when child does not disconnect",
+                WIFEXITED(cst) && WEXITSTATUS(cst) == 0 && ctrl_after > ctrl_before);
+          // Re-verify ENOTCONN pending state and clear it from a forked child.
+          // (Socket was already bound to loopback above, so host connect() still fails.)
+          mode.store(3, std::memory_order_release);
+          memcpy(P<void>(kData + 64), payload, sizeof payload);
           (void)call(B_sendto, {static_cast<uint64_t>(ufd), G(kData + 64), 2, 0, 0, 0});
           trap::necp_before_fork();
           pid_t pid = fork();

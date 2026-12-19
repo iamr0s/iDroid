@@ -68,6 +68,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private FileLock publisherLock;
 
     private Network defaultNetwork;
+    private volatile boolean suppressDns;
     private Network wifiNetwork;
     private boolean wifiValidated;
     private final LinkedHashMap<Network, Boolean> wifiCandidates = new LinkedHashMap<>();
@@ -118,7 +119,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
 
     static boolean isUsableWifi(NetworkCapabilities caps) {
         if (caps == null) return false;
-        boolean local = Build.VERSION.SDK_INT >= 36
+        boolean local = Build.VERSION.SDK_INT >= 35
                 && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_LOCAL_NETWORK);
         return isUsableWifi(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI), local);
     }
@@ -646,7 +647,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 }
                 if (got == len) {
                     String host = new String(hostBytes, StandardCharsets.UTF_8);
-                    Network target = selectBindNetwork(1);
+                    Network target = suppressDns ? null : selectBindNetwork(1);
                     if (target != null) {
                         try {
                             InetAddress[] addrs = target.getAllByName(host);
@@ -1153,6 +1154,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             }
             writeWifiIfIndex();
             writeNetHandles();
+            suppressDns = ordered.suppressDns;
             writeDns(ordered.suppressDns ? Collections.emptyList() : allProps);
             if (!tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
             WifiLink.refresh();

@@ -33,6 +33,7 @@ STUBS = {
         public boolean hasTransport(int t) { return false; }
         public boolean hasCapability(int c) { return false; }
         public static final int NET_CAPABILITY_NOT_VPN = 15;
+        public static final int NET_CAPABILITY_LOCAL_NETWORK = 36;
     """,
     "android.net.NetworkRequest": """
         public int transportMask;

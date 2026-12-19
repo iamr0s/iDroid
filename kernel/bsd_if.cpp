@@ -206,8 +206,7 @@ NetIfInfo wan_if_info(uint32_t exclude_addr = 0) {
         info.gateway = entry[2];
         info.has_default = (ntohl(entry[3]) & 1u) != 0;
         fclose(f);
-        if (wifi::enabled() && !info.has_default) info.has_default = true;
-        ensure_ether_gateway(info);
+        if (info.has_default) ensure_ether_gateway(info);
         return info;
       }
       fclose(f);
@@ -232,8 +231,7 @@ NetIfInfo wan_if_info(uint32_t exclude_addr = 0) {
   }
   if (!found) return {};
   info.gateway = gateway_to(dest, info.addr, info.has_default);
-  if (wifi::enabled() && !info.has_default) info.has_default = true;
-  if (wifi::enabled()) ensure_ether_gateway(info);
+  if (wifi::enabled() && info.has_default) ensure_ether_gateway(info);
   return info;
 }
 
