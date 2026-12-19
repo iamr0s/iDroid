@@ -177,13 +177,17 @@ func syncWifiService(root string, enable bool) error {
 		}
 		curOrder, _ := ipv4["ServiceOrder"].([]any)
 		// Settings writes proxy changes to the real Wi-Fi service, not to
-		// dev.idroid.en0. Mirror that service whenever it has a Proxies
+		// dev.idroid.en0/en1. Mirror that service whenever it has a Proxies
 		// dictionary, including the disabled dictionary Settings leaves after
 		// the user clears the proxy.
-		if proxies, found := primaryServiceProxies(services, curOrder); found &&
-			!reflect.DeepEqual(svc["Proxies"], proxies) {
-			svc["Proxies"] = clonePlistValue(proxies)
-			changed = true
+		if proxies, found := primaryServiceProxies(services, curOrder); found {
+			for _, sid := range []string{wifiServiceID, wanServiceID} {
+				if svc, _ := services[sid].(map[string]any); svc != nil &&
+					!reflect.DeepEqual(svc["Proxies"], proxies) {
+					svc["Proxies"] = clonePlistValue(proxies)
+					changed = true
+				}
+			}
 		}
 		newOrder := make([]any, 0, len(curOrder)+2)
 		newOrder = append(newOrder, wanServiceID, wifiServiceID)
@@ -257,7 +261,7 @@ func syncWifiService(root string, enable bool) error {
 func primaryServiceProxies(services map[string]any, order []any) (map[string]any, bool) {
 	for _, item := range order {
 		id, ok := item.(string)
-		if !ok || id == wifiServiceID {
+		if !ok || id == wifiServiceID || id == wanServiceID {
 			continue
 		}
 		svc, _ := services[id].(map[string]any)
