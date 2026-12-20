@@ -3294,43 +3294,49 @@ bool maybe_bind_connected_dgram(int fd, BindHold& bind_guard) {
 }
 
 Sys connect_socket(int fd, Address& dst, uint32_t req_if = 0) {
-  BindHold bind_guard(fd, req_if != 0);
-  auto meta = bind_guard.meta ? bind_guard.meta : (req_if != 0 ? socket_meta(fd, true) : nullptr);
-  SharedBinding* sb = bind_guard.sb;
+  std::shared_ptr<SocketMeta> meta;
   uint32_t prev_bound_if = 0;
   bool set_req_if = false;
-  if (req_if != 0 && meta) {
-    prev_bound_if = sb ? sb->bound_if.load(std::memory_order_acquire)
-                       : meta->bound_if.load(std::memory_order_acquire);
-    meta->bound_if.store(req_if, std::memory_order_release);
-    if (sb) sb->bound_if.store(req_if, std::memory_order_release);
-    set_req_if = true;
-  }
-  auto restore_bound_if = [&]() {
+  auto restore_bound_if_locked = [&](const std::shared_ptr<SocketMeta>& m, SharedBinding* sb) {
     if (!set_req_if) return;
-    if (meta) meta->bound_if.store(prev_bound_if, std::memory_order_release);
+    const uint32_t cur_bound_if = sb ? sb->bound_if.load(std::memory_order_acquire)
+                                     : (m ? m->bound_if.load(std::memory_order_acquire) : 0u);
+    if (cur_bound_if != req_if) return;
+    if (m) m->bound_if.store(prev_bound_if, std::memory_order_release);
     if (sb) sb->bound_if.store(prev_bound_if, std::memory_order_release);
   };
-  if (dst.ptr() && dst.ptr()->sa_family == AF_UNSPEC) {
-    if (sb) {
-      sb->has_saved_peer.store(false, std::memory_order_release);
-      sb->saved_peer_len = 0;
+  {
+    BindHold bind_guard(fd, false);
+    meta = bind_guard.meta ? bind_guard.meta : (req_if != 0 ? socket_meta(fd, true) : nullptr);
+    SharedBinding* sb = bind_guard.sb;
+    if (req_if != 0 && meta) {
+      prev_bound_if = sb ? sb->bound_if.load(std::memory_order_acquire)
+                         : meta->bound_if.load(std::memory_order_acquire);
+      meta->bound_if.store(req_if, std::memory_order_release);
+      if (sb) sb->bound_if.store(req_if, std::memory_order_release);
+      set_req_if = true;
     }
-    if (meta) {
-      meta->has_saved_peer = false;
-      meta->saved_peer_len = 0;
+    if (dst.ptr() && dst.ptr()->sa_family == AF_UNSPEC) {
+      if (sb) {
+        sb->has_saved_peer.store(false, std::memory_order_release);
+        sb->saved_peer_len = 0;
+      }
+      if (meta) {
+        meta->has_saved_peer = false;
+        meta->saved_peer_len = 0;
+      }
     }
-  }
-  if (!maybe_bind_network(fd, dst.ptr(), meta)) {
-    restore_bound_if();
-    kevent::socket_ready(fd);
-    return Sys::fail(d::err(ENETUNREACH));
-  }
-  if (!lo_routed(dst) && (!wifi::enabled() || wan_ifindex() != kWanInterfaceIndex) &&
-      global_ipv6_unreachable(fd, dst.ptr())) {
-    restore_bound_if();
-    kevent::socket_ready(fd);
-    return Sys::fail(d::err(ENETUNREACH));
+    if (!maybe_bind_network(fd, dst.ptr(), meta)) {
+      restore_bound_if_locked(meta, sb);
+      kevent::socket_ready(fd);
+      return Sys::fail(d::err(ENETUNREACH));
+    }
+    if (!lo_routed(dst) && (!wifi::enabled() || wan_ifindex() != kWanInterfaceIndex) &&
+        global_ipv6_unreachable(fd, dst.ptr())) {
+      restore_bound_if_locked(meta, sb);
+      kevent::socket_ready(fd);
+      return Sys::fail(d::err(ENETUNREACH));
+    }
   }
   Sys result;
   {
@@ -3341,7 +3347,11 @@ Sys connect_socket(int fd, Address& dst, uint32_t req_if = 0) {
     tcp_endpoints::connected(fd);
     kevent::socket_connecting(fd);
   } else {
-    restore_bound_if();
+    if (set_req_if) {
+      BindHold restore_guard(fd, false);
+      auto cur_meta = restore_guard.meta ? restore_guard.meta : meta;
+      restore_bound_if_locked(cur_meta, restore_guard.sb);
+    }
     kevent::socket_ready(fd);
   }
   return result;
@@ -3385,6 +3395,22 @@ Sys set_bound_if_option(int fd, uint64_t val_addr, uint64_t val_len) {
     return (sb ? sb->net_bound.load(std::memory_order_acquire)
                : (m ? m->net_bound.load(std::memory_order_acquire) : uint8_t{0})) != 0;
   };
+  auto get_nb = [&] {
+    return sb ? sb->net_bound.load(std::memory_order_acquire)
+              : (m ? m->net_bound.load(std::memory_order_acquire) : uint8_t{0});
+  };
+  auto get_ng = [&] {
+    return sb ? sb->net_bound_gen.load(std::memory_order_acquire)
+              : (m ? m->net_bound_gen.load(std::memory_order_acquire) : 0u);
+  };
+  auto get_nh = [&] {
+    return sb ? sb->net_bound_handle.load(std::memory_order_acquire)
+              : (m ? m->net_bound_handle.load(std::memory_order_acquire) : 0ULL);
+  };
+  auto has_pending = [&]() -> bool {
+    return sb ? sb->has_saved_peer.load(std::memory_order_acquire)
+              : (m && m->has_saved_peer);
+  };
   if (idx == 0) {
     if (is_bound()) {
       BindResult res = BindResult::Rejected;
@@ -3394,8 +3420,12 @@ Sys set_bound_if_option(int fd, uint64_t val_addr, uint64_t val_len) {
         return Sys::fail(d::err(ENETUNREACH));
       }
       if (res != BindResult::Ok) return Sys::fail(d::err(ENETUNREACH));
+      if (!ok) {
+        set_net_only(kBindUnknown, 0, 0);
+        return Sys::fail(d::err(ENETUNREACH));
+      }
       set_all(0, 0, 0, 0);
-      return ok ? Sys::ok() : Sys::fail(d::err(ENETUNREACH));
+      return Sys::ok();
     }
     set_all(0, 0, 0, 0);
     return Sys::ok();
@@ -3404,6 +3434,13 @@ Sys set_bound_if_option(int fd, uint64_t val_addr, uint64_t val_len) {
     const uint32_t cur_gen = current_wan_route_gen();
     const uint8_t want = (idx == kWanInterfaceIndex) ? 2 : 1;
     const uint64_t cur_handle = read_published_net_handle(want);
+    if (!has_pending() && get_nb() == want &&
+        ((cur_handle != 0 && get_nh() == cur_handle) ||
+         (cur_handle == 0 && get_ng() == cur_gen))) {
+      if (sb) sb->bound_if.store(idx, std::memory_order_release);
+      if (m) m->bound_if.store(idx, std::memory_order_release);
+      return Sys::ok();
+    }
     BindResult res = BindResult::Rejected;
     bool ok = rebind_connected_dgram(fd, want == 2 ? 1 : 0, sb, m.get(), &res);
     if (res == BindResult::Unconfirmed) {
@@ -3411,8 +3448,12 @@ Sys set_bound_if_option(int fd, uint64_t val_addr, uint64_t val_len) {
       return Sys::fail(d::err(ENETUNREACH));
     }
     if (res != BindResult::Ok) return Sys::fail(d::err(ENETUNREACH));
+    if (!ok) {
+      set_net_only(kBindUnknown, 0, 0);
+      return Sys::fail(d::err(ENETUNREACH));
+    }
     set_all(idx, want, cur_gen, cur_handle);
-    return ok ? Sys::ok() : Sys::fail(d::err(ENETUNREACH));
+    return Sys::ok();
   }
   if (m) {
     if (is_bound()) {
@@ -3423,8 +3464,12 @@ Sys set_bound_if_option(int fd, uint64_t val_addr, uint64_t val_len) {
         return Sys::fail(d::err(ENETUNREACH));
       }
       if (res != BindResult::Ok) return Sys::fail(d::err(ENETUNREACH));
+      if (!ok) {
+        set_net_only(kBindUnknown, 0, 0);
+        return Sys::fail(d::err(ENETUNREACH));
+      }
       set_all(idx, 0, 0, 0);
-      return ok ? Sys::ok() : Sys::fail(d::err(ENETUNREACH));
+      return Sys::ok();
     } else {
       if (sb) sb->bound_if.store(idx, std::memory_order_release);
       m->bound_if.store(idx, std::memory_order_release);

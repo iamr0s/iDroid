@@ -24,7 +24,8 @@ static BOOL guestInterfaceUp(void) {
   BOOL up = NO;
   for (struct ifaddrs *i = list; i; i = i->ifa_next) {
     if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && (i->ifa_flags & IFF_UP) &&
-        !strcmp(i->ifa_name, "en0") && ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr) up = YES;
+        (!strcmp(i->ifa_name, "en0") || !strcmp(i->ifa_name, "en1")) &&
+        ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr) up = YES;
   }
   freeifaddrs(list);
   return up;

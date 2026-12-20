@@ -647,7 +647,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 }
                 if (got == len) {
                     String host = new String(hostBytes, StandardCharsets.UTF_8);
-                    Network target = suppressDns ? null : selectBindNetwork(1);
+                    Network target = selectResolveTarget();
                     if (target != null) {
                         try {
                             InetAddress[] addrs = target.getAllByName(host);
@@ -825,20 +825,31 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return eligible;
     }
 
+    private Network selectResolveTarget() {
+        synchronized (NetworkLink.class) {
+            if (suppressDns) return null;
+            return selectBindNetworkLocked(1);
+        }
+    }
+
     private Network selectBindNetwork(int selector) {
         synchronized (NetworkLink.class) {
-            if (selector == 0) return wifiNetwork;
-            Network activeDefault = activeDefaultNetworkLocked();
-            return selectEn1Target(
-                    eligibleValidatedVpnsLocked(activeDefault),
-                    vpnOnUnvalidatedWifi,
-                    validatedNonWifiNetworks,
-                    cellularNetwork,
-                    nonWifiNetworks,
-                    wifiNetwork,
-                    wifiValidated,
-                    activeDefault);
+            return selectBindNetworkLocked(selector);
         }
+    }
+
+    private Network selectBindNetworkLocked(int selector) {
+        if (selector == 0) return wifiNetwork;
+        Network activeDefault = activeDefaultNetworkLocked();
+        return selectEn1Target(
+                eligibleValidatedVpnsLocked(activeDefault),
+                vpnOnUnvalidatedWifi,
+                validatedNonWifiNetworks,
+                cellularNetwork,
+                nonWifiNetworks,
+                wifiNetwork,
+                wifiValidated,
+                activeDefault);
     }
 
     @Override public void onAvailable(Network network) {
@@ -1126,6 +1137,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     // 16-byte IPv4 records: address, mask, gateway, flags (bit 0: default), all network order.
     private void refreshAll() {
         OrderedLinks ordered = collectOrderedLinkProperties();
+        suppressDns = ordered.suppressDns;
         List<LinkSnapshot> snapshots = ordered.snapshots;
         List<LinkProperties> allProps = new ArrayList<>(snapshots.size());
         for (LinkSnapshot snapshot : snapshots) allProps.add(snapshot.properties);
@@ -1154,7 +1166,6 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             }
             writeWifiIfIndex();
             writeNetHandles();
-            suppressDns = ordered.suppressDns;
             writeDns(ordered.suppressDns ? Collections.emptyList() : allProps);
             if (!tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
             WifiLink.refresh();

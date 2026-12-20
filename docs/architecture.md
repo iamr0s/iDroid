@@ -569,7 +569,12 @@ operation or 60 seconds of inactivity. System file transfer is unsupported.
 ## Guest networking
 
 Darwin interface ioctls, routing sysctls and IOKit expose an Ethernet interface `en0`
-at the same index (4) as NECP. `kernel/bsd_if.cpp` selects the source address with a
+at the same index (4) as NECP. When dual-interface Wi-Fi mode is enabled, `en0`
+carries the validated or local Wi-Fi link (ignoring Android `NET_CAPABILITY_LOCAL_NETWORK`
+only interfaces) and an additional Ethernet interface `en1` (index 5) carries cellular
+or an eligible validated VPN via `net-bind.sock` (`Network.bindSocket` / `getAllByName`),
+while `idroid-dns` publishes a synthetic on-subnet Router for `en1` in configd when a
+split-default VPN lacks a full IPv4 default gateway. `kernel/bsd_if.cpp` selects the source address with a
 UDP connect which sends no traffic. The panel writes the default network's IPv4
 addresses, masks, gateways and default route presence to `network-v4` beside the root.
 If the active source is absent (for example on a stacked 464XLAT link), the kernel

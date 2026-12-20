@@ -57,16 +57,12 @@ int main() {
   fixture.addr = 0;
   if (fixture.routed() || dump() != 0) return 3;
 
-  // Dual-NIC: split-default VPN in network-v4 (gw=0.0.0.0, no DEFAULT bit) must
-  // still synthesize an on-subnet Ethernet Router so iOS configd elects en1.
+  // Dual-NIC: split-default VPN in network-v4 (gw=0.0.0.0, no DEFAULT bit) must NOT
+  // fabricate a default gateway in the kernel's NET_RT_DUMP; synthetic router publication
+  // for configd election belongs to idroid-dns.
   const char* tmp_base = getenv("TMPDIR");
-  if (!tmp_base || !*tmp_base) {
-#ifdef __ANDROID__
-    tmp_base = "/data/local/tmp";
-#else
-    tmp_base = "/tmp";
-#endif
-  }
+  if (!tmp_base || !*tmp_base)
+    tmp_base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
   char dir[256];
   snprintf(dir, sizeof dir, "%s/idroid-netif-XXXXXX", tmp_base);
   if (!mkdtemp(dir)) return 4;
@@ -97,19 +93,9 @@ int main() {
   unlink(v4_path);
   rmdir(root_dir);
   rmdir(dir);
-  int32_t rtm_flags = 0;
-  uint32_t gw_be = 0;
-  if (dual_len == 140) {
-    memcpy(&rtm_flags, bytes + 8, 4);
-    // RTA_DST (16B at 92) + RTA_GATEWAY (16B at 108, sin_addr at +4 = 112)
-    memcpy(&gw_be, bytes + 112, 4);
-  }
-  uint16_t rtm_index = 0;
-  memcpy(&rtm_index, bytes + 4, 2);
-  if (dual_len != 140 || rtm_index != 5 || (rtm_flags & 0x2) == 0 ||
-      gw_be != htonl(0xc6120002u)) {
-    fprintf(stderr, "dual-nic en1 synthetic gateway FAILED: len=%llu idx=%u flags=0x%x gw=0x%x\n",
-            static_cast<unsigned long long>(dual_len), rtm_index, rtm_flags, ntohl(gw_be));
+  if (dual_len != 0) {
+    fprintf(stderr, "dual-nic non-default route unexpectedly emitted: len=%llu\n",
+            static_cast<unsigned long long>(dual_len));
     return 8;
   }
   puts("route interface replay: 4 cases ok");

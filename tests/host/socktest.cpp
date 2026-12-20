@@ -2467,13 +2467,8 @@ int main() {
   // Dual-NIC regression tests for the Codex review findings in kernel/bsd_net.cpp.
   {
     const char* tmp_base = getenv("TMPDIR");
-    if (!tmp_base || !*tmp_base) {
-#ifdef __ANDROID__
-      tmp_base = "/data/local/tmp";
-#else
-      tmp_base = "/tmp";
-#endif
-    }
+    if (!tmp_base || !*tmp_base)
+      tmp_base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
     char dual_dir[4096];
     snprintf(dual_dir, sizeof dual_dir, "%s/idroid-dualnic-XXXXXX", tmp_base);
     bool dual_dir_ok = mkdtemp(dual_dir) != nullptr;
@@ -2566,7 +2561,7 @@ int main() {
 
     if (srv_ok) {
       std::atomic<bool> stop_srv{false};
-      std::atomic<int> mode{0};  // 0=ack(0), 1=reject sel=1 with ack(1), 2=drop ack on sel=0, 3=bind rfd to loopback & reject sel=1
+      std::atomic<int> mode{0};  // 0=ack(0), 1=reject sel=1 with ack(1), 2=drop ack on sel=0, 3=bind ttl=42 rfd to loopback & reject sel=1
       std::atomic<int> sel0_count{0}, sel1_count{0}, sel3_count{0};
       std::thread srv_thread([&] {
         while (!stop_srv.load(std::memory_order_acquire)) {
@@ -2584,16 +2579,22 @@ int main() {
           mh.msg_controllen = sizeof cbuf;
           if (recvmsg(c, &mh, 0) == 1) {
             int m = mode.load(std::memory_order_acquire);
+            bool hit_target = false;
             for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
               if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
                 int rfd = -1;
                 memcpy(&rfd, CMSG_DATA(cm), sizeof rfd);
                 if (rfd >= 0) {
                   if (m == 3 && sel == 1) {
-                    sockaddr_in lo{};
-                    lo.sin_family = AF_INET;
-                    lo.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-                    (void)bind(rfd, reinterpret_cast<sockaddr*>(&lo), sizeof lo);
+                    int ttl = 0;
+                    socklen_t tlen = sizeof ttl;
+                    if (getsockopt(rfd, IPPROTO_IP, IP_TTL, &ttl, &tlen) == 0 && ttl == 42) {
+                      hit_target = true;
+                      sockaddr_in lo{};
+                      lo.sin_family = AF_INET;
+                      lo.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                      (void)bind(rfd, reinterpret_cast<sockaddr*>(&lo), sizeof lo);
+                    }
                   }
                   close(rfd);
                 }
@@ -2606,7 +2607,7 @@ int main() {
               close(c);  // simulate lost acknowledgement / timeout
               continue;
             }
-            uint8_t ack = ((m == 1 || m == 3) && sel == 1) ? 1 : 0;
+            uint8_t ack = ((m == 1 || (m == 3 && hit_target)) && sel == 1) ? 1 : 0;
             (void)send(c, &ack, 1, MSG_NOSIGNAL);
           }
           close(c);
@@ -2684,6 +2685,19 @@ int main() {
           check("dual-nic ack: setsockopt IP_BOUND_IF en1",
                 !call(B_setsockopt, {static_cast<uint64_t>(ufd), IPPROTO_IP, 25 /* IP_BOUND_IF */,
                                      G(kData), sizeof if_en1}).err);
+          // Reapplying unchanged IP_BOUND_IF(en1) must keep local port and peer intact.
+          sockaddr_in repeat_before{}, repeat_after{}, repeat_peer{};
+          socklen_t rbl = sizeof repeat_before, ral = sizeof repeat_after, rpl = sizeof repeat_peer;
+          int r_before_ok = getsockname(ufd, reinterpret_cast<sockaddr*>(&repeat_before), &rbl);
+          int r_sel1_before = sel1_count.load(std::memory_order_acquire);
+          trap::Sys so_repeat = call(B_setsockopt, {static_cast<uint64_t>(ufd), IPPROTO_IP, 25 /* IP_BOUND_IF */,
+                                                    G(kData), sizeof if_en1});
+          int r_sel1_after = sel1_count.load(std::memory_order_acquire);
+          int r_after_ok = getsockname(ufd, reinterpret_cast<sockaddr*>(&repeat_after), &ral);
+          int r_peer_ok = getpeername(ufd, reinterpret_cast<sockaddr*>(&repeat_peer), &rpl);
+          check("dual-nic ack: repeating unchanged IP_BOUND_IF preserves local port and peer",
+                !so_repeat.err && r_before_ok == 0 && r_after_ok == 0 && r_peer_ok == 0 &&
+                    repeat_before.sin_port == repeat_after.sin_port && r_sel1_after == r_sel1_before);
           // Drop ack on sel=0 (en0) during setsockopt switch from en1 to en0.
           mode.store(2, std::memory_order_release);
           memcpy(P<void>(kData), &if_en0, sizeof if_en0);
@@ -2711,12 +2725,15 @@ int main() {
         trap::Sys us = call(B_socket, {2, SOCK_DGRAM, 0});
         if (!us.err) {
           int ufd = static_cast<int>(us.v0);
+          // Tag ufd with IP_TTL=42 so mode 3 targets only ufd and lets the WAN source probe succeed.
+          int tag_ttl = 42;
+          (void)setsockopt(ufd, IPPROTO_IP, IP_TTL, &tag_ttl, sizeof tag_ttl);
           uint8_t wan_sa[16] = {16, 2, 0x27, 0x0f, 198, 51, 100, 1};
           memcpy(P<void>(kData), wan_sa, sizeof wan_sa);
           check("dual-nic fork: initial WAN connect",
                 !call(B_connect, {static_cast<uint64_t>(ufd), G(kData), 16}).err);
-          // Force a handover that disconnects via AF_UNSPEC and fails to reconnect (rfd bound to
-          // loopback so host connect() to 198.51.100.1 fails), deterministically retaining saved_peer.
+          // Force a handover that disconnects via AF_UNSPEC and fails to reconnect (only ttl=42
+          // is bound to loopback so the WAN source probe succeeds), deterministically retaining saved_peer.
           write_text(handles_path, "100 300\n");
           write_text(v4_path, "v4-fork-handover\n");
           mode.store(3, std::memory_order_release);
@@ -2727,9 +2744,9 @@ int main() {
           socklen_t pchk_len = sizeof peer_check;
           int pre_fork_gpn = getpeername(ufd, reinterpret_cast<sockaddr*>(&peer_check), &pchk_len);
           int pre_fork_err = errno;
-          check("dual-nic fork: reconnect failure leaves socket ENOTCONN before fork",
+          check("dual-nic fork: reconnect failure leaves socket ENOTCONN before control fork",
                 pre_fork_gpn < 0 && pre_fork_err == ENOTCONN);
-          // Control case: without child disconnect, parent's pending saved_peer still triggers sel=1.
+          // Control case: without child disconnect, parent's pending saved_peer still attempts sel=1.
           trap::necp_before_fork();
           pid_t ctrl_pid = fork();
           trap::necp_after_fork();
@@ -2744,13 +2761,18 @@ int main() {
           memcpy(P<void>(kData), payload, sizeof payload);
           (void)call(B_sendto, {static_cast<uint64_t>(ufd), G(kData), 2, 0, 0, 0});
           int ctrl_after = sel1_count.load(std::memory_order_acquire);
-          check("dual-nic fork: pending saved_peer recovers when child does not disconnect",
+          check("dual-nic fork: pending saved_peer retries sel=1 when child does not disconnect",
                 WIFEXITED(cst) && WEXITSTATUS(cst) == 0 && ctrl_after > ctrl_before);
-          // Re-verify ENOTCONN pending state and clear it from a forked child.
-          // (Socket was already bound to loopback above, so host connect() still fails.)
+          // Trigger another reconnect failure on ttl=42 and assert ENOTCONN before disconnect fork.
+          write_text(handles_path, "100 400\n");
           mode.store(3, std::memory_order_release);
           memcpy(P<void>(kData + 64), payload, sizeof payload);
           (void)call(B_sendto, {static_cast<uint64_t>(ufd), G(kData + 64), 2, 0, 0, 0});
+          pchk_len = sizeof peer_check;
+          int pre_disc_gpn = getpeername(ufd, reinterpret_cast<sockaddr*>(&peer_check), &pchk_len);
+          int pre_disc_err = errno;
+          check("dual-nic fork: reconnect failure leaves socket ENOTCONN before disconnect fork",
+                pre_disc_gpn < 0 && pre_disc_err == ENOTCONN);
           trap::necp_before_fork();
           pid_t pid = fork();
           trap::necp_after_fork();
