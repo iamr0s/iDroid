@@ -194,6 +194,7 @@ struct SharedBinding {
   std::atomic<uint32_t> net_bound_gen{0};
   std::atomic<uint64_t> net_bound_handle{0};
   std::atomic<uint32_t> bound_if{0};
+  std::atomic<uint64_t> bound_if_gen{0};
   std::atomic<bool> has_saved_peer{false};
   socklen_t saved_peer_len{0};
   sockaddr_storage saved_peer{};
@@ -210,6 +211,7 @@ struct SocketMeta {
   // SO_SNDBUF, SO_RCVBUF as the guest set them (0: never set; socket_buffer).
   std::atomic<int32_t> buf_size[2]{};
   std::atomic<uint32_t> bound_if{0};
+  std::atomic<uint64_t> bound_if_gen{0};
   std::atomic<uint8_t> net_bound{0};  // 0=unbound, 1=wifi(en0), 2=wan(en1), 0xff=unknown
   std::atomic<uint32_t> net_bound_gen{0};
   std::atomic<uint64_t> net_bound_handle{0};
@@ -240,6 +242,7 @@ SharedBinding* alloc_shared_binding_locked(SocketMeta& m) {
   sb->net_bound_gen.store(m.net_bound_gen.load(std::memory_order_acquire), std::memory_order_release);
   sb->net_bound_handle.store(m.net_bound_handle.load(std::memory_order_acquire), std::memory_order_release);
   sb->bound_if.store(m.bound_if.load(std::memory_order_acquire), std::memory_order_release);
+  sb->bound_if_gen.store(m.bound_if_gen.load(std::memory_order_acquire), std::memory_order_release);
   if (m.has_saved_peer) {
     sb->saved_peer = m.saved_peer;
     sb->saved_peer_len = m.saved_peer_len;
@@ -2444,7 +2447,34 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
 }
 
 bool global_ipv6_unreachable(int fd, const sockaddr* sa);
-bool maybe_bind_network(int fd, const sockaddr* dst, const std::shared_ptr<SocketMeta>& held_meta = nullptr);
+bool maybe_bind_network(int fd, const sockaddr* dst, const std::shared_ptr<SocketMeta>& held_meta = nullptr,
+                        bool reconnect_existing = true);
+static bool is_inet_socket(int fd) {
+  int dom = 0;
+  socklen_t n = sizeof dom;
+  return getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &dom, &n) == 0 && (dom == AF_INET || dom == AF_INET6);
+}
+bool loopback(const sockaddr_storage& ss);
+bool peer_on_wifi_lan(const sockaddr_storage& ss);
+uint32_t wan_ifindex();
+static uint32_t socket_out_ifindex(int fd, bool* got_errno = nullptr) {
+  auto m = socket_meta(fd, false);
+  uint32_t bif = m ? (m->shared_binding ? m->shared_binding->bound_if.load(std::memory_order_acquire)
+                                        : m->bound_if.load(std::memory_order_acquire))
+                   : 0;
+  if (bif != 0) return bif;
+  uint8_t nb = m ? (m->shared_binding ? m->shared_binding->net_bound.load(std::memory_order_acquire)
+                                      : m->net_bound.load(std::memory_order_acquire))
+                 : 0;
+  if (nb == 1) return kInterfaceIndex;
+  if (nb == 2) return kWanInterfaceIndex;
+  sockaddr_storage peer{};
+  socklen_t size = sizeof peer;
+  if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size))
+    return loopback(peer) ? 1u : (peer_on_wifi_lan(peer) ? kInterfaceIndex : wan_ifindex());
+  if (got_errno && errno != ENOTCONN) *got_errno = true;
+  return 0;
+}
 bool maybe_bind_connected_dgram(int fd, BindHold& bind_guard);
 
 // Preserve ENETUNREACH on failed sends to unreachable global IPv6 destinations without
@@ -2490,7 +2520,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   msg.msg_iov = h.iov;
   msg.msg_iovlen = h.count;
   Address peer;
-  BindHold bind_guard;
+  bool lo_udp_pre = false;
   if (h.name) {
     if (receive) {
       if (!vm::range_in_guest(h.name, std::min(h.name_len, kAddressMax))) return Sys::fail(d::EFAULT_);
@@ -2499,17 +2529,32 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     } else {
       bool done;
       if (int e2 = lo_route(fd, peer, false, &done)) return Sys::fail(e2);
-      if (!receive && !lo_routed(peer) && wifi::enabled()) {
-        bind_guard = BindHold(fd, true);
-        if (!maybe_bind_network(fd, peer.ptr(), bind_guard.meta)) return Sys::fail(d::err(ENETUNREACH));
-      }
+      lo_udp_pre = lo_routed(peer);
     }
     msg.msg_name = peer.ptr();
     msg.msg_namelen = peer.len;
-  } else if (!receive && wifi::enabled()) {
-    if (!maybe_bind_connected_dgram(fd, bind_guard)) return Sys::fail(d::err(ENETUNREACH));
   }
   std::vector<uint8_t> control;
+  if (!receive && !net_ctl_fd(fd) && !is_icmp_v4_fd(fd) && h.control && h.control_len &&
+      !(lo_udp_pre || (local_dgram(fd) && lo_bound_port(fd) >= 0))) {
+    // Validate ancillary descriptors (including SCM_RIGHTS) before acquiring g_net_bind_lock
+    // so torch::is_writable_fd never nests g_devs_lock inside g_net_bind_lock.
+    if (int e = control_to_host(h.control, h.control_len, control)) return Sys::fail(e);
+    msg.msg_control = control.empty() ? nullptr : control.data();
+    msg.msg_controllen = control.size();
+  }
+  BindHold bind_guard;
+  if (!receive && wifi::enabled() && is_inet_socket(fd)) {
+    if (h.name) {
+      if (!lo_udp_pre && peer.ptr() &&
+          (peer.ptr()->sa_family == AF_INET || peer.ptr()->sa_family == AF_INET6)) {
+        bind_guard = BindHold(fd, true);
+        if (!maybe_bind_network(fd, peer.ptr(), bind_guard.meta)) return Sys::fail(d::err(ENETUNREACH));
+      }
+    } else {
+      if (!maybe_bind_connected_dgram(fd, bind_guard)) return Sys::fail(d::err(ENETUNREACH));
+    }
+  }
   if (!receive) {
     if (net_ctl_fd(fd)) {
       std::vector<uint8_t> flat;
@@ -2559,14 +2604,8 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       icmp6_note_send(fd, hdr8, got, h.name ? peer.ptr() : nullptr, h.name ? peer.len : 0);
     }
     bool dgram = local_dgram(fd);
-    bool lo_udp = lo_routed(peer) || (dgram && lo_bound_port(fd) >= 0);
     // Datagram sendmsg() checks the host IPv6 route synchronously; skip the per-packet
     // global_ipv6_unreachable() probe socket so UDP/QUIC sends avoid 4 extra syscalls.
-    if (h.control && h.control_len && !lo_udp) {
-      if (int e = control_to_host(h.control, h.control_len, control)) return Sys::fail(e);
-      msg.msg_control = control.empty() ? nullptr : control.data();
-      msg.msg_controllen = control.size();
-    }
     int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
     size_t size = 0;
     for (int32_t i = 0; i < h.count; ++i) size += h.iov[i].iov_len;
@@ -3096,7 +3135,7 @@ static uint64_t read_published_net_handle(uint8_t want) {
 }
 
 static bool rebind_connected_dgram(int fd, uint8_t sel, SharedBinding* sb, SocketMeta* meta,
-                                   BindResult* bind_res_out) {
+                                   BindResult* bind_res_out, bool reconnect_existing = true) {
   auto load_pending = [&](sockaddr_storage& out_peer, socklen_t& out_len) -> bool {
     if (sb) {
       if (!sb->has_saved_peer.load(std::memory_order_acquire)) return false;
@@ -3164,12 +3203,18 @@ static bool rebind_connected_dgram(int fd, uint8_t sel, SharedBinding* sb, Socke
   }
   BindResult bind_res = bind_socket_via_host_ex(fd, sel);
   if (bind_res_out) *bind_res_out = bind_res;
+  if (!reconnect_existing) {
+    // Explicit connect() to a new peer: do not reconnect the old peer on the new network.
+    // Keep saved_peer pending until connect_socket() succeeds so a failed connect can recover.
+    return bind_res == BindResult::Ok;
+  }
   int rc = connect(fd, reinterpret_cast<const sockaddr*>(&saved_peer), saved_len);
   if (rc == 0) clear_pending();
   return bind_res == BindResult::Ok && rc == 0;
 }
 
-bool maybe_bind_network(int fd, const sockaddr* dst, const std::shared_ptr<SocketMeta>& held_meta) {
+bool maybe_bind_network(int fd, const sockaddr* dst, const std::shared_ptr<SocketMeta>& held_meta,
+                        bool reconnect_existing) {
   if (!wifi::enabled() || !dst) return true;
   if (dst->sa_family != AF_INET && dst->sa_family != AF_INET6) return true;
   sockaddr_storage ss{};
@@ -3240,7 +3285,7 @@ bool maybe_bind_network(int fd, const sockaddr* dst, const std::shared_ptr<Socke
   if (want == 0) {
     if (get_net_bound() != 0 || has_pending()) {
       BindResult bind_res = BindResult::Rejected;
-      bool ok = rebind_connected_dgram(fd, 3, sb, meta.get(), &bind_res);
+      bool ok = rebind_connected_dgram(fd, 3, sb, meta.get(), &bind_res, reconnect_existing);
       // Only record unbound after Android acknowledges unbinding; mark unknown if the
       // acknowledgement was lost so the next send forces an explicit rebind/unbind.
       if (bind_res == BindResult::Ok) set_net_bound(0, 0, 0);
@@ -3260,7 +3305,7 @@ bool maybe_bind_network(int fd, const sockaddr* dst, const std::shared_ptr<Socke
     if (cur_handle == 0 && get_net_bound_gen() == cur_gen) return true;
   }
   BindResult bind_res = BindResult::Rejected;
-  bool ok = rebind_connected_dgram(fd, want == 2 ? 1 : 0, sb, meta.get(), &bind_res);
+  bool ok = rebind_connected_dgram(fd, want == 2 ? 1 : 0, sb, meta.get(), &bind_res, reconnect_existing);
   if (bind_res == BindResult::Ok) {
     set_net_bound(want, cur_gen, cur_handle);
   } else if (bind_res == BindResult::Unconfirmed) {
@@ -3270,7 +3315,7 @@ bool maybe_bind_network(int fd, const sockaddr* dst, const std::shared_ptr<Socke
 }
 
 bool maybe_bind_connected_dgram(int fd, BindHold& bind_guard) {
-  if (!wifi::enabled()) return true;
+  if (!wifi::enabled() || !is_inet_socket(fd)) return true;
   int stype = 0;
   socklen_t slen = sizeof stype;
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0 || stype != SOCK_DGRAM)
@@ -3295,25 +3340,43 @@ bool maybe_bind_connected_dgram(int fd, BindHold& bind_guard) {
 
 Sys connect_socket(int fd, Address& dst, uint32_t req_if = 0) {
   std::shared_ptr<SocketMeta> meta;
+  SharedBinding* orig_sb = nullptr;
   uint32_t prev_bound_if = 0;
+  uint64_t req_if_gen = 0;
   bool set_req_if = false;
   auto restore_bound_if_locked = [&](const std::shared_ptr<SocketMeta>& m, SharedBinding* sb) {
     if (!set_req_if) return;
+    const uint64_t cur_gen = sb ? sb->bound_if_gen.load(std::memory_order_acquire)
+                                : (m ? m->bound_if_gen.load(std::memory_order_acquire) : 0ULL);
     const uint32_t cur_bound_if = sb ? sb->bound_if.load(std::memory_order_acquire)
                                      : (m ? m->bound_if.load(std::memory_order_acquire) : 0u);
-    if (cur_bound_if != req_if) return;
-    if (m) m->bound_if.store(prev_bound_if, std::memory_order_release);
-    if (sb) sb->bound_if.store(prev_bound_if, std::memory_order_release);
+    if (cur_gen != req_if_gen || cur_bound_if != req_if) return;
+    const uint64_t next_gen = cur_gen + 1;
+    if (m) {
+      m->bound_if.store(prev_bound_if, std::memory_order_release);
+      m->bound_if_gen.store(next_gen, std::memory_order_release);
+    }
+    if (sb) {
+      sb->bound_if.store(prev_bound_if, std::memory_order_release);
+      sb->bound_if_gen.store(next_gen, std::memory_order_release);
+    }
   };
   {
     BindHold bind_guard(fd, false);
     meta = bind_guard.meta ? bind_guard.meta : (req_if != 0 ? socket_meta(fd, true) : nullptr);
-    SharedBinding* sb = bind_guard.sb;
+    orig_sb = bind_guard.sb;
+    SharedBinding* sb = orig_sb;
     if (req_if != 0 && meta) {
       prev_bound_if = sb ? sb->bound_if.load(std::memory_order_acquire)
                          : meta->bound_if.load(std::memory_order_acquire);
+      req_if_gen = (sb ? sb->bound_if_gen.load(std::memory_order_acquire)
+                       : meta->bound_if_gen.load(std::memory_order_acquire)) + 1;
       meta->bound_if.store(req_if, std::memory_order_release);
-      if (sb) sb->bound_if.store(req_if, std::memory_order_release);
+      meta->bound_if_gen.store(req_if_gen, std::memory_order_release);
+      if (sb) {
+        sb->bound_if.store(req_if, std::memory_order_release);
+        sb->bound_if_gen.store(req_if_gen, std::memory_order_release);
+      }
       set_req_if = true;
     }
     if (dst.ptr() && dst.ptr()->sa_family == AF_UNSPEC) {
@@ -3326,7 +3389,7 @@ Sys connect_socket(int fd, Address& dst, uint32_t req_if = 0) {
         meta->saved_peer_len = 0;
       }
     }
-    if (!maybe_bind_network(fd, dst.ptr(), meta)) {
+    if (!maybe_bind_network(fd, dst.ptr(), meta, /*reconnect_existing=*/false)) {
       restore_bound_if_locked(meta, sb);
       kevent::socket_ready(fd);
       return Sys::fail(d::err(ENETUNREACH));
@@ -3344,13 +3407,32 @@ Sys connect_socket(int fd, Address& dst, uint32_t req_if = 0) {
     result = host(connect(fd, dst.ptr(), dst.len));
   }
   if (!result.err || result.err == d::EINPROGRESS_) {
+    if (meta) {
+      if (orig_sb) {
+        orig_sb->lock.lock();
+        orig_sb->has_saved_peer.store(false, std::memory_order_release);
+        orig_sb->saved_peer_len = 0;
+        meta->has_saved_peer = false;
+        meta->saved_peer_len = 0;
+        orig_sb->lock.unlock();
+      } else {
+        meta->has_saved_peer = false;
+        meta->saved_peer_len = 0;
+      }
+    }
     tcp_endpoints::connected(fd);
     kevent::socket_connecting(fd);
   } else {
-    if (set_req_if) {
-      BindHold restore_guard(fd, false);
-      auto cur_meta = restore_guard.meta ? restore_guard.meta : meta;
-      restore_bound_if_locked(cur_meta, restore_guard.sb);
+    if (set_req_if && meta) {
+      // Lock the retained original SocketMeta/SharedBinding directly instead of looking up `fd`,
+      // so closing and reusing `fd` during a blocking connect never corrupts the new socket.
+      if (orig_sb) {
+        orig_sb->lock.lock();
+        restore_bound_if_locked(meta, orig_sb);
+        orig_sb->lock.unlock();
+      } else {
+        restore_bound_if_locked(meta, nullptr);
+      }
     }
     kevent::socket_ready(fd);
   }
@@ -3366,14 +3448,18 @@ Sys set_bound_if_option(int fd, uint64_t val_addr, uint64_t val_len) {
   auto m = bind_guard.meta ? bind_guard.meta : socket_meta(fd, true);
   SharedBinding* sb = bind_guard.sb;
   auto set_all = [&](uint32_t bif, uint8_t nb, uint32_t ng, uint64_t nh) {
+    const uint64_t next_gen = (sb ? sb->bound_if_gen.load(std::memory_order_acquire)
+                                  : (m ? m->bound_if_gen.load(std::memory_order_acquire) : 0ULL)) + 1;
     if (sb) {
       sb->bound_if.store(bif, std::memory_order_release);
+      sb->bound_if_gen.store(next_gen, std::memory_order_release);
       sb->net_bound.store(nb, std::memory_order_release);
       sb->net_bound_gen.store(ng, std::memory_order_release);
       sb->net_bound_handle.store(nh, std::memory_order_release);
     }
     if (m) {
       m->bound_if.store(bif, std::memory_order_release);
+      m->bound_if_gen.store(next_gen, std::memory_order_release);
       m->net_bound.store(nb, std::memory_order_release);
       m->net_bound_gen.store(ng, std::memory_order_release);
       m->net_bound_handle.store(nh, std::memory_order_release);
@@ -3646,10 +3732,7 @@ Sys tcp_info_option(int fd, const uint64_t* a, bool public_info) {
                           info.received_packets, info.received_bytes, 0, info.resent_packets};
     return option_result(a, result);
   }
-  sockaddr_storage peer{};
-  len = sizeof peer;
-  if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len))
-    info.last_interface = loopback(peer) ? 1 : (peer_on_wifi_lan(peer) ? kInterfaceIndex : wan_ifindex());
+  info.last_interface = socket_out_ifindex(fd);
   return option_result(a, info);
 }
 
@@ -4295,19 +4378,10 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       value = 0;
     } else {
       // Network.framework associates a connected socket with its NECP path.
-      auto m = socket_meta(fd, false);
-      uint32_t bif = m ? (m->shared_binding ? m->shared_binding->bound_if.load(std::memory_order_acquire)
-                                            : m->bound_if.load(std::memory_order_acquire))
-                       : 0;
-      if (bif != 0) {
-        value = static_cast<int>(bif);
-      } else {
-        sockaddr_storage peer{};
-        socklen_t size = sizeof peer;
-        if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size))
-          value = static_cast<int>(loopback(peer) ? 1 : (peer_on_wifi_lan(peer) ? kInterfaceIndex : wan_ifindex()));
-        else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
-      }
+      bool got_err = false;
+      uint32_t out_idx = socket_out_ifindex(fd, &got_err);
+      if (got_err) return Sys::fail(d::err(errno));
+      value = static_cast<int>(out_idx);
     }
     *gp<int>(a[3]) = value;
     return Sys::ok();
@@ -5099,7 +5173,7 @@ bool net_route_fd(int fd) {
 // write and writev are sends too. Keep the whole vector in one datagram and
 // leave the descriptor's blocking mode alone for reads and other holders.
 bool net_inet_dgram_write(int fd, iovec* iov, int count, Sys* out) {
-  if (!wifi::enabled()) return false;
+  if (!wifi::enabled() || !is_inet_socket(fd)) return false;
   int stype = 0;
   socklen_t slen = sizeof stype;
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0 || stype != SOCK_DGRAM)
@@ -5796,7 +5870,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       bool done;
       if (!e && a[4]) {
         e = lo_route(fd, addr, false, &done);
-        if (!e && !lo_routed(addr) && wifi::enabled()) {
+        if (!e && !lo_routed(addr) && wifi::enabled() && is_inet_socket(fd) &&
+            addr.ptr() && (addr.ptr()->sa_family == AF_INET || addr.ptr()->sa_family == AF_INET6)) {
           bind_guard = BindHold(fd, true);
           if (!maybe_bind_network(fd, addr.ptr(), bind_guard.meta)) e = d::err(ENETUNREACH);
         }

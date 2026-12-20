@@ -2799,6 +2799,45 @@ int main() {
         }
       }
 
+      // 5. Explicit bound_if / IP_OUT_IF reporting & loopback interface index (Minor 4 & 5).
+      {
+        trap::Sys ts = call(B_socket, {2, SOCK_STREAM, 0});
+        trap::Sys ls = call(B_socket, {2, SOCK_STREAM, 0});
+        if (!ts.err && !ls.err) {
+          int lfd = static_cast<int>(ls.v0);
+          int cfd = static_cast<int>(ts.v0);
+          darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));
+          call(B_bind, {static_cast<uint64_t>(lfd), G(kAddr), 16});
+          *P<uint32_t>(kLen) = 16;
+          call(B_getsockname, {static_cast<uint64_t>(lfd), G(kAddr), G(kLen)});
+          uint16_t lport = 0;
+          memcpy(&lport, gmem + kAddr + 2, sizeof lport);
+          call(B_listen, {static_cast<uint64_t>(lfd), 4});
+          darwin_in(kAddr, lport, htonl(INADDR_LOOPBACK));
+          trap::Sys cr = call(B_connect, {static_cast<uint64_t>(cfd), G(kAddr), 16});
+          *P<uint32_t>(kLen) = sizeof(int);
+          *P<int>(kData) = -1;
+          trap::Sys or1 = call(B_getsockopt, {static_cast<uint64_t>(cfd), IPPROTO_IP,
+                                              0x25e0 /*kIpOutIf*/, G(kData), G(kLen)});
+          check("IP_OUT_IF on loopback TCP socket returns lo0 (1)",
+                !cr.err && !or1.err && *P<int>(kData) == 1);
+          // Explicit IP_BOUND_IF (en1 = 5) overrides connected interface reporting in IP_OUT_IF.
+          *P<int>(kData) = 5;
+          (void)call(B_setsockopt, {static_cast<uint64_t>(cfd), IPPROTO_IP,
+                                    25 /*IP_BOUND_IF*/, G(kData), sizeof(int)});
+          *P<uint32_t>(kLen) = sizeof(int);
+          *P<int>(kData) = -1;
+          trap::Sys or2 = call(B_getsockopt, {static_cast<uint64_t>(cfd), IPPROTO_IP,
+                                              0x25e0 /*kIpOutIf*/, G(kData), G(kLen)});
+          check("IP_OUT_IF reflects explicit IP_BOUND_IF override",
+                !or2.err && *P<int>(kData) == 5);
+          trap::net_fd_closed(cfd);
+          close(cfd);
+          trap::net_fd_closed(lfd);
+          close(lfd);
+        }
+      }
+
       g_wifi_enabled = false;
       stop_srv.store(true, std::memory_order_release);
       srv_thread.join();

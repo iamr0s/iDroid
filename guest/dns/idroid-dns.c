@@ -301,6 +301,7 @@ static struct {
   int last_has_en0;
   uint32_t last_en0_addr;
   uint32_t last_en0_mask;
+  int last_ext_ok;
   dispatch_queue_t queue;
   void* store;
   void* store_name;
@@ -525,6 +526,7 @@ static void reset_store(void) {
   g_sc.have_state = -1;
   g_sc.active_is_en1 = -1;
   memset(&g_sc.last_dns, 0, sizeof g_sc.last_dns);
+  g_sc.last_ext_ok = 0;
 }
 
 static int ensure_store(void) {
@@ -552,30 +554,43 @@ static int ensure_store(void) {
   return 1;
 }
 
-static int dns_dict_matches(void* dict, const struct DnsServers* dns) {
-  if (!dict || !dns) return 0;
-  const void* arr = g_sc.cfdict_get(dict, g_sc.servers_key);
-  long want_n = (long)dns->count + 1;
-  if (!arr || g_sc.cfarr_count((void*)arr) != want_n) return 0;
-  if (!g_sc.cfarr_val || !g_sc.cfequal || !g_sc.loopback_str) return 1;
-  const void* last = g_sc.cfarr_val((void*)arr, want_n - 1);
-  if (!last || !g_sc.cfequal(last, g_sc.loopback_str)) return 0;
-  if (dns->count > 0) {
-    char ip_str[16];
-    format_ipv4(dns->addrs[0], ip_str);
-    void* want_first = g_sc.cfstr(NULL, ip_str, 0x08000100u);
-    if (!want_first) return 0;
-    const void* first = g_sc.cfarr_val((void*)arr, 0);
-    int ok = (first && g_sc.cfequal(first, want_first)) ? 1 : 0;
-    g_sc.cfrel(want_first);
-    if (!ok) return 0;
-  }
-  return 1;
+static int store_has_dict(void* key) {
+  if (!key) return 1;
+  void* val = g_sc.sc_copy(g_sc.store, key);
+  if (!val) return 0;
+  int ok = (CFGetTypeID((CFTypeRef)val) == CFDictionaryGetTypeID()) ? 1 : 0;
+  g_sc.cfrel(val);
+  return ok;
 }
 
-static int service_still_published(int is_en1, const struct DnsServers* dns) {
+static int dns_dict_matches(void* dict, const struct DnsServers* dns) {
+  if (!dict || !dns) return 0;
+  if (CFGetTypeID((CFTypeRef)dict) != CFDictionaryGetTypeID()) return 0;
+  const void* arr = g_sc.cfdict_get(dict, g_sc.servers_key);
+  long want_n = (long)dns->count + 1;
+  if (!arr || CFGetTypeID((CFTypeRef)arr) != CFArrayGetTypeID() ||
+      g_sc.cfarr_count((void*)arr) != want_n) return 0;
+  if (!g_sc.cfarr_val || !g_sc.cfequal || !g_sc.loopback_str) return 0;
+  for (size_t i = 0; i < dns->count; ++i) {
+    const void* entry = g_sc.cfarr_val((void*)arr, (long)i);
+    if (!entry || CFGetTypeID((CFTypeRef)entry) != CFStringGetTypeID()) return 0;
+    char ip_str[16];
+    format_ipv4(dns->addrs[i], ip_str);
+    void* want = g_sc.cfstr(NULL, ip_str, 0x08000100u);
+    if (!want) return 0;
+    int ok = g_sc.cfequal(entry, want) ? 1 : 0;
+    g_sc.cfrel(want);
+    if (!ok) return 0;
+  }
+  const void* last = g_sc.cfarr_val((void*)arr, want_n - 1);
+  if (!last || CFGetTypeID((CFTypeRef)last) != CFStringGetTypeID()) return 0;
+  return g_sc.cfequal(last, g_sc.loopback_str) ? 1 : 0;
+}
+
+static int service_still_published(int is_en1, const struct DnsServers* dns, int has_en0) {
   void* svc_dns_key = is_en1 ? g_sc.en1_svc_dns_key : g_sc.en0_svc_dns_key;
   void* svc_ipv4_key = is_en1 ? g_sc.en1_svc_ipv4_key : g_sc.en0_svc_ipv4_key;
+  void* if_ipv4_key = is_en1 ? g_sc.en1_if_ipv4_key : g_sc.en0_if_ipv4_key;
 
   void* sdns = g_sc.sc_copy(g_sc.store, svc_dns_key);
   if (!sdns) return 0;
@@ -583,9 +598,12 @@ static int service_still_published(int is_en1, const struct DnsServers* dns) {
   g_sc.cfrel(sdns);
   if (!ok) return 0;
 
-  void* ipv4 = g_sc.sc_copy(g_sc.store, svc_ipv4_key);
-  if (!ipv4) return 0;
-  g_sc.cfrel(ipv4);
+  if (!store_has_dict(svc_ipv4_key)) return 0;
+  if (!store_has_dict(if_ipv4_key)) return 0;
+  if (is_en1 && g_sc.has_en1 && has_en0) {
+    if (!store_has_dict(g_sc.en0_svc_ipv4_key)) return 0;
+    if (!store_has_dict(g_sc.en0_if_ipv4_key)) return 0;
+  }
 
   return 1;
 }
@@ -949,7 +967,8 @@ static void sync_wan_service(void) {
       has_en0 == g_sc.last_has_en0 &&
       en0_addr == g_sc.last_en0_addr &&
       en0_mask == g_sc.last_en0_mask &&
-      service_still_published(is_en1, &dns)) {
+      g_sc.last_ext_ok == 1 &&
+      service_still_published(is_en1, &dns, has_en0)) {
     return;
   }
 
@@ -998,20 +1017,21 @@ static void sync_wan_service(void) {
   void* if_name_val = is_en1 ? g_sc.en1_name_str : g_sc.en0_name_str;
   // Synthesize an on-subnet router strictly in the guest service publisher if configd
   // requires one for en1 while keeping kernel routing tables honest.
+  uint32_t pub_mask = now.mask_be;
   uint32_t pub_router = now.router_be;
   if (is_en1 && pub_router == 0 && now.addr_be != 0) {
     uint32_t a = ntohl(now.addr_be);
-    uint32_t m = ntohl(now.mask_be);
-    if (m != 0 && m != 0xffffffffu) {
-      uint32_t net = a & m;
-      uint32_t cand = net + 1;
-      if (cand == a) cand = net + 2;
-      if ((cand & m) == net && cand != (net | ~m)) pub_router = htonl(cand);
-    } else {
-      pub_router = htonl(0xc0000001u);
+    uint32_t m = ntohl(pub_mask);
+    if (m == 0 || m >= 0xfffffffeu) {
+      pub_mask = htonl(0xfffffffcu);
+      m = 0xfffffffcu;
     }
+    uint32_t net = a & m;
+    uint32_t cand = net + 1;
+    if (cand == a) cand = net + 2;
+    if ((cand & m) == net && cand != (net | ~m)) pub_router = htonl(cand);
   }
-  void* ipv4_dict = build_ipv4_dict(now.addr_be, now.mask_be, pub_router, if_name_val);
+  void* ipv4_dict = build_ipv4_dict(now.addr_be, pub_mask, pub_router, if_name_val);
 
   // When en1 holds the default route, keep en0's own IPv4 service state published
   // (without a Router key) whenever en0 still has an IPv4 address so wifid/Settings
@@ -1092,11 +1112,14 @@ static void sync_wan_service(void) {
         const void* rm_if[1] = {stale_if};
         remove_ext = g_sc.cfarr(NULL, rm_if, 1, g_sc.arr_cbs);
       }
+      g_sc.last_ext_ok = 1;
       if (en > 0 || remove_ext) {
         void* ext_dict = en > 0 ? g_sc.cfdict(NULL, ext_keys, ext_vals, en,
                                               g_sc.dict_kcbs, g_sc.dict_vcbs) : NULL;
         if (ext_dict || remove_ext) {
-          (void)g_sc.sc_set_mult(g_sc.store, ext_dict, remove_ext, NULL);
+          g_sc.last_ext_ok = g_sc.sc_set_mult(g_sc.store, ext_dict, remove_ext, NULL) ? 1 : 0;
+        } else {
+          g_sc.last_ext_ok = 0;
         }
         if (ext_dict) g_sc.cfrel(ext_dict);
       }

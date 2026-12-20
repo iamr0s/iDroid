@@ -90,13 +90,51 @@ int main() {
   g_wifi_enabled = false;
   g_dns_alive = false;
   g_wan_src = 0;
-  unlink(v4_path);
-  rmdir(root_dir);
-  rmdir(dir);
   if (dual_len != 0) {
     fprintf(stderr, "dual-nic non-default route unexpectedly emitted: len=%llu\n",
             static_cast<unsigned long long>(dual_len));
     return 8;
   }
-  puts("route interface replay: 4 cases ok");
+
+  // Dual-NIC direct /32 default route (gw=0.0.0.0, DEFAULT bit set) must keep the honest
+  // /32 mask and AF_LINK direct representation without fabricating a gateway or RTF_GATEWAY.
+  f = fopen(v4_path, "wb");
+  if (!f) { rmdir(root_dir); rmdir(dir); return 10; }
+  uint32_t direct_rec[4] = {
+      htonl(0xc6120001u),  // 198.18.0.1
+      htonl(0xffffffffu),  // /32
+      0u,                  // gw=0.0.0.0 (direct)
+      htonl(0x00002825u),  // DEFAULT | TKNOWN | CKNOWN
+  };
+  wrote = fwrite(direct_rec, sizeof direct_rec, 1, f) == 1;
+  fclose(f);
+  if (!wrote) { unlink(v4_path); rmdir(root_dir); return 11; }
+  g_wifi_enabled = true;
+  g_dns_alive = true;
+  g_wan_src = htonl(0xc6120001u);
+  memset(bytes, 0, sizeof bytes);
+  uint64_t direct_len = dump();
+  g_wifi_enabled = false;
+  g_dns_alive = false;
+  g_wan_src = 0;
+  unlink(v4_path);
+  rmdir(root_dir);
+  rmdir(dir);
+  if (direct_len != 144) {
+    fprintf(stderr, "dual-nic direct /32 default route length=%llu (expected 144)\n",
+            static_cast<unsigned long long>(direct_len));
+    return 12;
+  }
+  int32_t rt_flags = 0;
+  memcpy(&rt_flags, bytes + 8, sizeof rt_flags);
+  int32_t rt_addrs = 0;
+  memcpy(&rt_addrs, bytes + 12, sizeof rt_addrs);
+  uint8_t gw_family = bytes[92 + 16 + 1];
+  // Expect RTF_GATEWAY (0x2) clear, RTA_DST|RTA_GATEWAY|RTA_NETMASK (0x7), and AF_LINK (18) gateway.
+  if ((rt_flags & 0x2) != 0 || rt_addrs != 0x7 || gw_family != 18) {
+    fprintf(stderr, "dual-nic direct /32 route fabricated gateway: flags=0x%x addrs=0x%x gw_family=%u\n",
+            rt_flags, rt_addrs, gw_family);
+    return 13;
+  }
+  puts("route interface replay: 5 cases ok");
 }

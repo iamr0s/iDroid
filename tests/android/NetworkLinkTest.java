@@ -199,5 +199,21 @@ public final class NetworkLinkTest {
                 "non-Wi-Fi transport must be excluded");
         check(!NetworkLink.isUsableWifi(false, true),
                 "non-Wi-Fi LOCAL_NETWORK must be excluded");
+
+        // DNS suppression matches the active default snapshot: when an unvalidated VPN
+        // becomes the active default before the callback updates defaultNetwork, DNS is
+        // suppressed even though the stale cached defaultNetwork was validated Wi-Fi.
+        List<String> staleWan = NetworkLink.orderNetworksForWan(
+                "vpn-unval", "wifi", true, "cell",
+                Collections.singletonList("cell"),
+                Collections.singletonList("vpn-unval"),
+                Collections.emptyList(),
+                Collections.emptySet());
+        check(NetworkLink.shouldSuppressDnsForUnvalidatedVpn(
+                "vpn-unval", Collections.singletonList("vpn-unval"), staleWan),
+                "DNS suppressed when active default is unvalidated VPN");
+        check(!NetworkLink.shouldSuppressDnsForUnvalidatedVpn(
+                "wifi", Collections.singletonList("vpn-unval"), staleWan),
+                "stale Wi-Fi default would have missed unvalidated VPN suppression");
     }
 }

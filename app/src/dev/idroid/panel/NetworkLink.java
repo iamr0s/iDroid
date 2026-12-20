@@ -825,22 +825,48 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return eligible;
     }
 
+    private boolean shouldSuppressDnsLocked(Network activeDefault) {
+        if (activeDefault != null && !activeDefault.equals(defaultNetwork)
+                && !capabilities.containsKey(activeDefault)) {
+            NetworkCapabilities caps = null;
+            try {
+                caps = cm.getNetworkCapabilities(activeDefault);
+            } catch (RuntimeException ignored) {
+            }
+            if (caps == null) return true;
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                return true;
+            }
+        }
+        List<Network> nets = orderNetworksForWan(
+                activeDefault,
+                wifiNetwork,
+                wifiValidated,
+                cellularNetwork,
+                validatedNonWifiNetworks,
+                vpnNetworks,
+                eligibleValidatedVpnsLocked(activeDefault),
+                vpnOnUnvalidatedWifi);
+        return shouldSuppressDnsForUnvalidatedVpn(activeDefault, vpnNetworks, nets);
+    }
+
     private Network selectResolveTarget() {
         synchronized (NetworkLink.class) {
-            if (suppressDns) return null;
-            return selectBindNetworkLocked(1);
+            Network activeDefault = activeDefaultNetworkLocked();
+            if (shouldSuppressDnsLocked(activeDefault)) return null;
+            return selectBindNetworkLocked(1, activeDefault);
         }
     }
 
     private Network selectBindNetwork(int selector) {
         synchronized (NetworkLink.class) {
-            return selectBindNetworkLocked(selector);
+            return selectBindNetworkLocked(selector, activeDefaultNetworkLocked());
         }
     }
 
-    private Network selectBindNetworkLocked(int selector) {
+    private Network selectBindNetworkLocked(int selector, Network activeDefault) {
         if (selector == 0) return wifiNetwork;
-        Network activeDefault = activeDefaultNetworkLocked();
         return selectEn1Target(
                 eligibleValidatedVpnsLocked(activeDefault),
                 vpnOnUnvalidatedWifi,

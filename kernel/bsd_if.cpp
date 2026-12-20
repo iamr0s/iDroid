@@ -108,18 +108,6 @@ uint32_t ipv4_source(uint32_t destination) {
   return ok ? src.sin_addr.s_addr : 0;
 }
 
-void ensure_ether_gateway(NetIfInfo& info) {
-  if (!info.addr || !info.has_default || info.gateway) return;
-  // Point-to-point TUN VPNs and 5G 464XLAT CLAT (/32) have no L2 router address,
-  // whereas iOS configd IPMonitor requires an on-subnet router != addr on an
-  // Ethernet interface to elect Primary IPv4 Service.
-  if (!info.mask || ntohl(info.mask) >= 0xfffffffeu) info.mask = htonl(0xfffffffcu);
-  const uint32_t ip_h = ntohl(info.addr);
-  const uint32_t mask_h = ntohl(info.mask);
-  const uint32_t host_h = ip_h & ~mask_h;
-  info.gateway = htonl((ip_h & mask_h) | (host_h == 1u ? 2u : 1u));
-}
-
 NetIfInfo wifi_if_info() {
   NetIfInfo info;
   wifi::Report r{};
@@ -206,7 +194,6 @@ NetIfInfo wan_if_info(uint32_t exclude_addr = 0) {
         info.gateway = entry[2];
         info.has_default = (ntohl(entry[3]) & 1u) != 0;
         fclose(f);
-        if (info.has_default) ensure_ether_gateway(info);
         return info;
       }
       fclose(f);
@@ -231,7 +218,6 @@ NetIfInfo wan_if_info(uint32_t exclude_addr = 0) {
   }
   if (!found) return {};
   info.gateway = gateway_to(dest, info.addr, info.has_default);
-  if (wifi::enabled() && info.has_default) ensure_ether_gateway(info);
   return info;
 }
 

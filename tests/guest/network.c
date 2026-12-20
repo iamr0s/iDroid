@@ -523,7 +523,7 @@ static int http(int port) {
   struct pollfd p = {fd, POLLOUT, 0};
   if (poll(&p, 1, 3000) != 1 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error) return 1;
   int index = 0;
-  if (getsockopt(fd, IPPROTO_IP, ip_out_if, &index, &len) || len != sizeof index || index != 4) return 1;
+  if (getsockopt(fd, IPPROTO_IP, ip_out_if, &index, &len) || len != sizeof index || index != 1) return 1;
   const char request[] = "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n";
   struct iovec parts[] = {{(void*)request, 4}, {(void*)(request + 4), sizeof request - 5}};
   struct msghdr msg = {.msg_iov = parts, .msg_iovlen = 2};
